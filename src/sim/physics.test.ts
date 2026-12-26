@@ -1,0 +1,2017 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { CAR_SPECS, evaluateTorqueCurve } from './carSpecs';
+import { createGlbCircuitTrack, RaceTrack, RUNOFF_HALF_WIDTH, TRACK_HALF_WIDTH, TRACK_PRESETS } from './track';
+import { GLB_CIRCUIT_CONTROL_POINTS } from './glbCircuitLines';
+import { formatCustomLineJson, RECORD_SAMPLE_SPACING_M } from './customTrackLines';
+import { DEFAULT_GAME_SETTINGS, GAME_SETTINGS_COUNT, loadGameSettings, SETTINGS_STORAGE_KEY } from './gameSettings';
+import { computeMouseFlickBlurVector, RADIAL_BLUR_CONFIG } from '../scene/radialBlurPass';
+import {
+  computeAntiWagonWheelSpinRate,
+  computeWheelBlurFactor,
+  WHEEL_BLUR_FULL_KMH,
+  WHEEL_BLUR_START_KMH,
+} from '../scene/wheelBlur';
+import { computeLayerPlaybackRate, computeRpmLayerWeights } from '../scene/audio';
+import { isCircuitComingSoon, isExcludedWallName } from '../scene/glbCircuitWorld';
+import { TIME_OF_DAY_PRESETS } from '../scene/skyShader';
+import {
+  CAR_COLLISION_BOX,
+  HANDLING_CONFIG,
+  WALL_RAYCAST_HEIGHT_M,
+  computeMaxSteerAngle,
+  createVehicleState,
+  resetVehicleDamage,
+  stepVehiclePhysics,
+  resolveCarToCarCollision,
+  type CarCollisionContact,
+  computeAiControls,
+  updateVehicleSlipstreams,
+  type AiDriverProfile,
+  type DrivingAssists,
+  type VehicleState,
+} from './vehiclePhysics';
+import { createRaceSession, updateRaceSession, formatLapTime } from './raceState';
+import { LapGhostRecorder, sampleGhostPose } from './ghostRecorder';
+import { CAR_CONFIGS, PLAYER_PAINTS } from '../scene/carModels';
+import { LANGUAGES, TRANSLATIONS } from './i18n';
+
+const defaultAssists: DrivingAssists = {
+  abs: true,
+  tcs: true,
+  esc: true,
+  transmission: 'auto',
+};
+
+function maxCornerAbsLat(car: VehicleState, track: RaceTrack): number {
+  const sinH = Math.sin(car.heading);
+  const cosH = Math.cos(car.heading);
+  const fx = sinH;
+  const fz = cosH;
+  const rx = -cosH;
+  const rz = sinH;
+  const corners: ReadonlyArray<[number, number]> = [
+    [fx * CAR_COLLISION_BOX.halfFront - rx * CAR_COLLISION_BOX.halfWidth, fz * CAR_COLLISION_BOX.halfFront - rz * CAR_COLLISION_BOX.halfWidth],
+    [fx * CAR_COLLISION_BOX.halfFront + rx * CAR_COLLISION_BOX.halfWidth, fz * CAR_COLLISION_BOX.halfFront + rz * CAR_COLLISION_BOX.halfWidth],
+    [-fx * CAR_COLLISION_BOX.halfRear - rx * CAR_COLLISION_BOX.halfWidth, -fz * CAR_COLLISION_BOX.halfRear - rz * CAR_COLLISION_BOX.halfWidth],
+    [-fx * CAR_COLLISION_BOX.halfRear + rx * CAR_COLLISION_BOX.halfWidth, -fz * CAR_COLLISION_BOX.halfRear + rz * CAR_COLLISION_BOX.halfWidth],
+  ];
+  let maxLat = 0;
+  for (const [cx, cz] of corners) {
+    maxLat = Math.max(maxLat, Math.abs(track.project(car.x + cx, car.z + cz, car.trackHintIndex).lateralOffset));
+  }
+  return maxLat;
+}
+
+test('LapGhostRecorder records at interval and sampleGhostPose interpolates linearly and across +-PI yaw', () => {
+  const rec = new LapGhostRecorder();
+  for (let i = 0; i <= 100; i++) {
+    const t = i * 0.1;
+    // Cross the +PI / -PI wrap boundary smoothly
+    const yaw = i < 50 ? Math.PI - 0.1 : -Math.PI + 0.1;
+    rec.record(t, t * 10, 0, t * 5, yaw, 0.02);
+  }
+  const committed = rec.commit('alpine-gp', 'ferrari', 10.5);
+  assert.ok(committed !== null, 'Expected valid committed ghost recording');
+  assert.ok(committed.samples.length >= 100);
+
+  const mid = sampleGhostPose(committed, 4.95);
+  assert.ok(mid !== null);
+  assert.ok(Math.abs(mid.x - 49.5) < 0.25, `Expected x~49.5, got ${mid.x}`);
+  // Shortest-arc yaw interpolation across +-PI must stay near +-PI, NOT swing through 0
+  assert.ok(Math.abs(mid.yaw) > 2.8, `Expected yaw near +-PI, got ${mid.yaw}`);
+
+  assert.equal(sampleGhostPose(committed, 12.0), null, 'Expected null past end of ghost lap');
+
+  const shortRec = new LapGhostRecorder();
+  shortRec.record(0, 0, 0, 0, 0, 0);
+  assert.equal(shortRec.commit('alpine-gp', 'ferrari', 2.0), null, 'Short invalid lap should be discarded');
+});
+
+test('3 distinct AI rivals spread lanes, brake for corners, overtake a blocker, and recover after >2s stationary', () => {
+  const track = new RaceTrack(360, 'alpine-gp');
+  const profiles = {
+    lamborghini: { name: 'S. Rossi', personality: 'latebraker' as const, paceFactor: 0.985, preferredLane: 1.9, aggression: 0.92, brakeBiasM: -4.5, imperfectionAmp: 0.028, seed: 2.7 },
+    supra: { name: 'K. Takahashi', personality: 'smooth' as const, paceFactor: 0.97, preferredLane: 0.1, aggression: 0.65, brakeBiasM: 2.5, imperfectionAmp: 0.012, seed: 4.3 },
+    porsche: { name: 'A. Weber', personality: 'apex' as const, paceFactor: 1.0, preferredLane: -1.7, aggression: 0.78, brakeBiasM: -2.5, imperfectionAmp: 0.014, seed: 1.1 },
+  };
+  const rivalSpecs = [CAR_SPECS[1], CAR_SPECS[2], CAR_SPECS[3]]; // Lambo, Supra, Porsche
+  const cars = rivalSpecs.map((spec, idx) => {
+    const slot = track.getGridTransform(idx);
+    return createVehicleState(`ai-${spec.modelKey}`, spec, slot.x, slot.y, slot.z, slot.headingRad, false);
+  });
+
+  let maxLatSpread = 0;
+  let sawBraking = 0;
+  const offCounts = [0, 0, 0];
+
+  for (let step = 0; step < 1200; step++) {
+    for (let i = 0; i < cars.length; i++) {
+      const c = cars[i];
+      const prof = profiles[c.spec.modelKey as keyof typeof profiles];
+      const ctrl = computeAiControls(c, prof, track, cars, { dt: 1 / 60, difficulty: 'pro', gapToPlayerMeters: 0 });
+      if (ctrl.brake > 0.25) sawBraking++;
+      stepVehiclePhysics(c, ctrl, track, defaultAssists, 1 / 60);
+      if (c.surface === 'gravel' || c.surface === 'grass') offCounts[i]++;
+      const lat = maxCornerAbsLat(c, track);
+      assert.ok(lat <= RUNOFF_HALF_WIDTH + 0.05, `${c.id} clipped barrier at step ${step}: lat=${lat.toFixed(2)}m`);
+    }
+    const lats = cars.map((c) => c.lateralOffset);
+    maxLatSpread = Math.max(maxLatSpread, Math.max(...lats) - Math.min(...lats));
+  }
+
+  assert.ok(sawBraking > 30, `Expected AI rivals to brake decisively before corners (saw ${sawBraking} steps)`);
+  assert.ok(maxLatSpread > 2.2, `Expected rivals to spread across lanes instead of a train (maxSpread=${maxLatSpread.toFixed(2)}m)`);
+  for (let i = 0; i < cars.length; i++) {
+    assert.ok(
+      offCounts[i] / 1200 < 0.06,
+      `${cars[i].id} off-track too often: ${((offCounts[i] / 1200) * 100).toFixed(1)}%`,
+    );
+  }
+
+  // Overtaking test: fast Porsche approaches a slow blocker placed 18m ahead on straight
+  const startS = track.sampleAt(0.01);
+  const blockS = track.sampleAt(0.01 + 18 / track.totalLength);
+  const chaser = createVehicleState('chaser', CAR_SPECS[3], startS.x, startS.y, startS.z, Math.atan2(startS.tx, startS.tz), false);
+  const blocker = createVehicleState('blocker', CAR_SPECS[2], blockS.x, blockS.y, blockS.z, Math.atan2(blockS.tx, blockS.tz), false);
+  chaser.vx = startS.tx * 28;
+  chaser.vz = startS.tz * 28;
+  blocker.vx = blockS.tx * 8;
+  blocker.vz = blockS.tz * 8;
+  let passed = false;
+  for (let step = 0; step < 300; step++) {
+    const ctrl = computeAiControls(chaser, profiles.porsche, track, [chaser, blocker], { dt: 1 / 60, difficulty: 'pro' });
+    stepVehiclePhysics(chaser, ctrl, track, defaultAssists, 1 / 60);
+    stepVehiclePhysics(blocker, { throttle: 0.1, brake: 0, steer: 0, handbrake: false }, track, defaultAssists, 1 / 60);
+    if (chaser.trackT > blocker.trackT + 0.004 && chaser.trackT < 0.5) {
+      passed = true;
+      break;
+    }
+  }
+  assert.ok(passed, 'Expected AI chaser to cleanly steer around and overtake slower blocker');
+
+  // >2.0s stationary anti-stuck recovery on asphalt
+  const pinnedOnRoad = createVehicleState('stuck-road', CAR_SPECS[1], startS.x, startS.y, startS.z, Math.atan2(startS.tx, startS.tz), false);
+  let triggeredReverse = false;
+  for (let step = 0; step < 150; step++) {
+    pinnedOnRoad.vx = 0;
+    pinnedOnRoad.vz = 0;
+    pinnedOnRoad.speedMs = 0;
+    const ctrl = computeAiControls(pinnedOnRoad, profiles.lamborghini, track, [pinnedOnRoad], { dt: 1 / 60, difficulty: 'medium' });
+    if (step > 125 && ctrl.brake > 0.5 && ctrl.throttle === 0) triggeredReverse = true;
+  }
+  assert.ok(triggeredReverse, 'Expected >2.0s stationary AI on asphalt to trigger reverse recovery');
+});
+
+test('upgraded AI drives at competitive GT3 pace and recovers when pinned off-track', () => {
+  const track = new RaceTrack(360, 'alpine-gp');
+  const grid0 = track.getGridTransform(0);
+  const runStint = (difficulty: 'easy' | 'pro') => {
+    const ai = createVehicleState(
+      `ai-${difficulty}`,
+      CAR_SPECS[0],
+      grid0.x,
+      grid0.y,
+      grid0.z,
+      grid0.headingRad,
+      false,
+    );
+    let speedSum = 0;
+    let maxSpeedKmh = 0;
+    let offTrackSteps = 0;
+    for (let i = 0; i < 1500; i++) {
+      const ctrl = computeAiControls(
+        ai,
+        { name: 'AI', personality: 'apex', paceFactor: 1.0, preferredLane: 0, aggression: 0.75 },
+        track,
+        [ai],
+        { dt: 1 / 60, difficulty, gapToPlayerMeters: 0 },
+      );
+      stepVehiclePhysics(ai, ctrl, track, defaultAssists, 1 / 60);
+      speedSum += ai.speedKmh;
+      if (ai.speedKmh > maxSpeedKmh) maxSpeedKmh = ai.speedKmh;
+      if (ai.surface === 'gravel' || ai.surface === 'grass') offTrackSteps++;
+      const lat = maxCornerAbsLat(ai, track);
+      assert.ok(lat <= RUNOFF_HALF_WIDTH + 0.05, `${difficulty} AI clipped barrier at step ${i}: lat=${lat.toFixed(2)}m`);
+    }
+    return { avgSpeedKmh: speedSum / 1500, maxSpeedKmh, offTrackFrac: offTrackSteps / 1500 };
+  };
+
+  const pro = runStint('pro');
+  const easy = runStint('easy');
+  assert.ok(
+    pro.offTrackFrac < 0.05,
+    `Expected Pro AI to stay on asphalt/curbs >95% of the time, got off-track ${(pro.offTrackFrac * 100).toFixed(1)}%`,
+  );
+  assert.ok(pro.avgSpeedKmh > 105, `Expected Pro AI avg speed >105 km/h, got ${pro.avgSpeedKmh.toFixed(1)} km/h`);
+  assert.ok(pro.maxSpeedKmh > 150, `Expected Pro AI max speed >150 km/h, got ${pro.maxSpeedKmh.toFixed(1)} km/h`);
+  assert.ok(
+    pro.avgSpeedKmh > easy.avgSpeedKmh + 6,
+    `Expected Pro AI (${pro.avgSpeedKmh.toFixed(1)}) faster than Easy AI (${easy.avgSpeedKmh.toFixed(1)})`,
+  );
+
+  // Stuck / wall recovery: pin AI near wall facing away at 0 km/h
+  const stuck = createVehicleState(
+    'ai-stuck',
+    CAR_SPECS[0],
+    grid0.x + 12.5,
+    grid0.y,
+    grid0.z,
+    grid0.headingRad + Math.PI * 0.65,
+    false,
+  );
+  let sawReverse = false;
+  for (let i = 0; i < 90; i++) {
+    const ctrl = computeAiControls(
+      stuck,
+      { name: 'AI', personality: 'smooth', paceFactor: 1.0, preferredLane: 0, aggression: 0.5 },
+      track,
+      [stuck],
+      { dt: 1 / 60, difficulty: 'medium' },
+    );
+    if (ctrl.brake > 0.5 && ctrl.throttle === 0) sawReverse = true;
+    stepVehiclePhysics(stuck, ctrl, track, defaultAssists, 1 / 60);
+  }
+  assert.ok(sawReverse, 'Expected pinned AI to trigger reverse recovery maneuver');
+});
+
+test('all track presets form valid non-folding circuits and AI stays inside barriers for 25s', () => {
+  for (const preset of TRACK_PRESETS) {
+    const track = new RaceTrack(360, preset.id);
+    assert.ok(
+      track.totalLength > 800 && track.totalLength < 2600,
+      `Unexpected length on ${preset.id}: ${track.totalLength}`,
+    );
+
+    const grid0 = track.getGridTransform(0);
+    const proj = track.project(grid0.x, grid0.z);
+    assert.equal(proj.surface, 'asphalt', `${preset.id} grid 0 must sit on asphalt`);
+    assert.ok(Math.abs(proj.lateralOffset) < TRACK_HALF_WIDTH, `${preset.id} grid 0 off track`);
+
+    // Ensure no self-folding corners (min radius > runoff half width + 4m)
+    let minRadius = Infinity;
+    for (const s of track.samples) {
+      const k = Math.abs(s.curvature);
+      if (k > 1e-4) minRadius = Math.min(minRadius, 1 / k);
+    }
+    assert.ok(
+      minRadius > RUNOFF_HALF_WIDTH + 4,
+      `${preset.id} min radius too tight: ${minRadius.toFixed(1)}m`,
+    );
+
+    // Pure pursuit AI drives cleanly inside barriers for 25 seconds
+    const car = createVehicleState(
+      `ai-${preset.id}`,
+      CAR_SPECS[0],
+      grid0.x,
+      grid0.y,
+      grid0.z,
+      grid0.headingRad,
+      false,
+    );
+    for (let i = 0; i < 1500; i++) {
+      const ctrl = computeAiControls(
+        car,
+        { name: 'AI', personality: 'smooth', paceFactor: 0.9, preferredLane: 0, aggression: 0.5 },
+        track,
+        [car],
+      );
+      stepVehiclePhysics(car, ctrl, track, defaultAssists, 1 / 60);
+      const lat = maxCornerAbsLat(car, track);
+      assert.ok(
+        lat <= RUNOFF_HALF_WIDTH + 0.05,
+        `${preset.id} AI clipped barrier at step ${i}: lat=${lat.toFixed(2)}m`,
+      );
+    }
+  }
+});
+
+test('track spline forms a smooth closed loop with valid projections and start grid', () => {
+  const track = new RaceTrack(360);
+  assert.ok(track.totalLength > 800 && track.totalLength < 2500, `Unexpected length: ${track.totalLength}`);
+
+  const grid0 = track.getGridTransform(0);
+  const proj = track.project(grid0.x, grid0.z);
+  assert.equal(proj.surface, 'asphalt');
+  assert.ok(Math.abs(proj.lateralOffset) < TRACK_HALF_WIDTH);
+  assert.ok(Number.isFinite(proj.groundY));
+});
+
+test('engine torque curve stays bounded and peaks near peakTorqueRpm', () => {
+  const gtr = CAR_SPECS[0];
+  const atIdle = evaluateTorqueCurve(gtr, gtr.idleRpm);
+  const atPeak = evaluateTorqueCurve(gtr, gtr.peakTorqueRpm);
+  const atRedline = evaluateTorqueCurve(gtr, gtr.maxRpm);
+  assert.ok(atPeak > atIdle);
+  assert.ok(atPeak > atRedline);
+  assert.ok(atPeak <= 1.001 && atPeak >= 0.99);
+});
+
+test('car accelerates smoothly from standstill to >120 km/h and shifts gears automatically', () => {
+  const track = new RaceTrack(360);
+  const start = track.sampleAt(0);
+  const car = createVehicleState(
+    'player',
+    CAR_SPECS[0],
+    start.x,
+    start.y,
+    start.z,
+    Math.atan2(start.tx, start.tz),
+    true,
+  );
+
+  // Simulate 5 seconds of full throttle at 60Hz
+  for (let i = 0; i < 300; i++) {
+    stepVehiclePhysics(
+      car,
+      { throttle: 1, brake: 0, steer: 0, handbrake: false },
+      track,
+      defaultAssists,
+      1 / 60,
+    );
+  }
+
+  assert.ok(car.speedKmh > 120, `Expected >120 km/h after 5s, got ${car.speedKmh.toFixed(1)}`);
+  assert.ok(car.gear >= 2, `Expected automatic upshift to gear >=2, got ${car.gear}`);
+  assert.ok(Number.isFinite(car.x) && Number.isFinite(car.z));
+});
+
+test('braking decelerates car and transfers dynamic load onto front axle', () => {
+  const track = new RaceTrack(360);
+  const start = track.sampleAt(0);
+  const car = createVehicleState(
+    'player',
+    CAR_SPECS[0],
+    start.x,
+    start.y,
+    start.z,
+    Math.atan2(start.tx, start.tz),
+    true,
+  );
+
+  // Accelerate first
+  for (let i = 0; i < 120; i++) {
+    stepVehiclePhysics(car, { throttle: 1, brake: 0, steer: 0, handbrake: false }, track, defaultAssists, 1 / 60);
+  }
+  const speedBeforeBrake = car.speedMs;
+  assert.ok(speedBeforeBrake > 20);
+
+  // Hard brake for 0.6s
+  for (let i = 0; i < 36; i++) {
+    stepVehiclePhysics(car, { throttle: 0, brake: 1, steer: 0, handbrake: false }, track, defaultAssists, 1 / 60);
+  }
+
+  const frontLoad = car.wheels[0].loadN + car.wheels[1].loadN;
+  const rearLoad = car.wheels[2].loadN + car.wheels[3].loadN;
+  assert.ok(car.speedMs < speedBeforeBrake - 5, 'Car should decelerate significantly under braking');
+  assert.ok(frontLoad > rearLoad, `Expected frontLoad (${frontLoad}) > rearLoad (${rearLoad}) during braking`);
+});
+
+test('steering right turns car clockwise (decreases heading) and handbrake increases drift angle', () => {
+  const track = new RaceTrack(360);
+  const start = track.sampleAt(0.02);
+  const car = createVehicleState(
+    'player',
+    CAR_SPECS[2], // Drift S15
+    start.x,
+    start.y,
+    start.z,
+    Math.atan2(start.tx, start.tz),
+    true,
+  );
+
+  // Build speed on straight
+  for (let i = 0; i < 120; i++) {
+    stepVehiclePhysics(car, { throttle: 1, brake: 0, steer: 0, handbrake: false }, track, defaultAssists, 1 / 60);
+  }
+  const headingBefore = car.heading;
+
+  // Steer right with handbrake tap
+  let peakDrift = 0;
+  for (let i = 0; i < 45; i++) {
+    stepVehiclePhysics(
+      car,
+      { throttle: 0.8, brake: 0, steer: 1, handbrake: i < 20 },
+      track,
+      { abs: true, tcs: false, esc: false, transmission: 'auto' },
+      1 / 60,
+    );
+    peakDrift = Math.max(peakDrift, Math.abs(car.driftAngleDeg));
+  }
+
+  assert.ok(car.heading < headingBefore - 0.1, 'Steering right should rotate heading negatively (clockwise)');
+  assert.ok(peakDrift > 8, `Expected meaningful drift angle with handbrake, got ${peakDrift.toFixed(1)} deg`);
+});
+
+test('car-to-car collision separates overlapping vehicles cleanly', () => {
+  const a = createVehicleState('a', CAR_SPECS[0], 0, 0, 0, 0, true);
+  const b = createVehicleState('b', CAR_SPECS[1], 0, 0, 3.5, 0, false);
+  a.vz = 12;
+  b.vz = 2;
+
+  const impact = resolveCarToCarCollision(a, b);
+  assert.ok(impact > 0);
+  assert.ok(Math.hypot(b.x - a.x, b.z - a.z) >= 2.4);
+  assert.ok(b.vz > a.vz, 'Trailing faster car should transfer forward momentum');
+});
+
+test('AI driver produces valid steering and throttle on circuit', () => {
+  const track = new RaceTrack(360);
+  const grid = track.getGridTransform(0);
+  const ai = createVehicleState('ai-1', CAR_SPECS[1], grid.x, grid.y, grid.z, grid.headingRad, false);
+  const ctrl = computeAiControls(
+    ai,
+    { name: 'Rival', personality: 'apex', paceFactor: 0.92, preferredLane: 0, aggression: 0.5 },
+    track,
+    [ai],
+  );
+  assert.ok(ctrl.throttle > 0.3);
+  assert.ok(Math.abs(ctrl.steer) <= 1);
+});
+
+test('race session validates checkpoints, advances laps, and finishes 3-lap race', () => {
+  const session = createRaceSession(
+    'race',
+    [
+      { id: 'player', name: 'Du', isPlayer: true, startT: 0.98 },
+      { id: 'ai-1', name: 'K. Weber', isPlayer: false, startT: 0.99 },
+    ],
+    2,
+  );
+
+  // Crossing start from grid starts lap 1 without counting a lap
+  let res = updateRaceSession(
+    session,
+    [
+      { id: 'player', t: 0.02 },
+      { id: 'ai-1', t: 0.03 },
+    ],
+    { isDrifting: false, driftAngleDeg: 0, speedMs: 25, onAsphalt: true },
+    'APEX GT-R',
+    1.0,
+    null,
+  );
+  assert.equal(res.lapCompletedByPlayer, false);
+  assert.equal(session.racers[0].lap, 1);
+
+  // Pass checkpoints across lap 1 and lap 2
+  const steps = [0.26, 0.52, 0.78, 0.92, 0.04, 0.28, 0.54, 0.79, 0.93, 0.05];
+  for (const t of steps) {
+    res = updateRaceSession(
+      session,
+      [
+        { id: 'player', t },
+        { id: 'ai-1', t: Math.max(0, t - 0.01) },
+      ],
+      { isDrifting: true, driftAngleDeg: 22, speedMs: 30, onAsphalt: true },
+      'APEX GT-R',
+      3.5,
+      null,
+    );
+  }
+
+  assert.equal(session.finished, true);
+  assert.ok(session.finishSnapshot !== null);
+  assert.equal(session.finishSnapshot?.position, 1);
+  assert.ok((session.finishSnapshot?.driftScore ?? 0) > 0);
+  assert.equal(formatLapTime(65.43), '01:05.43');
+});
+
+test('computeMaxSteerAngle strictly decreases as speed increases across all cars', () => {
+  for (const spec of CAR_SPECS) {
+    const a20 = computeMaxSteerAngle(spec, 20 / 3.6);
+    const a80 = computeMaxSteerAngle(spec, 80 / 3.6);
+    const a160 = computeMaxSteerAngle(spec, 160 / 3.6);
+    const a240 = computeMaxSteerAngle(spec, 240 / 3.6);
+    assert.ok(a20 > a80, `${spec.id}: expected lock@20 (${a20}) > lock@80 (${a80})`);
+    assert.ok(a80 > a160, `${spec.id}: expected lock@80 (${a80}) > lock@160 (${a160})`);
+    assert.ok(a160 > a240, `${spec.id}: expected lock@160 (${a160}) > lock@240 (${a240})`);
+  }
+});
+
+test('slower speed produces significantly tighter turning radius than higher speed', () => {
+  const track = new RaceTrack(360);
+  const start = track.sampleAt(0.02);
+  const measureTurnRadius = (kmh: number) => {
+    const car = createVehicleState(
+      'test',
+      CAR_SPECS[0],
+      start.x,
+      start.y,
+      start.z,
+      Math.atan2(start.tx, start.tz),
+      true,
+    );
+    const v = kmh / 3.6;
+    car.vx = Math.sin(car.heading) * v;
+    car.vz = Math.cos(car.heading) * v;
+    for (let i = 0; i < 60; i++) {
+      stepVehiclePhysics(car, { throttle: 0.25, brake: 0, steer: 1, handbrake: false }, track, defaultAssists, 1 / 60);
+    }
+    return {
+      radius: car.speedMs / Math.max(1e-4, Math.abs(car.yawRate)),
+      driftDeg: car.driftAngleDeg,
+    };
+  };
+
+  const r25 = measureTurnRadius(25);
+  const r80 = measureTurnRadius(80);
+  const r160 = measureTurnRadius(160);
+  assert.ok(r25.radius < 7.0, `Expected tight low-speed radius <7m at 25 km/h, got ${r25.radius.toFixed(2)}m`);
+  assert.ok(r25.radius < r80.radius, `Expected R(25)=${r25.radius.toFixed(1)} < R(80)=${r80.radius.toFixed(1)}`);
+  assert.ok(r80.radius < r160.radius, `Expected R(80)=${r80.radius.toFixed(1)} < R(160)=${r160.radius.toFixed(1)}`);
+});
+
+test('steering at standstill produces zero phantom motion or yaw rotation', () => {
+  const track = new RaceTrack(360);
+  const start = track.sampleAt(0);
+  const car = createVehicleState(
+    'player',
+    CAR_SPECS[0],
+    start.x,
+    start.y,
+    start.z,
+    Math.atan2(start.tx, start.tz),
+    true,
+  );
+  const initHeading = car.heading;
+  for (let i = 0; i < 60; i++) {
+    stepVehiclePhysics(car, { throttle: 0, brake: 0, steer: 1, handbrake: false }, track, defaultAssists, 1 / 60);
+  }
+  assert.equal(car.speedMs, 0);
+  assert.equal(car.heading, initHeading);
+  assert.ok(car.steerAngleRad > 0.4, 'Front wheels should turn even while parked');
+});
+
+test('reverse steering right rotates heading positively (nose swings left, rear swings right)', () => {
+  const track = new RaceTrack(360);
+  const start = track.sampleAt(0.02);
+  const car = createVehicleState(
+    'player',
+    CAR_SPECS[0],
+    start.x,
+    start.y,
+    start.z,
+    Math.atan2(start.tx, start.tz),
+    true,
+  );
+  car.gear = -1;
+  const initHeading = car.heading;
+  for (let i = 0; i < 60; i++) {
+    stepVehiclePhysics(
+      car,
+      { throttle: 0.45, brake: 0, steer: 1, handbrake: false },
+      track,
+      { abs: true, tcs: true, esc: false, transmission: 'manual' },
+      1 / 60,
+    );
+  }
+  assert.ok(car.vLong < -2, `Expected car moving backwards, got vLong=${car.vLong.toFixed(2)}`);
+  assert.ok(car.heading > initHeading + 0.08, `Expected reverse+right to increase heading, got ${car.heading - initHeading}`);
+});
+
+test('high-speed steering at 200 km/h on APEX GT-R remains planted and controlled', () => {
+  const track = new RaceTrack(360);
+  const start = track.sampleAt(0);
+  const car = createVehicleState(
+    'player',
+    CAR_SPECS[0],
+    start.x,
+    start.y,
+    start.z,
+    Math.atan2(start.tx, start.tz),
+    true,
+  );
+  const v = 200 / 3.6;
+  car.vx = Math.sin(car.heading) * v;
+  car.vz = Math.cos(car.heading) * v;
+  car.gear = 4;
+
+  let maxDrift = 0;
+  for (let i = 0; i < 60; i++) {
+    stepVehiclePhysics(car, { throttle: 0.5, brake: 0, steer: 1, handbrake: false }, track, defaultAssists, 1 / 60);
+    maxDrift = Math.max(maxDrift, Math.abs(car.driftAngleDeg));
+  }
+  assert.ok(maxDrift < 15, `Expected planted high-speed cornering (<15 deg drift), got ${maxDrift.toFixed(1)} deg`);
+});
+
+test('track spline has zero self-folding corners (min radius > runoff half width + 4m)', () => {
+  const track = new RaceTrack(360);
+  let minRadius = Infinity;
+  for (const s of track.samples) {
+    const absK = Math.abs(s.curvature);
+    if (absK > 1e-4) {
+      minRadius = Math.min(minRadius, 1 / absK);
+    }
+  }
+  assert.ok(
+    minRadius > RUNOFF_HALF_WIDTH + 4,
+    `Expected minRadius > ${RUNOFF_HALF_WIDTH + 4}m, got ${minRadius.toFixed(1)}m`,
+  );
+});
+
+test('pure pursuit AI drives smoothly inside track corridor for 25 seconds', () => {
+  const track = new RaceTrack(360);
+  const grid = track.getGridTransform(0);
+  const ai = createVehicleState('ai-1', CAR_SPECS[1], grid.x, grid.y, grid.z, grid.headingRad, false);
+  ai.trackT = grid.t;
+  const profile = { name: 'Rival', personality: 'apex' as const, paceFactor: 0.9, preferredLane: 0, aggression: 0.5 };
+
+  let maxLat = 0;
+  for (let i = 0; i < 25 * 60; i++) {
+    const ctrl = computeAiControls(ai, profile, track, [ai]);
+    stepVehiclePhysics(ai, ctrl, track, defaultAssists, 1 / 60);
+    maxLat = Math.max(maxLat, Math.abs(ai.lateralOffset));
+  }
+  assert.ok(maxLat < RUNOFF_HALF_WIDTH, `AI left corridor: maxLat=${maxLat.toFixed(2)}m`);
+  assert.ok(ai.trackT > 0.2 && ai.trackT < 0.95, `Expected significant track progress, got trackT=${ai.trackT.toFixed(3)}`);
+});
+
+test('waiting on starting grid behind finish line never triggers false lap completion', () => {
+  const session = createRaceSession(
+    'race',
+    [{ id: 'player', name: 'Du', isPlayer: true, startT: 0.97 }],
+    3,
+  );
+
+  // Simulate waiting several frames on the grid behind start/finish
+  for (const t of [0.97, 0.975, 0.98, 0.985, 0.99]) {
+    const res = updateRaceSession(
+      session,
+      [{ id: 'player', t }],
+      { isDrifting: false, driftAngleDeg: 0, speedMs: 8, onAsphalt: true },
+      'APEX GT-R',
+      0.2,
+      null,
+    );
+    assert.equal(res.lapCompletedByPlayer, false);
+    assert.equal(session.racers[0].maxCheckpointPassed, 0);
+  }
+
+  // Crossing the start/finish line onto lap 1 must stay on lap 1 with no lap time recorded
+  const crossRes = updateRaceSession(
+    session,
+    [{ id: 'player', t: 0.02 }],
+    { isDrifting: false, driftAngleDeg: 0, speedMs: 22, onAsphalt: true },
+    'APEX GT-R',
+    0.5,
+    null,
+  );
+  assert.equal(crossRes.lapCompletedByPlayer, false);
+  assert.equal(session.racers[0].lap, 1);
+  assert.equal(session.racers[0].bestLapTimeSec, null);
+});
+
+test('head-on 90deg barrier crash keeps all 4 OBB corners strictly inside Armco wall', () => {
+  const track = new RaceTrack(360);
+  const start = track.sampleAt(0.0);
+  // Face right wall (-X at heading = -PI/2)
+  const car = createVehicleState('player', CAR_SPECS[0], start.x - 10, start.y, start.z, -Math.PI / 2, true);
+  const v = 140 / 3.6;
+  car.vx = -v;
+  car.vz = 0;
+
+  let maxCornerLat = 0;
+  for (let i = 0; i < 90; i++) {
+    stepVehiclePhysics(car, { throttle: 1, brake: 0, steer: 0, handbrake: false }, track, defaultAssists, 1 / 60);
+    maxCornerLat = Math.max(maxCornerLat, maxCornerAbsLat(car, track));
+  }
+  assert.ok(
+    maxCornerLat <= RUNOFF_HALF_WIDTH,
+    `Car corner clipped through barrier: maxCornerLat=${maxCornerLat.toFixed(3)}m > ${RUNOFF_HALF_WIDTH}m`,
+  );
+});
+
+test('reverse perpendicular barrier crash keeps rear wing and bumper strictly inside wall', () => {
+  const track = new RaceTrack(360);
+  const start = track.sampleAt(0.0);
+  // Face left (+X at heading = +PI/2) and reverse straight into right barrier (-X)
+  const car = createVehicleState('player', CAR_SPECS[0], start.x - 11, start.y, start.z, Math.PI / 2, true);
+  car.gear = -1;
+  car.vx = -14;
+  car.vz = 0;
+
+  let maxCornerLat = 0;
+  for (let i = 0; i < 90; i++) {
+    stepVehiclePhysics(
+      car,
+      { throttle: 0.7, brake: 0, steer: 0, handbrake: false },
+      track,
+      { abs: true, tcs: true, esc: true, transmission: 'manual' },
+      1 / 60,
+    );
+    maxCornerLat = Math.max(maxCornerLat, maxCornerAbsLat(car, track));
+  }
+  assert.ok(
+    maxCornerLat <= RUNOFF_HALF_WIDTH,
+    `Rear clipped through barrier: maxCornerLat=${maxCornerLat.toFixed(3)}m > ${RUNOFF_HALF_WIDTH}m`,
+  );
+});
+
+test('glancing 30deg barrier impact at 150 km/h deflects cleanly with zero corner clipping', () => {
+  const track = new RaceTrack(360);
+  const start = track.sampleAt(0.0);
+  const car = createVehicleState('player', CAR_SPECS[0], start.x - 11, start.y, start.z, -Math.PI / 6, true);
+  const v = 150 / 3.6;
+  car.vx = Math.sin(car.heading) * v;
+  car.vz = Math.cos(car.heading) * v;
+
+  let maxCornerLat = 0;
+  let peakImpact = 0;
+  for (let i = 0; i < 90; i++) {
+    stepVehiclePhysics(car, { throttle: 0.4, brake: 0, steer: 0, handbrake: false }, track, defaultAssists, 1 / 60);
+    maxCornerLat = Math.max(maxCornerLat, maxCornerAbsLat(car, track));
+    peakImpact = Math.max(peakImpact, car.lastImpactIntensity);
+  }
+  assert.ok(maxCornerLat <= RUNOFF_HALF_WIDTH, `Corner clipped on glancing hit: ${maxCornerLat.toFixed(3)}m`);
+  assert.ok(peakImpact > 0.2, `Expected positive impact intensity, got ${peakImpact.toFixed(3)}`);
+});
+
+test('2D SAT OBB car-to-car nose-to-tail collision prevents overlapping at 3.0m spacing', () => {
+  const a = createVehicleState('a', CAR_SPECS[0], 0, 0, 0, 0, true);
+  const b = createVehicleState('b', CAR_SPECS[1], 0, 0, 3.0, 0, false);
+  a.vz = 15;
+  b.vz = 4;
+
+  const impact = resolveCarToCarCollision(a, b);
+  assert.ok(impact > 0, 'Expected SAT collision detected at 3.0m nose-to-tail spacing');
+  assert.ok(b.z - a.z >= 4.7, `Expected cars separated cleanly >=4.7m, got ${(b.z - a.z).toFixed(2)}m`);
+  assert.ok(b.vz > a.vz, 'Trailing faster car should transfer forward momentum');
+});
+
+test('4-wheel trail-braking with ABS+ESC at 180 km/h stays controlled without spinning out', () => {
+  const track = new RaceTrack(360);
+  const start = track.sampleAt(0.0);
+  const car = createVehicleState('player', CAR_SPECS[0], start.x, start.y, start.z, Math.atan2(start.tx, start.tz), true);
+  const v = 180 / 3.6;
+  car.vx = Math.sin(car.heading) * v;
+  car.vz = Math.cos(car.heading) * v;
+  car.gear = 4;
+
+  let maxDrift = 0;
+  for (let i = 0; i < 60; i++) {
+    stepVehiclePhysics(car, { throttle: 0, brake: 1, steer: 1, handbrake: false }, track, defaultAssists, 1 / 60);
+    maxDrift = Math.max(maxDrift, Math.abs(car.driftAngleDeg));
+  }
+  assert.ok(car.speedKmh < 155, `Expected strong deceleration under trail-braking, got ${car.speedKmh.toFixed(1)} km/h`);
+  assert.ok(maxDrift < 25, `Expected controlled trail-braking (<25 deg drift), got ${maxDrift.toFixed(1)} deg`);
+});
+
+test('RWD Ferrari 296 GT3 tracks dead straight under 5s full throttle with zero spin-out', () => {
+  const track = new RaceTrack(360);
+  const start = track.sampleAt(0.0);
+  const startHeading = Math.atan2(start.tx, start.tz);
+  const car = createVehicleState('player', CAR_SPECS[0], start.x, start.y, start.z, startHeading, true);
+  assert.equal(car.spec.drivetrain, 'RWD');
+
+  for (let i = 0; i < 300; i++) {
+    stepVehiclePhysics(car, { throttle: 1, brake: 0, steer: 0, handbrake: false }, track, defaultAssists, 1 / 60);
+  }
+  assert.ok(car.speedKmh > 150, `Expected >150 km/h after 5s straight, got ${car.speedKmh.toFixed(1)}`);
+  assert.ok(Math.abs(car.heading - startHeading) < 0.01, `Expected dead-straight heading (<0.01 rad), got ${(car.heading - startHeading).toFixed(4)}`);
+  const perpDrift = Math.abs(
+    -(car.x - start.x) * Math.cos(startHeading) + (car.z - start.z) * Math.sin(startHeading),
+  );
+  assert.ok(perpDrift < 0.05, `Expected perpendicular straight-line drift (<0.05 m), got ${perpDrift.toFixed(4)}`);
+});
+
+test('engine braking decelerates noticeably faster in 2nd gear than in 6th gear', () => {
+  const track = new RaceTrack(360);
+  const start = track.sampleAt(0.0);
+  const heading = Math.atan2(start.tx, start.tz);
+  const v = 100 / 3.6;
+  const manualAssists: DrivingAssists = { abs: true, tcs: true, esc: true, transmission: 'manual' };
+
+  const lowGearCar = createVehicleState('low', CAR_SPECS[0], start.x, start.y, start.z, heading, true);
+  lowGearCar.vx = Math.sin(heading) * v;
+  lowGearCar.vz = Math.cos(heading) * v;
+  lowGearCar.gear = 2;
+  lowGearCar.rpm = 6500;
+
+  const highGearCar = createVehicleState('high', CAR_SPECS[0], start.x, start.y, start.z, heading, true);
+  highGearCar.vx = Math.sin(heading) * v;
+  highGearCar.vz = Math.cos(heading) * v;
+  highGearCar.gear = 6;
+  highGearCar.rpm = 2600;
+
+  for (let i = 0; i < 60; i++) {
+    stepVehiclePhysics(lowGearCar, { throttle: 0, brake: 0, steer: 0, handbrake: false }, track, manualAssists, 1 / 60);
+    stepVehiclePhysics(highGearCar, { throttle: 0, brake: 0, steer: 0, handbrake: false }, track, manualAssists, 1 / 60);
+  }
+  assert.ok(
+    lowGearCar.speedKmh < highGearCar.speedKmh - 2.0,
+    `Expected 2nd gear (${lowGearCar.speedKmh.toFixed(1)}) to engine-brake faster than 6th gear (${highGearCar.speedKmh.toFixed(1)})`,
+  );
+});
+
+test('aero downforce increases total tire load and lateral grip at 200 km/h vs 60 km/h', () => {
+  const track = new RaceTrack(360);
+  const start = track.sampleAt(0.0);
+  const heading = Math.atan2(start.tx, start.tz);
+
+  const slowCar = createVehicleState('slow', CAR_SPECS[0], start.x, start.y, start.z, heading, true);
+  slowCar.vx = Math.sin(heading) * (60 / 3.6);
+  slowCar.vz = Math.cos(heading) * (60 / 3.6);
+  slowCar.gear = 2;
+
+  const fastCar = createVehicleState('fast', CAR_SPECS[0], start.x, start.y, start.z, heading, true);
+  fastCar.vx = Math.sin(heading) * (200 / 3.6);
+  fastCar.vz = Math.cos(heading) * (200 / 3.6);
+  fastCar.gear = 5;
+
+  for (let i = 0; i < 20; i++) {
+    stepVehiclePhysics(slowCar, { throttle: 0.2, brake: 0, steer: 0, handbrake: false }, track, defaultAssists, 1 / 60);
+    stepVehiclePhysics(fastCar, { throttle: 0.5, brake: 0, steer: 0, handbrake: false }, track, defaultAssists, 1 / 60);
+  }
+
+  const staticWeight = CAR_SPECS[0].massKg * 9.81;
+  const slowLoad = slowCar.wheels.reduce((sum, w) => sum + w.loadN, 0);
+  const fastLoad = fastCar.wheels.reduce((sum, w) => sum + w.loadN, 0);
+  assert.ok(fastLoad > staticWeight + 1500, `Expected significant aero downforce at 200 km/h (${fastLoad.toFixed(0)}N vs ${staticWeight.toFixed(0)}N)`);
+  assert.ok(fastLoad > slowLoad + 1200, `Expected much higher load at 200 km/h (${fastLoad.toFixed(0)}N) than 60 km/h (${slowLoad.toFixed(0)}N)`);
+
+  // Verify higher lateral cornering acceleration at 200 km/h once high-speed steering settles
+  for (let i = 0; i < 45; i++) {
+    stepVehiclePhysics(slowCar, { throttle: 0.2, brake: 0, steer: 1, handbrake: false }, track, defaultAssists, 1 / 60);
+    stepVehiclePhysics(fastCar, { throttle: 0.4, brake: 0, steer: 1, handbrake: false }, track, defaultAssists, 1 / 60);
+  }
+  assert.ok(
+    Math.abs(fastCar.accelLat) > Math.abs(slowCar.accelLat),
+    `Expected higher aero lateral grip at 200 km/h (${fastCar.accelLat.toFixed(2)} vs ${slowCar.accelLat.toFixed(2)} m/s^2)`,
+  );
+});
+
+test('ABS triggers absActive and preserves stronger steering response than locked wheels without ABS', () => {
+  const track = new RaceTrack(360);
+  const start = track.sampleAt(0.0);
+  const heading = Math.atan2(start.tx, start.tz);
+  const v = 160 / 3.6;
+
+  const absCar = createVehicleState('abs', CAR_SPECS[0], start.x, start.y, start.z, heading, true);
+  absCar.vx = Math.sin(heading) * v;
+  absCar.vz = Math.cos(heading) * v;
+  absCar.gear = 4;
+
+  const noAbsCar = createVehicleState('noabs', CAR_SPECS[0], start.x, start.y, start.z, heading, true);
+  noAbsCar.vx = Math.sin(heading) * v;
+  noAbsCar.vz = Math.cos(heading) * v;
+  noAbsCar.gear = 4;
+
+  let sawAbs = false;
+  for (let i = 0; i < 45; i++) {
+    stepVehiclePhysics(absCar, { throttle: 0, brake: 1, steer: 1, handbrake: false }, track, { abs: true, tcs: true, esc: true, transmission: 'auto' }, 1 / 60);
+    stepVehiclePhysics(noAbsCar, { throttle: 0, brake: 1, steer: 1, handbrake: false }, track, { abs: false, tcs: true, esc: true, transmission: 'auto' }, 1 / 60);
+    if (absCar.absActive) sawAbs = true;
+  }
+
+  assert.ok(sawAbs, 'Expected ABS to actively intervene during full-brake turn-in');
+  assert.ok(
+    Math.abs(absCar.heading - heading) > Math.abs(noAbsCar.heading - heading),
+    `Expected ABS steering change (${Math.abs(absCar.heading - heading).toFixed(3)}) > locked-wheel no-ABS (${Math.abs(noAbsCar.heading - heading).toFixed(3)})`,
+  );
+});
+
+test('TCS intervenes on aggressive RWD corner launch and ESC damps forced oversteer', () => {
+  const track = new RaceTrack(360);
+  const start = track.sampleAt(0.0);
+  const heading = Math.atan2(start.tx, start.tz);
+
+  // TCS check: full-throttle 1st gear launch while steering hard
+  const tcsCar = createVehicleState('tcs', CAR_SPECS[0], start.x, start.y, start.z, heading, true);
+  tcsCar.vx = Math.sin(heading) * 10;
+  tcsCar.vz = Math.cos(heading) * 10;
+  tcsCar.gear = 1;
+  let sawTcs = false;
+  for (let i = 0; i < 40; i++) {
+    stepVehiclePhysics(tcsCar, { throttle: 1, brake: 0, steer: 1, handbrake: false }, track, { abs: true, tcs: true, esc: true, transmission: 'manual' }, 1 / 60);
+    if (tcsCar.tcsActive) sawTcs = true;
+  }
+  assert.ok(sawTcs, 'Expected TCS to intervene on aggressive 1st-gear RWD corner acceleration');
+
+  // ESC check: inject sudden yaw spin at 140 km/h
+  const escOn = createVehicleState('escOn', CAR_SPECS[0], start.x, start.y, start.z, heading, true);
+  const escOff = createVehicleState('escOff', CAR_SPECS[0], start.x, start.y, start.z, heading, true);
+  for (const c of [escOn, escOff]) {
+    c.vx = Math.sin(heading) * (140 / 3.6);
+    c.vz = Math.cos(heading) * (140 / 3.6);
+    c.gear = 3;
+    c.yawRate = -1.6; // Forced clockwise oversteer
+  }
+  let sawEsc = false;
+  for (let i = 0; i < 30; i++) {
+    stepVehiclePhysics(escOn, { throttle: 0.2, brake: 0, steer: 0, handbrake: false }, track, { abs: true, tcs: true, esc: true, transmission: 'auto' }, 1 / 60);
+    stepVehiclePhysics(escOff, { throttle: 0.2, brake: 0, steer: 0, handbrake: false }, track, { abs: true, tcs: true, esc: false, transmission: 'auto' }, 1 / 60);
+    if (escOn.escActive) sawEsc = true;
+  }
+  assert.ok(sawEsc, 'Expected ESC to actively intervene during forced oversteer');
+  assert.ok(
+    Math.abs(escOn.yawRate) < Math.abs(escOff.yawRate),
+    `Expected ESC ON yaw rate (${Math.abs(escOn.yawRate).toFixed(2)}) < ESC OFF (${Math.abs(escOff.yawRate).toFixed(2)})`,
+  );
+});
+
+test('aerodynamic slipstream reduces drag behind a close leader and ignores distant or off-line cars', () => {
+  const leader = createVehicleState('lead', CAR_SPECS[0], 0, 0, 14, 0, false);
+  const follower = createVehicleState('follow', CAR_SPECS[0], 0, 0, 0, 0, true);
+  const distant = createVehicleState('far', CAR_SPECS[0], 0, 0, -45, 0, false);
+  const offline = createVehicleState('side', CAR_SPECS[0], 5.5, 0, 0, 0, false);
+  for (const c of [leader, follower, distant, offline]) {
+    c.vz = 55;
+    c.speedMs = 55;
+    c.speedKmh = 55 * 3.6;
+  }
+
+  for (let i = 0; i < 60; i++) {
+    updateVehicleSlipstreams([leader, follower, distant, offline], 1 / 60);
+  }
+  assert.ok(follower.slipstreamFactor > 0.5, `Expected strong slipstream behind close leader, got ${follower.slipstreamFactor.toFixed(3)}`);
+  assert.equal(leader.slipstreamFactor, 0, 'Leader should receive zero slipstream');
+  assert.equal(distant.slipstreamFactor, 0, 'Distant car beyond max dist should receive zero slipstream');
+  assert.equal(offline.slipstreamFactor, 0, 'Off-line car outside corridor should receive zero slipstream');
+});
+
+test('downshift triggers exhaust backfirePulse on combustion GT3 cars and stays zero on electric Porsche Mission X', () => {
+  const track = new RaceTrack(360);
+  const start = track.sampleAt(0);
+  const heading = Math.atan2(start.tx, start.tz);
+  const manualAssists: DrivingAssists = { abs: true, tcs: true, esc: true, transmission: 'manual' };
+
+  const ferrari = createVehicleState('f', CAR_SPECS[0], start.x, start.y, start.z, heading, true);
+  const porsche = createVehicleState('p', CAR_SPECS[3], start.x, start.y, start.z, heading, true);
+  for (const c of [ferrari, porsche]) {
+    c.vx = Math.sin(heading) * 40;
+    c.vz = Math.cos(heading) * 40;
+    c.gear = 4;
+  }
+
+  stepVehiclePhysics(ferrari, { throttle: 0, brake: 0.4, steer: 0, handbrake: false, shiftDown: true }, track, manualAssists, 1 / 60);
+  stepVehiclePhysics(porsche, { throttle: 0, brake: 0.4, steer: 0, handbrake: false, shiftDown: true }, track, manualAssists, 1 / 60);
+
+  assert.equal(ferrari.gear, 3);
+  assert.equal(porsche.gear, 3);
+  assert.ok(ferrari.backfirePulse > 0.5, `Expected combustion Ferrari backfirePulse > 0.5, got ${ferrari.backfirePulse.toFixed(3)}`);
+  assert.equal(porsche.backfirePulse, 0, `Expected electric Porsche backfirePulse === 0, got ${porsche.backfirePulse.toFixed(3)}`);
+});
+
+test('All 12 CAR_SPECS accelerate, steer, and brake cleanly with finite physics values', () => {
+  assert.equal(CAR_SPECS.length, 12);
+  const track = new RaceTrack(360);
+  const start = track.getGridTransform(0);
+  for (const spec of CAR_SPECS) {
+    const car = createVehicleState(spec.id, spec, start.x, start.y, start.z, start.headingRad, true);
+    for (let i = 0; i < 120; i++) {
+      stepVehiclePhysics(car, { throttle: 1, brake: 0, steer: 0.05, handbrake: false }, track, defaultAssists, 1 / 60);
+    }
+    assert.ok(Number.isFinite(car.x) && Number.isFinite(car.z) && Number.isFinite(car.speedKmh), `${spec.id} must stay finite under throttle`);
+    assert.ok(car.speedKmh > 25, `${spec.id} must accelerate cleanly (got ${car.speedKmh.toFixed(1)} km/h)`);
+    const vBeforeBrake = car.speedKmh;
+    for (let i = 0; i < 30; i++) {
+      stepVehiclePhysics(car, { throttle: 0, brake: 1, steer: 0, handbrake: false }, track, defaultAssists, 1 / 60);
+    }
+    assert.ok(Number.isFinite(car.speedKmh) && car.speedKmh < vBeforeBrake, `${spec.id} must decelerate under braking`);
+  }
+});
+
+test('APEX X-1000 HYPER reaches 400+ km/h and stays planted under high-speed cornering', () => {
+  const apexSpec = CAR_SPECS.find((c) => c.modelKey === 'apex1000');
+  assert.ok(apexSpec, 'apex1000 spec must exist in CAR_SPECS');
+  const track = new RaceTrack(360);
+  const flatWorld = {
+    sampleGround: () => ({ surface: 'asphalt' as const, groundY: 0, slopeX: 0, slopeZ: 0 }),
+    resolveCornerCollision: () => null,
+    getDistrictName: () => 'TEST SALT FLATS',
+  };
+  const car = createVehicleState('apex-test', apexSpec, 0, 0, 0, 0, true);
+  let maxSpeed = 0;
+  // 22 seconds of full throttle on flat open asphalt
+  for (let i = 0; i < 22 * 60; i++) {
+    stepVehiclePhysics(
+      car,
+      { throttle: 1, brake: 0, steer: 0, handbrake: false },
+      track,
+      defaultAssists,
+      1 / 60,
+      flatWorld,
+    );
+    if (car.speedKmh > maxSpeed) maxSpeed = car.speedKmh;
+  }
+  assert.ok(Number.isFinite(maxSpeed) && maxSpeed >= 395, `Expected APEX X-1000 >= 395 km/h (got ${maxSpeed.toFixed(1)} km/h)`);
+
+  // Aggressive steering at 250+ km/h must stay finite, high-grip, and spin-free
+  car.vx = 0;
+  car.vz = 72; // ~259 km/h straight along +Z
+  car.heading = 0;
+  car.yawRate = 0;
+  car.speedMs = 72;
+  car.speedKmh = 72 * 3.6;
+  for (let i = 0; i < 90; i++) {
+    stepVehiclePhysics(
+      car,
+      { throttle: 0.7, brake: 0, steer: 0.75, handbrake: false },
+      track,
+      defaultAssists,
+      1 / 60,
+      flatWorld,
+    );
+    assert.ok(Number.isFinite(car.x) && Number.isFinite(car.z) && Number.isFinite(car.yawRate));
+    assert.ok(Math.abs(car.rearSlipAngleRad) < 0.75, `Expected no spinout at high speed (rearSlip=${car.rearSlipAngleRad.toFixed(2)})`);
+  }
+});
+
+test('All 12 CAR_SPECS turn in responsively and stay stable through sustained corners', () => {
+  const track = new RaceTrack(360);
+  const flatWorld = {
+    sampleGround: () => ({ surface: 'asphalt' as const, groundY: 0, slopeX: 0, slopeZ: 0 }),
+    resolveCornerCollision: () => null,
+    getDistrictName: () => 'SKIDPAD',
+  };
+  for (const spec of CAR_SPECS) {
+    const car = createVehicleState(`turn-${spec.id}`, spec, 0, 0, 0, 0, true);
+    car.vz = 32; // ~115 km/h
+    car.speedMs = 32;
+    car.speedKmh = 32 * 3.6;
+    car.gear = 3;
+    for (let i = 0; i < 60; i++) {
+      stepVehiclePhysics(car, { throttle: 0.55, brake: 0, steer: 0.85, handbrake: false }, track, defaultAssists, 1 / 60, flatWorld);
+      assert.ok(Number.isFinite(car.heading) && Number.isFinite(car.yawRate), `${spec.id} finite heading/yawRate`);
+    }
+    const turnedDeg = Math.abs((car.heading * 180) / Math.PI);
+    assert.ok(turnedDeg > 18 && turnedDeg < 130, `${spec.id} expected crisp controlled turn (18..130 deg), got ${turnedDeg.toFixed(1)} deg`);
+  }
+});
+
+test('Steep 18% uphill slope and concave compression at 300 km/h never sinks below groundY', () => {
+  const ferrari = CAR_SPECS[0];
+  const track = new RaceTrack(360);
+  // Flat valley for z < 40, then smooth concave transition ramping to 18% uphill grade
+  const groundHeightAt = (z: number): number => {
+    if (z <= 40) return 0;
+    if (z < 60) {
+      const t = (z - 40) / 20;
+      return 0.18 * 10 * t * t; // quadratic concave transition matching slope 0 -> 0.18
+    }
+    return 0.18 * 10 + 0.18 * (z - 60);
+  };
+  const groundSlopeAt = (z: number): number => {
+    if (z <= 40) return 0;
+    if (z < 60) return 0.18 * ((z - 40) / 20);
+    return 0.18;
+  };
+  const slopeWorld = {
+    sampleGround: (_x: number, z: number) => ({
+      surface: 'asphalt' as const,
+      groundY: groundHeightAt(z),
+      slopeX: 0,
+      slopeZ: groundSlopeAt(z),
+    }),
+    sampleGroundPure: (_x: number, z: number) => ({
+      surface: 'asphalt' as const,
+      groundY: groundHeightAt(z),
+      slopeX: 0,
+      slopeZ: groundSlopeAt(z),
+    }),
+    resolveCornerCollision: () => null,
+    getDistrictName: () => 'EAU ROUGE TEST',
+  };
+
+  const car = createVehicleState('spa-slope-test', ferrari, 0, 0, 10, 0, true);
+  car.vz = 83.3; // 300 km/h straight along +Z
+  car.speedMs = 83.3;
+  car.speedKmh = 300;
+  car.gear = 6;
+
+  for (let i = 0; i < 90; i++) {
+    stepVehiclePhysics(car, { throttle: 1, brake: 0, steer: 0, handbrake: false }, track, defaultAssists, 1 / 60, slopeWorld);
+    const exactY = groundHeightAt(car.z);
+    assert.ok(car.y >= exactY - 1e-4, `Car sank below asphalt at z=${car.z.toFixed(1)}: y=${car.y.toFixed(3)} < ground=${exactY.toFixed(3)}`);
+  }
+  assert.ok(car.z > 80, `Car should have climbed well up the hill, got z=${car.z.toFixed(1)}`);
+  assert.ok(car.roadPitchRad < -0.14, `Expected nose-up negative roadPitchRad on 18% uphill, got ${car.roadPitchRad.toFixed(3)}`);
+});
+
+test('Hungaroring & Spa 1:1 splines form valid closed loops and 3 AI rivals race cleanly for 20s', () => {
+  const circuits: ReadonlyArray<{ id: 'hungaroring' | 'spa'; minLen: number; maxLen: number; anchor: { x: number; z: number } }> = [
+    { id: 'hungaroring', minLen: 4000, maxLen: 4800, anchor: { x: -222, z: 382.6 } },
+    { id: 'spa', minLen: 6500, maxLen: 7500, anchor: { x: -91.82, z: -748.91 } },
+  ];
+
+  for (const c of circuits) {
+    const tr = createGlbCircuitTrack(c.id, GLB_CIRCUIT_CONTROL_POINTS[c.id], c.anchor);
+    assert.ok(
+      tr.totalLength >= c.minLen && tr.totalLength <= c.maxLen,
+      `${c.id} length ${tr.totalLength.toFixed(0)}m outside [${c.minLen}, ${c.maxLen}]`,
+    );
+    for (const s of tr.samples) {
+      assert.ok(Number.isFinite(s.x) && Number.isFinite(s.y) && Number.isFinite(s.z) && Number.isFinite(s.curvature));
+    }
+
+    const aiProfiles: readonly AiDriverProfile[] = [
+      { name: 'AI 1', personality: 'apex', paceFactor: 1.0, preferredLane: -1.2, aggression: 0.85, seed: 1.1 },
+      { name: 'AI 2', personality: 'latebraker', paceFactor: 0.99, preferredLane: 1.2, aggression: 0.85, seed: 2.2 },
+      { name: 'AI 3', personality: 'smooth', paceFactor: 0.98, preferredLane: 0.0, aggression: 0.80, seed: 3.3 },
+    ];
+    const cars = aiProfiles.map((_, i) => {
+      const slot = tr.getGridTransform(i);
+      const v = createVehicleState(`ai-${c.id}-${i}`, CAR_SPECS[i], slot.x, slot.y, slot.z, slot.headingRad, false);
+      v.trackT = slot.t;
+      return v;
+    });
+    const openMock = {
+      sampleGround: (x: number, z: number) => {
+        const p = tr.project(x, z, 0);
+        return { surface: 'asphalt' as const, groundY: p.groundY, slopeX: 0, slopeZ: 0 };
+      },
+      resolveCornerCollision: () => null,
+      getDistrictName: () => c.id.toUpperCase(),
+      enforceSplineBarrier: true,
+    };
+
+    for (let step = 0; step < 20 * 60; step++) {
+      for (let i = 0; i < cars.length; i++) {
+        const ctrl = computeAiControls(cars[i], aiProfiles[i], tr, cars, { dt: 1 / 60, difficulty: 'pro' });
+        stepVehiclePhysics(cars[i], ctrl, tr, defaultAssists, 1 / 60, openMock);
+        assert.ok(Number.isFinite(cars[i].x) && Number.isFinite(cars[i].z), `${c.id} AI-${i} must stay finite`);
+      }
+    }
+    for (let i = 0; i < cars.length; i++) {
+      assert.ok(
+        cars[i].trackT > 0.08 && cars[i].trackT < 0.5,
+        `${c.id} AI-${i} should have progressed cleanly along track spline (trackT=${cars[i].trackT.toFixed(3)})`,
+      );
+      assert.ok(
+        Math.abs(cars[i].lateralOffset) < 6.5,
+        `${c.id} AI-${i} should stay near racing corridor (lat=${cars[i].lateralOffset.toFixed(1)}m)`,
+      );
+    }
+  }
+});
+
+test('DEFAULT_GAME_SETTINGS defines exactly 20 valid settings', () => {
+  assert.equal(GAME_SETTINGS_COUNT, 20);
+  assert.equal(Object.keys(DEFAULT_GAME_SETTINGS).length, 20);
+  assert.ok(DEFAULT_GAME_SETTINGS.motionBlurIntensity <= 0.25, 'Default motion blur should be minimal');
+  assert.equal(DEFAULT_GAME_SETTINGS.glbCircuitAiEnabled, true, 'AI rivals enabled on Spa & Hungaroring by default');
+});
+
+test('Critically damped 4-wheel suspension absorbs alternating 7cm curbs at 180 km/h with zero wheel sinking', () => {
+  const ferrari = CAR_SPECS[0];
+  const track = new RaceTrack(360);
+  // Alternating 7 cm rumble curbs on left side (-X) simulating aggressive Les Combes curb riding
+  const curbHeight = (x: number, z: number): number => {
+    if (x < 0) return Math.floor(z * 1.4) % 2 === 0 ? 0.07 : 0.0;
+    return 0;
+  };
+  const curbWorld = {
+    sampleGround: (x: number, z: number) => ({
+      surface: x < 0 ? ('curb' as const) : ('asphalt' as const),
+      groundY: curbHeight(x, z),
+      slopeX: 0,
+      slopeZ: 0,
+    }),
+    sampleGroundPure: (x: number, z: number) => ({
+      surface: x < 0 ? ('curb' as const) : ('asphalt' as const),
+      groundY: curbHeight(x, z),
+      slopeX: 0,
+      slopeZ: 0,
+    }),
+    resolveCornerCollision: () => null,
+    getDistrictName: () => 'LES COMBES CURBS',
+  };
+
+  const car = createVehicleState('curb-test', ferrari, -0.5, 0, 0, 0, true);
+  car.vz = 50; // 180 km/h straight along +Z
+  car.speedMs = 50;
+  car.speedKmh = 180;
+  car.gear = 4;
+
+  const lf = ferrari.wheelbaseM * (1 - ferrari.frontWeightBias);
+  const lr = ferrari.wheelbaseM * ferrari.frontWeightBias;
+  const halfT = ferrari.trackWidthM * 0.5;
+  let maxRollRate = 0;
+
+  for (let i = 0; i < 120; i++) {
+    stepVehiclePhysics(car, { throttle: 0.6, brake: 0, steer: 0, handbrake: false }, track, defaultAssists, 1 / 60, curbWorld);
+    maxRollRate = Math.max(maxRollRate, Math.abs(car.roadRollVel));
+    const sinUp = Math.sin(-car.roadPitchRad);
+    const sinLeftUp = Math.sin(car.roadRollRad);
+    // Verify all 4 wheels stay strictly above the local curb/asphalt surface (FL/RL = +X left, FR/RR = -X right)
+    const wheelChecks = [
+      { wx: car.x + halfT, wz: car.z + lf, yOff: lf * sinUp + halfT * sinLeftUp },
+      { wx: car.x - halfT, wz: car.z + lf, yOff: lf * sinUp - halfT * sinLeftUp },
+      { wx: car.x + halfT, wz: car.z - lr, yOff: -lr * sinUp + halfT * sinLeftUp },
+      { wx: car.x - halfT, wz: car.z - lr, yOff: -lr * sinUp - halfT * sinLeftUp },
+    ];
+    for (const wc of wheelChecks) {
+      const roadY = curbHeight(wc.wx, wc.wz);
+      const wheelBottomY = car.y + wc.yOff;
+      assert.ok(wheelBottomY >= roadY - 1e-4, `Wheel sank below curb at z=${wc.wz.toFixed(1)}: bottom=${wheelBottomY.toFixed(4)} < road=${roadY.toFixed(4)}`);
+    }
+    assert.equal(car.bodyHeaveM, 0, 'Artificial sine-wave curb bounce must be disabled');
+  }
+  assert.ok(maxRollRate <= 1.36, `Expected critically damped bounded roll rate, got ${maxRollRate.toFixed(3)} rad/s`);
+});
+
+test('Dynamic weight transfer dives on braking and rolls smoothly in corners with positive ground clearance', () => {
+  const ferrari = CAR_SPECS[0];
+  const track = new RaceTrack(360);
+  const flatWorld = {
+    sampleGround: () => ({ surface: 'asphalt' as const, groundY: 0, slopeX: 0, slopeZ: 0 }),
+    sampleGroundPure: () => ({ surface: 'asphalt' as const, groundY: 0, slopeX: 0, slopeZ: 0 }),
+    resolveCornerCollision: () => null,
+    getDistrictName: () => 'FLAT',
+  };
+
+  const car = createVehicleState('wt-test', ferrari, 0, 0, 0, 0, true);
+  car.vz = 55;
+  car.speedMs = 55;
+  car.speedKmh = 55 * 3.6;
+  car.gear = 5;
+
+  for (let i = 0; i < 45; i++) {
+    stepVehiclePhysics(car, { throttle: 0, brake: 1, steer: 0.7, handbrake: false }, track, defaultAssists, 1 / 60, flatWorld);
+  }
+  assert.ok(car.bodyPitchRad > 0.004, `Expected nose-down positive bodyPitchRad under hard braking, got ${car.bodyPitchRad.toFixed(4)}`);
+  assert.ok(Math.abs(car.bodyRollRad) > 0.004, `Expected subtle cornering bodyRollRad, got ${car.bodyRollRad.toFixed(4)}`);
+  assert.ok(Number.isFinite(car.bodyPitchVel) && Number.isFinite(car.bodyRollVel));
+});
+
+test('AAA mouse-flick camera blur stays zero on normal drags and caps cleanly on sudden whips', () => {
+  const dt = 1 / 60;
+  // Gentle / normal pans must stay 100% razor sharp
+  const slow = computeMouseFlickBlurVector(0.5, 0.0, 0, dt, 0.2);
+  const medium = computeMouseFlickBlurVector(1.5, 0.4, 0.8, dt, 1.0);
+  assert.equal(slow.x, 0);
+  assert.equal(slow.y, 0);
+  assert.equal(medium.x, 0);
+  assert.equal(medium.y, 0);
+
+  // Strong sudden whip triggers subtle directional blur in whip direction
+  const whip = computeMouseFlickBlurVector(4.8, 0.0, 0, dt, 0.2);
+  const whipMag = Math.hypot(whip.x, whip.y);
+  assert.ok(whipMag > 0.001 && whipMag <= RADIAL_BLUR_CONFIG.camBlurMouseMax, `Unexpected whip blur mag: ${whipMag}`);
+
+  // Extreme whip stays strictly clamped below AAA cap
+  const extreme = computeMouseFlickBlurVector(25.0, 10.0, 0, dt, 1.0);
+  assert.ok(
+    Math.hypot(extreme.x, extreme.y) <= RADIAL_BLUR_CONFIG.camBlurMouseMax + 1e-6,
+    'Extreme whip must stay strictly capped',
+  );
+
+  // Zero setting disables flick blur completely
+  const disabled = computeMouseFlickBlurVector(12.0, 0, 0, dt, 0);
+  assert.equal(disabled.x, 0);
+  assert.equal(disabled.y, 0);
+});
+
+test('Multi-layer RPM audio crossfade keeps continuous energy and peaks in order', () => {
+  const idle = computeRpmLayerWeights(0.05);
+  const low = computeRpmLayerWeights(0.35);
+  const mid = computeRpmLayerWeights(0.62);
+  const high = computeRpmLayerWeights(0.95);
+
+  assert.ok(idle.idle > 0.9 && idle.high === 0, 'Idle band should dominate low RPM');
+  assert.ok(low.low > 0.9 && low.idle === 0, 'Low band should dominate lower-mid RPM');
+  assert.ok(mid.mid > 0.9 && mid.low === 0, 'Mid band should dominate upper-mid RPM');
+  assert.ok(high.high > 0.9 && high.mid === 0, 'High band should dominate redline RPM');
+
+  for (let i = 0; i <= 40; i++) {
+    const r = i / 40;
+    const w = computeRpmLayerWeights(r);
+    const sum = w.idle + w.low + w.mid + w.high;
+    assert.ok(w.idle >= 0 && w.idle <= 1);
+    assert.ok(w.low >= 0 && w.low <= 1);
+    assert.ok(w.mid >= 0 && w.mid <= 1);
+    assert.ok(w.high >= 0 && w.high <= 1);
+    assert.ok(sum > 0.65, `RPM energy dropped too low at r=${r.toFixed(2)}: sum=${sum.toFixed(2)}`);
+  }
+
+  assert.equal(computeLayerPlaybackRate(0.0, 0.9), 0.72);
+  assert.equal(computeLayerPlaybackRate(1.0, 0.1), 1.42);
+  assert.ok(Math.abs(computeLayerPlaybackRate(0.5, 0.5) - 1.0) < 1e-6);
+});
+
+test('loadGameSettings accepts dash camera perspective and keeps 20 settings', () => {
+  const prevWin = (globalThis as { window?: unknown }).window;
+  try {
+    (globalThis as { window?: unknown }).window = {
+      localStorage: {
+        getItem: (k: string) =>
+          k === SETTINGS_STORAGE_KEY ? JSON.stringify({ cameraMode: 'dash' }) : null,
+      },
+    };
+    const loaded = loadGameSettings();
+    assert.equal(loaded.cameraMode, 'dash');
+    assert.equal(Object.keys(loaded).length, 20);
+  } finally {
+    if (prevWin === undefined) delete (globalThis as { window?: unknown }).window;
+    else (globalThis as { window?: unknown }).window = prevWin;
+  }
+});
+
+test('Off-throttle turn-in produces stronger steering angle (~10-18%) than full throttle', () => {
+  const ferrari = CAR_SPECS[0];
+  const track = new RaceTrack(360);
+  const carOff = createVehicleState('off-thr', ferrari, 0, 0, 0, 0, true);
+  const carOn = createVehicleState('on-thr', ferrari, 0, 0, 0, 0, true);
+  carOff.vz = 32;
+  carOff.speedMs = 32;
+  carOff.speedKmh = 115.2;
+  carOff.gear = 3;
+  carOn.vz = 32;
+  carOn.speedMs = 32;
+  carOn.speedKmh = 115.2;
+  carOn.gear = 3;
+
+  for (let i = 0; i < 12; i++) {
+    stepVehiclePhysics(carOff, { throttle: 0.0, brake: 0, steer: 0.9, handbrake: false }, track, defaultAssists, 1 / 60);
+    stepVehiclePhysics(carOn, { throttle: 1.0, brake: 0, steer: 0.9, handbrake: false }, track, defaultAssists, 1 / 60);
+  }
+
+  const ratio = Math.abs(carOff.steerAngleRad) / Math.max(1e-4, Math.abs(carOn.steerAngleRad));
+  assert.ok(ratio >= 1.10 && ratio <= 1.24, `Expected off-throttle steer boost ~10-18%, got ${((ratio - 1) * 100).toFixed(1)}%`);
+  assert.equal(DEFAULT_GAME_SETTINGS.baseFov, 58);
+});
+
+test('All 5 real 1:1 GLB circuits form valid closed RaceTrack loops and AI rivals drive cleanly', () => {
+  const ids = ['hungaroring', 'spa', 'silverstone', 'imola', 'zandvoort'] as const;
+  const aiProfile: AiDriverProfile = {
+    name: 'Test AI',
+    personality: 'smooth',
+    paceFactor: 0.98,
+    preferredLane: 0.0,
+    aggression: 0.7,
+    brakeBiasM: 0,
+    imperfectionAmp: 0.01,
+    seed: 1.5,
+  };
+
+  for (const id of ids) {
+    const pts = GLB_CIRCUIT_CONTROL_POINTS[id];
+    assert.ok(pts && pts.length >= 120, `Expected >= 120 control points for ${id}`);
+    const track = createGlbCircuitTrack(id, pts, { x: pts[0].x, z: pts[0].z });
+    assert.ok(
+      track.totalLength >= 3800 && track.totalLength <= 7500,
+      `Expected ${id} length in 3800..7500m, got ${track.totalLength.toFixed(0)}m`,
+    );
+
+    // Verify 3 AI rivals spawn and advance cleanly with finite positions and zero NaNs
+    for (let slot = 0; slot < 3; slot++) {
+      const g = track.getGridTransform(slot);
+      const ai = createVehicleState(`ai-${id}-${slot}`, CAR_SPECS[slot], g.x, g.y, g.z, g.headingRad, false);
+      const startProgress = ai.trackT;
+      for (let step = 0; step < 90; step++) {
+        const ctrl = computeAiControls(ai, aiProfile, track, [ai], {
+          dt: 1 / 60,
+          difficulty: 'medium',
+          gapToPlayerMeters: 0,
+        });
+        stepVehiclePhysics(ai, ctrl, track, defaultAssists, 1 / 60);
+      }
+      assert.ok(
+        Number.isFinite(ai.x) && Number.isFinite(ai.y) && Number.isFinite(ai.z) && Number.isFinite(ai.speedKmh),
+        `${id} AI ${slot} produced non-finite state`,
+      );
+      assert.ok(ai.speedKmh > 15, `${id} AI ${slot} should accelerate cleanly (got ${ai.speedKmh.toFixed(1)} km/h)`);
+      assert.notEqual(ai.trackT, startProgress, `${id} AI ${slot} track progress did not advance`);
+    }
+  }
+});
+
+test('Expanded paint palette, 6-language i18n dictionary, and strictly 20 game settings', () => {
+  assert.ok(PLAYER_PAINTS.length >= 14, `Expected >= 14 paint presets, got ${PLAYER_PAINTS.length}`);
+  const orig = PLAYER_PAINTS.find((p) => p.id === 'silver');
+  assert.ok(orig && orig.paintHex === null, 'Original (silver) paint must keep paintHex === null');
+
+  assert.equal(LANGUAGES.length, 6);
+  for (const lang of LANGUAGES) {
+    const dict = TRANSLATIONS[lang.code];
+    assert.ok(dict, `Missing translation dict for ${lang.code}`);
+    assert.ok(dict.trackSelect.selectCarBtn.length > 0);
+    assert.ok(dict.carSelect.startRaceBtn.length > 0);
+    assert.ok(dict.loading.title.length > 0);
+    for (let n = 1; n <= 20; n++) {
+      assert.ok(dict.settings.items[n]?.label.length > 0, `Missing setting ${n} label in ${lang.code}`);
+      assert.ok(dict.settings.items[n]?.desc.length > 0, `Missing setting ${n} desc in ${lang.code}`);
+    }
+  }
+
+  assert.equal(Object.keys(DEFAULT_GAME_SETTINGS).length, 20);
+  assert.equal(GAME_SETTINGS_COUNT, 20);
+});
+
+test('All 12 CAR_SPECS expose realistic topSpeedKmh, zeroToHundredSec, and engineLabel specs', () => {
+  assert.equal(CAR_SPECS.length, 12);
+  for (const spec of CAR_SPECS) {
+    assert.ok(spec.topSpeedKmh >= 280 && spec.topSpeedKmh <= 450, `${spec.id} topSpeedKmh out of range: ${spec.topSpeedKmh}`);
+    assert.ok(spec.zeroToHundredSec >= 0.8 && spec.zeroToHundredSec <= 4.5, `${spec.id} 0-100 out of range: ${spec.zeroToHundredSec}`);
+    assert.ok(spec.engineLabel.trim().length > 0, `${spec.id} missing engineLabel`);
+  }
+  const silverstonePts = GLB_CIRCUIT_CONTROL_POINTS.silverstone;
+  const silverstoneTrack = createGlbCircuitTrack('silverstone', silverstonePts, {
+    x: silverstonePts[0].x,
+    z: silverstonePts[0].z,
+  });
+  assert.ok(
+    silverstoneTrack.totalLength >= 5500 && silverstoneTrack.totalLength <= 6200,
+    `Expected Silverstone length in 5500..6200m, got ${silverstoneTrack.totalLength.toFixed(0)}m`,
+  );
+
+  // Zandvoort must run clockwise (signed area > 0 in XZ) starting under the Start/Finish gantry heading South (+Z)
+  const zPts = GLB_CIRCUIT_CONTROL_POINTS.zandvoort;
+  let zArea2 = 0;
+  for (let i = 0; i < zPts.length; i++) {
+    const a = zPts[i];
+    const b = zPts[(i + 1) % zPts.length];
+    zArea2 += a.x * b.z - b.x * a.z;
+  }
+  assert.ok(zArea2 > 0, `Expected Zandvoort clockwise direction (signedArea > 0), got ${zArea2.toFixed(0)}`);
+  assert.ok(Math.hypot(zPts[0].x - 245, zPts[0].z - 1) < 10, `Expected Zandvoort start near (245, 1), got (${zPts[0].x}, ${zPts[0].z})`);
+  assert.ok(zPts[1].z > zPts[0].z, `Expected Zandvoort initial heading South (+Z), got z0=${zPts[0].z} -> z1=${zPts[1].z}`);
+
+  // Spa Eau Rouge/Raidillon recorded racing line must stay on the real track corridor between curbs (never drifting onto runoff)
+  const spaPts = GLB_CIRCUIT_CONTROL_POINTS.spa;
+  const spaTrack = createGlbCircuitTrack('spa', spaPts, { x: spaPts[0].x, z: spaPts[0].z });
+  for (const [rx, rz] of [
+    [155, -505],
+    [172, -470],
+  ] as const) {
+    const p = spaTrack.project(rx, rz);
+    assert.ok(
+      Math.abs(p.lateralOffset) < 6.5,
+      `Expected Spa Eau Rouge (${rx}, ${rz}) within <6.5m of recorded racing line, got lat=${p.lateralOffset.toFixed(2)}m`,
+    );
+  }
+});
+
+test('Car-to-car rear-end bounce separates OBBs, damages player, reduces top speed above 50%, and resets cleanly', () => {
+  const player = createVehicleState('player', CAR_SPECS[0], 0, 0, 0, 0, true);
+  const ai = createVehicleState('ai-0', CAR_SPECS[1], 0, 0, 4.4, 0, false);
+  player.vz = 120 / 3.6; // 33.3 m/s
+  ai.vz = 40 / 3.6; // 11.1 m/s
+
+  const contact: CarCollisionContact = {
+    impactSpeedMs: 0,
+    intensity: 0,
+    worldX: 0,
+    worldY: 0,
+    worldZ: 0,
+    nx: 0,
+    nz: 0,
+    localAX: 0,
+    localAY: 0,
+    localAZ: 0,
+    localBX: 0,
+    localBY: 0,
+    localBZ: 0,
+  };
+  const intensity = resolveCarToCarCollision(player, ai, contact);
+  assert.ok(intensity > 0.7, `Expected strong collision intensity, got ${intensity}`);
+  assert.ok(ai.z - player.z >= 4.74, `OBBs must separate cleanly (gap=${(ai.z - player.z).toFixed(2)}m)`);
+  assert.ok(player.vz < 120 / 3.6 - 10, `Player should decelerate sharply after rear-ending AI (vz=${player.vz.toFixed(2)})`);
+  assert.ok(ai.vz > 40 / 3.6 + 10, `AI should be bounced forward strongly (vz=${ai.vz.toFixed(2)})`);
+  assert.ok(player.damage > 0.25, `Player should accumulate >25% damage on 80 km/h delta impact (got ${player.damage})`);
+  assert.ok(ai.damage === 0, 'Only player car tracks repairable player damage');
+  assert.ok(contact.localAZ > 1.5, `Contact point on player should be near front nose (localAZ=${contact.localAZ.toFixed(2)})`);
+
+  // Compare full-throttle acceleration over 3s when undamaged vs 92% damaged
+  const track = new RaceTrack(360);
+  const s = track.sampleAt(0);
+  const healthy = createVehicleState('healthy', CAR_SPECS[0], s.x, s.y, s.z, Math.atan2(s.tx, s.tz), true);
+  const damaged = createVehicleState('damaged', CAR_SPECS[0], s.x, s.y, s.z, Math.atan2(s.tx, s.tz), true);
+  damaged.damage = 0.92;
+  healthy.vx = damaged.vx = s.tx * 55;
+  healthy.vz = damaged.vz = s.tz * 55;
+  healthy.gear = damaged.gear = 5;
+  for (let i = 0; i < 360; i++) {
+    stepVehiclePhysics(healthy, { throttle: 1, brake: 0, steer: 0, handbrake: false }, track, defaultAssists, 1 / 120);
+    stepVehiclePhysics(damaged, { throttle: 1, brake: 0, steer: 0, handbrake: false }, track, defaultAssists, 1 / 120);
+  }
+  assert.ok(damaged.speedMs < healthy.speedMs - 1.0, `Damaged car (>50%) should accelerate slower (healthy=${healthy.speedKmh.toFixed(1)}, dmg=${damaged.speedKmh.toFixed(1)})`);
+
+  resetVehicleDamage(player);
+  assert.equal(player.damage, 0);
+  assert.equal(player.damagePullBias, 0);
+});
+
+test('Car-to-car side-swipe pushes laterally and induces realistic yaw kick', () => {
+  const a = createVehicleState('player', CAR_SPECS[0], 0, 0, 0, 0, true);
+  const b = createVehicleState('ai-0', CAR_SPECS[1], 1.95, 0, 0.85, 0, false);
+  a.vx = 6.5;
+  a.vz = 25;
+  b.vx = -2.0;
+  b.vz = 25;
+
+  const intensity = resolveCarToCarCollision(a, b);
+  assert.ok(intensity > 0.3, `Expected clear side-swipe intensity, got ${intensity}`);
+  assert.ok(a.vx < 6.5 - 3, `Side-swipe should bounce player back left (vx=${a.vx.toFixed(2)})`);
+  assert.ok(b.vx > -2.0 + 3, `Side-swipe should push AI right (vx=${b.vx.toFixed(2)})`);
+  assert.ok(Math.abs(a.yawRate) > 0.01 && Math.abs(b.yawRate) > 0.01, `Side-swipe should induce yaw kick on both cars`);
+});
+
+test('Damage cooldown prevents repeated 120Hz scrape ticks from stacking instant 100% damage', () => {
+  const player = createVehicleState('player', CAR_SPECS[3], 0, 0, 0, 0, true);
+  const ai = createVehicleState('ai-0', CAR_SPECS[0], 0, 0, 4.4, 0, false);
+  // First hard impact deals damage and arms cooldown
+  player.vz = 28;
+  ai.vz = 5;
+  resolveCarToCarCollision(player, ai);
+  const afterFirstHit = player.damage;
+  assert.ok(afterFirstHit > 0.1 && afterFirstHit < 0.45, `First hit damage should be bounded (got ${afterFirstHit})`);
+
+  // Immediate follow-up tick within cooldown must NOT stack more damage
+  player.z = 0;
+  ai.z = 4.4;
+  player.vz = 28;
+  ai.vz = 5;
+  resolveCarToCarCollision(player, ai);
+  assert.equal(player.damage, afterFirstHit, 'Damage must not stack during damageCooldown window');
+});
+
+test('Player car has ZERO spline invisible wall on GLB circuits (30m off-spline on open asphalt stays free)', () => {
+  const tr = createGlbCircuitTrack('spa', GLB_CIRCUIT_CONTROL_POINTS.spa, { x: -91.82, z: -748.91 });
+  const s = tr.sampleAt(0.05);
+  const outAngle = Math.atan2(s.rx, s.rz);
+  const player = createVehicleState('player', CAR_SPECS[0], s.x, s.y, s.z, outAngle, true);
+  player.vx = s.rx * 45;
+  player.vz = s.rz * 45;
+  player.gear = 3;
+
+  const openMock = {
+    sampleGround: (x: number, z: number) => {
+      const p = tr.project(x, z, 0);
+      return { surface: 'asphalt' as const, groundY: p.groundY, slopeX: 0, slopeZ: 0 };
+    },
+    resolveCornerCollision: () => null,
+    raycastWall: () => null,
+    hasGroundAt: () => true,
+    getMinTrackY: () => tr.minY,
+    getDistrictName: () => 'SPA',
+    enforceSplineBarrier: true,
+  };
+
+  let maxAbsLat = 0;
+  for (let step = 0; step < 120; step++) {
+    stepVehiclePhysics(player, { throttle: 1, brake: 0, steer: 0, handbrake: false }, tr, defaultAssists, 1 / 120, openMock);
+    maxAbsLat = Math.max(maxAbsLat, Math.abs(player.lateralOffset));
+    assert.equal(player.lastImpactIntensity, 0, 'Player must NEVER hit an invisible spline wall on open asphalt');
+  }
+  assert.ok(
+    maxAbsLat > tr.barrierHalfWidth + 10,
+    `Expected player to drive freely past barrierHalfWidth (${tr.barrierHalfWidth}m), maxAbsLat=${maxAbsLat.toFixed(1)}m`,
+  );
+});
+
+test('6 horizontal bumper raycasts bounce player off real 3D wall at 280+ km/h with sparks & damage', () => {
+  const tr = createGlbCircuitTrack('spa', GLB_CIRCUIT_CONTROL_POINTS.spa, { x: -91.82, z: -748.91 });
+  const player = createVehicleState('player', CAR_SPECS[0], 0, 0, 0, Math.PI * 0.5, true);
+  player.vx = 80; // 288 km/h straight toward +X wall at x = 6.0
+  player.vz = 0;
+  player.gear = 5;
+
+  const wallX = 6.0;
+  const wallMock = {
+    sampleGround: () => ({ surface: 'asphalt' as const, groundY: 0, slopeX: 0, slopeZ: 0 }),
+    resolveCornerCollision: () => null,
+    raycastWall: (ox: number, _oy: number, oz: number, dx: number, dz: number, maxDist: number) => {
+      if (dx <= 1e-6) return null;
+      const t = (wallX - ox) / dx;
+      if (t < 0 || t > maxDist) return null;
+      return { dist: t, hitX: wallX, hitZ: oz + dz * t, nx: -1, nz: 0 };
+    },
+    hasGroundAt: () => true,
+    getMinTrackY: () => -10,
+    getDistrictName: () => 'SPA',
+    enforceSplineBarrier: true,
+  };
+
+  let sawBounce = false;
+  for (let step = 0; step < 120; step++) {
+    stepVehiclePhysics(player, { throttle: 1, brake: 0, steer: 0, handbrake: false }, tr, defaultAssists, 1 / 120, wallMock);
+    if (player.lastImpactIntensity > 0.25) sawBounce = true;
+    assert.ok(player.x < wallX + 0.05, `Player tunneled past real 3D wall x=${wallX}: got x=${player.x.toFixed(2)}`);
+  }
+  assert.ok(sawBounce, 'Expected real 3D wall hit via horizontal bumper raycast');
+  assert.ok(player.damage > 0, 'Expected real 3D wall impact to register bodywork damage');
+});
+
+test('Forward map-edge ground probe gently blocks void drop and minTrackY recovers fall', () => {
+  const tr = createGlbCircuitTrack('spa', GLB_CIRCUIT_CONTROL_POINTS.spa, { x: -91.82, z: -748.91 });
+  const player = createVehicleState('player', CAR_SPECS[0], 0, 0, 0, 0, true);
+  player.vz = 15;
+  player.lastSafeX = 0;
+  player.lastSafeY = 0;
+  player.lastSafeZ = 0;
+
+  // Map mesh ends at z = 4.0
+  const edgeMock = {
+    sampleGround: () => ({ surface: 'asphalt' as const, groundY: 0, slopeX: 0, slopeZ: 0 }),
+    resolveCornerCollision: () => null,
+    hasGroundAt: (_x: number, z: number) => z <= 4.0,
+    getMinTrackY: () => -5,
+    getDistrictName: () => 'SPA',
+  };
+  for (let step = 0; step < 60; step++) {
+    stepVehiclePhysics(player, { throttle: 1, brake: 0, steer: 0, handbrake: false }, tr, defaultAssists, 1 / 120, edgeMock);
+  }
+  assert.ok(player.z < 4.5, `Expected forward map-edge ground probe to stop car before void z=4.0, got z=${player.z.toFixed(2)}`);
+});
+
+test('customTrackLines JSON export and useExactLine keep idealLaneOffset strictly at 0', () => {
+  const pts = GLB_CIRCUIT_CONTROL_POINTS.spa;
+  const json = formatCustomLineJson('spa', pts.slice(0, 15));
+  const parsed = JSON.parse(json) as { circuitId: string; spacingM: number; pointCount: number; points: Array<{ x: number; y: number; z: number }> };
+  assert.equal(parsed.circuitId, 'spa');
+  assert.equal(parsed.spacingM, RECORD_SAMPLE_SPACING_M);
+  assert.equal(parsed.pointCount, 15);
+  assert.equal(parsed.points.length, 15);
+
+  const exactTrack = createGlbCircuitTrack('spa', pts, { x: pts[0].x, z: pts[0].z }, { useExactLine: true });
+  for (const s of exactTrack.samples) {
+    assert.equal(s.idealLaneOffset, 0, 'useExactLine must follow recorded points with zero lateral offset');
+  }
+});
+
+test('Perfected standard recorded circuits (spa, hungaroring, imola) form seamless uniform exact loops with valid braking profiles', () => {
+  const recorded: ReadonlyArray<{
+    id: 'spa' | 'hungaroring' | 'imola';
+    anchor: { x: number; z: number };
+    minLen: number;
+    maxLen: number;
+  }> = [
+    { id: 'spa', anchor: { x: -91.82, z: -748.91 }, minLen: 6850, maxLen: 7100 },
+    { id: 'hungaroring', anchor: { x: -222.0, z: 382.6 }, minLen: 4200, maxLen: 4450 },
+    { id: 'imola', anchor: { x: 203.7, z: -384.6 }, minLen: 4780, maxLen: 5000 },
+  ];
+
+  for (const c of recorded) {
+    const pts = GLB_CIRCUIT_CONTROL_POINTS[c.id];
+    const n = pts.length;
+    assert.ok(n >= 550, `${c.id} expected dense perfected spline (>=550 pts), got ${n}`);
+
+    let minSeg = Infinity;
+    let maxSeg = 0;
+    for (let i = 0; i < n; i++) {
+      const a = pts[i];
+      const b = pts[(i + 1) % n];
+      const d = Math.hypot(b.x - a.x, b.y - a.y, b.z - a.z);
+      minSeg = Math.min(minSeg, d);
+      maxSeg = Math.max(maxSeg, d);
+    }
+    assert.ok(minSeg >= 5.5, `${c.id} has duplicate/tight segment ${minSeg.toFixed(2)}m`);
+    assert.ok(maxSeg <= 8.5, `${c.id} has gap segment ${maxSeg.toFixed(2)}m`);
+
+    // Seam turn angle at wrap boundary must be smooth (< 15°)
+    const pPrev = pts[n - 1];
+    const pCurr = pts[0];
+    const pNext = pts[1];
+    const v1x = pCurr.x - pPrev.x;
+    const v1z = pCurr.z - pPrev.z;
+    const v2x = pNext.x - pCurr.x;
+    const v2z = pNext.z - pCurr.z;
+    const seamDeg =
+      Math.abs(Math.atan2(v1x * v2z - v1z * v2x, v1x * v2x + v1z * v2z)) * (180 / Math.PI);
+    assert.ok(seamDeg < 15, `${c.id} seam kink too sharp: ${seamDeg.toFixed(2)}°`);
+
+    // Default createGlbCircuitTrack must honor useExactLine (idealLaneOffset === 0 everywhere)
+    const tr = createGlbCircuitTrack(c.id, pts, c.anchor);
+    assert.ok(
+      tr.totalLength >= c.minLen && tr.totalLength <= c.maxLen,
+      `${c.id} length ${tr.totalLength.toFixed(1)}m outside [${c.minLen}..${c.maxLen}]`,
+    );
+    let minRecSpeed = Infinity;
+    let maxRecSpeed = 0;
+    for (const s of tr.samples) {
+      assert.equal(s.idealLaneOffset, 0, `${c.id} standard recorded line must keep idealLaneOffset === 0`);
+      minRecSpeed = Math.min(minRecSpeed, s.recommendedSpeedMs);
+      maxRecSpeed = Math.max(maxRecSpeed, s.recommendedSpeedMs);
+    }
+    assert.ok(maxRecSpeed >= 75, `${c.id} expected full-throttle straight speed >= 75 m/s, got ${maxRecSpeed.toFixed(1)}`);
+    assert.ok(minRecSpeed <= 42, `${c.id} expected tight-corner braking speed <= 42 m/s, got ${minRecSpeed.toFixed(1)}`);
+  }
+});
+
+test('Emergency Y safety net recovers car when falling >5m below track elevation', () => {
+  const tr = createGlbCircuitTrack('spa', GLB_CIRCUIT_CONTROL_POINTS.spa, { x: -91.82, z: -748.91 });
+  const s = tr.sampleAt(0.02);
+  const player = createVehicleState('player', CAR_SPECS[0], s.x, s.y, s.z, Math.atan2(s.tx, s.tz), true);
+  player.lastSafeX = s.x;
+  player.lastSafeY = s.y;
+  player.lastSafeZ = s.z;
+  player.lastSafeHeading = Math.atan2(s.tx, s.tz);
+
+  // Drop car 12m beneath the road in mock collider
+  const voidMock = {
+    sampleGround: () => ({ surface: 'asphalt' as const, groundY: s.y - 12, slopeX: 0, slopeZ: 0 }),
+    resolveCornerCollision: () => null,
+    getDistrictName: () => 'SPA',
+  };
+  player.y = s.y - 12;
+  player.wheelGroundY = [s.y - 12, s.y - 12, s.y - 12, s.y - 12];
+  player.vy = -18;
+  player.vx = 10;
+  stepVehiclePhysics(player, { throttle: 0, brake: 0, steer: 0, handbrake: false }, tr, defaultAssists, 1 / 120, voidMock);
+
+  assert.ok(Math.abs(player.y - s.y) < 0.5, `Expected Y safety net to restore near ${s.y.toFixed(2)}, got ${player.y.toFixed(2)}`);
+  assert.equal(player.vx, 0, 'Expected velocity zeroed after emergency teleport');
+  assert.equal(player.vy, 0, 'Expected vertical velocity zeroed after emergency teleport');
+});
+
+test('3 AI rivals complete a full lap cleanly on all 5 GLB circuits inside track corridor', () => {
+  const circuits: ReadonlyArray<{
+    id: 'hungaroring' | 'spa' | 'silverstone' | 'imola' | 'zandvoort';
+    anchor: { x: number; z: number };
+  }> = [
+    { id: 'hungaroring', anchor: { x: -222.0, z: 382.6 } },
+    { id: 'spa', anchor: { x: -91.82, z: -748.91 } },
+    { id: 'silverstone', anchor: { x: -371.1, z: 219.0 } },
+    { id: 'imola', anchor: { x: 203.7, z: -384.6 } },
+    { id: 'zandvoort', anchor: { x: 245.0, z: 1.0 } },
+  ];
+
+  const profiles: readonly AiDriverProfile[] = [
+    { name: 'AI 1', personality: 'apex', paceFactor: 1.0, preferredLane: -1.4, aggression: 0.80, seed: 1.1 },
+    { name: 'AI 2', personality: 'latebraker', paceFactor: 0.99, preferredLane: 1.4, aggression: 0.82, seed: 2.2 },
+    { name: 'AI 3', personality: 'smooth', paceFactor: 0.98, preferredLane: 0.0, aggression: 0.75, seed: 3.3 },
+  ];
+
+  for (const c of circuits) {
+    const tr = createGlbCircuitTrack(c.id, GLB_CIRCUIT_CONTROL_POINTS[c.id], c.anchor);
+    const openMock = {
+      sampleGround: (x: number, z: number) => {
+        const p = tr.project(x, z, 0);
+        return { surface: 'asphalt' as const, groundY: p.groundY, slopeX: 0, slopeZ: 0 };
+      },
+      resolveCornerCollision: () => null,
+      getDistrictName: () => c.id.toUpperCase(),
+      enforceSplineBarrier: true,
+    };
+    const cars = profiles.map((_, i) => {
+      const slot = tr.getGridTransform(i);
+      const v = createVehicleState(`ai-${c.id}-${i}`, CAR_SPECS[i], slot.x, slot.y, slot.z, slot.headingRad, false);
+      v.trackT = slot.t;
+      return v;
+    });
+    const prevT = cars.map((v) => v.trackT);
+    const totalProgress = cars.map(() => 0);
+    const hardLimit = tr.trackHalfWidth + 1.8;
+
+    // Simulate up to 240s at 60Hz (dt=1/60 runs 2×120Hz substeps internally) until all 3 finish >= 1.0 full lap
+    for (let step = 0; step < 240 * 60; step++) {
+      let allDone = true;
+      for (let i = 0; i < cars.length; i++) {
+        if (totalProgress[i] < 1.0) allDone = false;
+        const ctrl = computeAiControls(cars[i], profiles[i], tr, cars, { dt: 1 / 60, difficulty: 'pro' });
+        stepVehiclePhysics(cars[i], ctrl, tr, defaultAssists, 1 / 60, openMock);
+        let dtProg = cars[i].trackT - prevT[i];
+        if (dtProg < -0.5) dtProg += 1;
+        if (dtProg > 0.5) dtProg -= 1;
+        totalProgress[i] += dtProg;
+        prevT[i] = cars[i].trackT;
+        assert.ok(Number.isFinite(cars[i].x) && Number.isFinite(cars[i].z));
+        assert.ok(
+          Math.abs(cars[i].lateralOffset) <= hardLimit + 0.1,
+          `${c.id} AI-${i} exceeded bot corridor: lat=${cars[i].lateralOffset.toFixed(2)}m > ${hardLimit.toFixed(2)}m`,
+        );
+      }
+      if (allDone) break;
+    }
+    for (let i = 0; i < cars.length; i++) {
+      assert.ok(
+        totalProgress[i] >= 1.0,
+        `${c.id} AI-${i} failed to complete 1 full lap (progress=${totalProgress[i].toFixed(3)})`,
+      );
+    }
+  }
+});
+
+test('Curb wall-collision fix: raised bumper raycasts clear curbs with zero bounce and exclude non-wall names', () => {
+  assert.ok(
+    WALL_RAYCAST_HEIGHT_M >= 0.60 && WALL_RAYCAST_HEIGHT_M <= 0.75,
+    `Expected WALL_RAYCAST_HEIGHT_M in [0.60, 0.75], got ${WALL_RAYCAST_HEIGHT_M}`,
+  );
+
+  // Case-insensitive exclusion filter for curbs & ground surfaces
+  for (const name of [
+    'Curb_new.001',
+    'KERB_RED_WHITE',
+    'rumble_left',
+    'edge_strip',
+    'Road_Main',
+    'asphalt.001',
+    'grass_outer',
+    'gravel_trap',
+    'Terrain_Hills',
+    'runoff_east',
+  ]) {
+    assert.equal(isExcludedWallName(name), true, `Expected "${name}" to be excluded from wall collision`);
+  }
+
+  // Real vertical walls / guardrails / tire stacks must stay collidable
+  for (const wall of ['guardrail_01', 'armco_outer', 'tire_wall', 'concrete_barrier', 'pit_fence']) {
+    assert.equal(isExcludedWallName(wall), false, `Expected "${wall}" to stay collidable`);
+  }
+
+  // Driving full throttle across a curb whose geometry ends at 0.30m must NEVER trigger a wall raycast bounce
+  const tr = createGlbCircuitTrack('spa', GLB_CIRCUIT_CONTROL_POINTS.spa, { x: -91.82, z: -748.91 });
+  const player = createVehicleState('player', CAR_SPECS[0], 0, 0, 0, 0, true);
+  player.vz = 55;
+  player.speedMs = 55;
+  player.gear = 4;
+
+  const observedRayHeights: number[] = [];
+  const curbMock = {
+    sampleGround: () => ({ surface: 'curb' as const, groundY: 0, slopeX: 0, slopeZ: 0 }),
+    resolveCornerCollision: () => null,
+    raycastWall: (_ox: number, oy: number) => {
+      observedRayHeights.push(oy);
+      // Simulate low curb mesh strictly below 0.35m: raised raycast sails over cleanly
+      if (oy > 0.35) return null;
+      return { dist: 0.4, hitX: 0, hitZ: 1, nx: 0, nz: -1 };
+    },
+    hasGroundAt: () => true,
+    getMinTrackY: () => -10,
+    getDistrictName: () => 'SPA',
+  };
+
+  for (let step = 0; step < 60; step++) {
+    stepVehiclePhysics(player, { throttle: 1, brake: 0, steer: 0, handbrake: false }, tr, defaultAssists, 1 / 120, curbMock);
+    assert.equal(player.lastImpactIntensity, 0, 'Curb must never cause wall bounce');
+    assert.equal(player.damage, 0, 'Curb must never cause bodywork damage');
+  }
+  assert.ok(observedRayHeights.length > 0);
+  for (const oy of observedRayHeights) {
+    assert.ok(oy >= 0.60, `Expected bumper ray height >= 0.60m, got ${oy.toFixed(3)}m`);
+  }
+});
+
+test('GT7 lighting preset & Zandvoort Coming Soon lock across all 6 languages', () => {
+  const day = TIME_OF_DAY_PRESETS.afternoon;
+  const sunElevDeg = (Math.asin(day.sunDir.y) * 180) / Math.PI;
+  assert.ok(sunElevDeg >= 28 && sunElevDeg <= 35, `Expected day sun elevation 28-35°, got ${sunElevDeg.toFixed(1)}°`);
+  assert.equal(day.sunColor, 0xfff0d6);
+  assert.ok(day.sunIntensity >= 2.1 && day.sunIntensity <= 2.7);
+  assert.equal(day.hemiSky, 0x8fb8f0);
+  assert.equal(day.hemiGround, 0x302d28);
+  assert.ok(day.hemiIntensity >= 0.35 && day.hemiIntensity <= 0.55);
+  assert.ok(day.exposure >= 0.88 && day.exposure <= 1.02);
+  assert.ok(day.bloomThreshold >= 1.4 && day.bloomThreshold <= 1.7);
+  assert.ok(day.envIntensity >= 0.4 && day.envIntensity <= 0.65);
+  assert.ok(day.headlightIntensity > 0 && day.headlightIntensity <= 0.1);
+  assert.ok(day.fogDensity >= 0.00055 && day.fogDensity <= 0.00085);
+
+  const night = TIME_OF_DAY_PRESETS.night;
+  assert.ok(night.exposure >= 0.95 && night.exposure <= 1.05);
+  assert.equal(night.rimColor, 0x6f95d4);
+  assert.ok(night.rimIntensity >= 0.45 && night.rimIntensity <= 0.70);
+  assert.ok(night.bloomThreshold >= 1.6 && night.bloomThreshold <= 2.1);
+  assert.ok(night.bloomStrength >= 0.18 && night.bloomStrength <= 0.30);
+
+  assert.equal(isCircuitComingSoon('zandvoort'), true);
+  for (const playable of ['hungaroring', 'spa', 'silverstone', 'imola'] as const) {
+    assert.equal(isCircuitComingSoon(playable), false, `${playable} must remain playable`);
+  }
+  for (const lang of LANGUAGES) {
+    assert.ok(TRANSLATIONS[lang.code].trackSelect.comingSoon.length > 0, `Missing comingSoon in ${lang.code}`);
+  }
+  assert.equal(GAME_SETTINGS_COUNT, 20);
+  assert.equal(DEFAULT_GAME_SETTINGS.shadowQuality, 'high');
+});
+
+test('GT7 radial wheel motion blur crossfade, anti-wagon-wheel rate, and lockup sharpening', () => {
+  assert.equal(WHEEL_BLUR_START_KMH, 25);
+  assert.equal(WHEEL_BLUR_FULL_KMH, 95);
+  assert.equal(computeWheelBlurFactor(0), 0);
+  assert.equal(computeWheelBlurFactor(25), 0);
+  assert.equal(computeWheelBlurFactor(95), 1);
+  assert.equal(computeWheelBlurFactor(280), 1);
+
+  const mid = computeWheelBlurFactor(60);
+  assert.ok(mid > 0.4 && mid < 0.6, `Expected mid crossfade ~0.5 at 60 km/h, got ${mid.toFixed(3)}`);
+  assert.ok(computeWheelBlurFactor(45) < mid && mid < computeWheelBlurFactor(75));
+
+  // Anti-wagon-wheel spin rate strictly increases forward and stays safely bounded below Nyquist aliasing
+  let prevRate = 0;
+  for (const spd of [10, 40, 95, 180, 320]) {
+    const rate = computeAntiWagonWheelSpinRate(spd);
+    assert.ok(rate > prevRate && rate <= 12.0, `Unexpected anti-wagon-wheel rate ${rate.toFixed(2)} at ${spd} km/h`);
+    prevRate = rate;
+  }
+
+  // Hard braking without ABS locks wheels so wheelSpeedKmh drops toward 0 (spokes sharpen back!) while car still moves
+  const tr = createGlbCircuitTrack('spa', GLB_CIRCUIT_CONTROL_POINTS.spa, { x: -91.82, z: -748.91 });
+  const car = createVehicleState('lockup', CAR_SPECS[0], 0, 0, 0, 0, true);
+  car.vz = 36; // 130 km/h
+  car.speedMs = 36;
+  car.speedKmh = 129.6;
+  car.gear = 4;
+  for (const w of car.wheels) w.wheelSpeedKmh = 130;
+
+  const noAbsAssists: DrivingAssists = { abs: false, tcs: true, esc: true, transmission: 'auto' };
+  for (let i = 0; i < 18; i++) {
+    stepVehiclePhysics(car, { throttle: 0, brake: 1, steer: 0, handbrake: true }, tr, noAbsAssists, 1 / 60);
+  }
+  assert.ok(car.speedKmh > 60, `Car should still be moving fast (got ${car.speedKmh.toFixed(1)} km/h)`);
+  assert.ok(
+    car.wheels[2].wheelSpeedKmh < 20 && car.wheels[3].wheelSpeedKmh < 20,
+    `Locked rear wheels must drop below blur threshold (RL=${car.wheels[2].wheelSpeedKmh.toFixed(1)}, RR=${car.wheels[3].wheelSpeedKmh.toFixed(1)})`,
+  );
+  assert.equal(computeWheelBlurFactor(car.wheels[2].wheelSpeedKmh), 0, 'Locked wheel must show crisp 3D spokes');
+});
+
+test('All 4 GT7 lighting presets (DAY, GOLDEN HOUR, OVERCAST, NIGHT) and 6-language overcast label', () => {
+  const modes = ['afternoon', 'golden', 'overcast', 'night'] as const;
+  for (const m of modes) {
+    const p = TIME_OF_DAY_PRESETS[m];
+    assert.ok(p, `Missing preset ${m}`);
+    assert.ok(p.envIntensity > 0.3 && p.envIntensity <= 1.5);
+    assert.ok(p.bloomThreshold >= 1.1 && p.bloomThreshold <= 2.1);
+    assert.ok(p.fogDensity >= 0.00055 && p.fogDensity <= 0.0010);
+  }
+  const overcast = TIME_OF_DAY_PRESETS.overcast;
+  assert.equal(overcast.overcastFactor, 1.0);
+  assert.ok(overcast.hemiIntensity > overcast.sunIntensity * 0.8, 'Overcast must use strong diffuse sky fill');
+  assert.ok(overcast.envIntensity >= 1.2, 'Overcast must deliver strong silver clearcoat reflections');
+
+  const goldElevDeg = (Math.asin(TIME_OF_DAY_PRESETS.golden.sunDir.y) * 180) / Math.PI;
+  assert.ok(goldElevDeg >= 10 && goldElevDeg <= 14, `Expected Golden Hour ~12° sun, got ${goldElevDeg.toFixed(1)}°`);
+
+  for (const lang of LANGUAGES) {
+    assert.ok(TRANSLATIONS[lang.code].time.overcast.length > 0, `Missing time.overcast in ${lang.code}`);
+  }
+  assert.equal(GAME_SETTINGS_COUNT, 20);
+});
+
+test('All 12 cars define unique authentic 3D headlight signatures and matching beam colors', () => {
+  assert.equal(Object.keys(CAR_CONFIGS).length, 12);
+  for (const [key, cfg] of Object.entries(CAR_CONFIGS)) {
+    assert.ok(cfg.headlightSpec, `Missing headlightSpec on ${key}`);
+    assert.ok(
+      ['native', 'lambo-y', 'supra-gt300', 'corvette-c8r', 'none'].includes(cfg.headlightSpec.style),
+      `Invalid headlight style on ${key}: ${cfg.headlightSpec.style}`,
+    );
+  }
+
+  // F1 car has zero headlights
+  assert.equal(CAR_CONFIGS.rb22.headlightSpec.style, 'none');
+
+  // Bespoke sculpted 3D headlight assemblies for GLBs without native emissive light materials
+  assert.equal(CAR_CONFIGS.lamborghini.headlightSpec.style, 'lambo-y');
+  assert.equal(CAR_CONFIGS.supra.headlightSpec.style, 'supra-gt300');
+  assert.equal(CAR_CONFIGS.corvette.headlightSpec.style, 'corvette-c8r');
+
+  // Iconic motorsport color temperatures
+  assert.equal(CAR_CONFIGS.ferrari.headlightSpec.mainColor, 0xffd644); // Le Mans endurance yellow
+  assert.equal(CAR_CONFIGS.bmwm4.headlightSpec.mainColor, 0xffcc1a); // CSL golden-yellow Angel Eyes
+  assert.equal(CAR_CONFIGS.supra.headlightSpec.mainColor, 0xffcf33); // Super GT300 endurance yellow
+  assert.notEqual(CAR_CONFIGS.bmwm4.headlightSpec.mainColor, CAR_CONFIGS.mustang24.headlightSpec.mainColor);
+  assert.notEqual(CAR_CONFIGS.apex1000.headlightSpec.mainColor, CAR_CONFIGS.porsche992.headlightSpec.mainColor);
+
+  // Clean neutral/cool LED white or refined GT3 warm-white beam colors (zero yellow-green haze)
+  for (const [key, cfg] of Object.entries(CAR_CONFIGS)) {
+    if (cfg.headlightSpec.style === 'none') continue;
+    assert.ok(
+      cfg.headlightSpec.beamColor === 0xeef5ff || cfg.headlightSpec.beamColor === 0xfff0d4 || cfg.headlightSpec.beamColor === 0xd6f4ff,
+      `Unexpected beamColor on ${key}: 0x${cfg.headlightSpec.beamColor.toString(16)}`,
+    );
+  }
+
+  // Calibrated per-time-of-day road illumination throw (anti-glare night cap)
+  assert.ok(TIME_OF_DAY_PRESETS.afternoon.headlightIntensity > 0);
+  assert.ok(TIME_OF_DAY_PRESETS.overcast.headlightIntensity > TIME_OF_DAY_PRESETS.afternoon.headlightIntensity);
+  assert.ok(TIME_OF_DAY_PRESETS.golden.headlightIntensity > TIME_OF_DAY_PRESETS.overcast.headlightIntensity);
+  assert.ok(TIME_OF_DAY_PRESETS.night.headlightIntensity > TIME_OF_DAY_PRESETS.golden.headlightIntensity);
+  assert.ok(TIME_OF_DAY_PRESETS.night.headlightIntensity <= 5.2);
+
+  // Mustang rear taillight material must not overlap with front headlight mainMaterials
+  assert.ok(!CAR_CONFIGS.mustang.headlightSpec.mainMaterials?.includes('mat_306'));
+
+  // Every car defines valid rear taillight (or center F1 rain light) offsets behind the rear axle
+  for (const [key, cfg] of Object.entries(CAR_CONFIGS)) {
+    assert.ok(cfg.taillightOffsets.length >= 1, `Missing taillightOffsets on ${key}`);
+    for (const [, , oz] of cfg.taillightOffsets) {
+      assert.ok(oz < -1.5, `Expected rear taillight z < -1.5 on ${key}, got ${oz}`);
+    }
+  }
+});
+
+test('Global tire grip scale is raised by ~12.5% (1.26) for every vehicle', () => {
+  assert.ok(
+    HANDLING_CONFIG.tires.globalGripScale >= 1.23 && HANDLING_CONFIG.tires.globalGripScale <= 1.30,
+    `Expected globalGripScale in [1.23, 1.30], got ${HANDLING_CONFIG.tires.globalGripScale}`,
+  );
+  assert.equal(HANDLING_CONFIG.tires.globalGripScale, 1.26);
+});
+
+test('Zero-hitch runtime invariants: wheel blur transitions & all 4 time-of-day presets valid', () => {
+  // Confirm wheel blur smoothly transitions across <25, 25–95, and >95 km/h
+  assert.equal(computeWheelBlurFactor(WHEEL_BLUR_START_KMH - 5), 0);
+  const mid = computeWheelBlurFactor((WHEEL_BLUR_START_KMH + WHEEL_BLUR_FULL_KMH) * 0.5);
+  assert.ok(mid > 0.3 && mid < 0.7, `Expected mid blur factor ~0.5, got ${mid}`);
+  assert.equal(computeWheelBlurFactor(WHEEL_BLUR_FULL_KMH + 10), 1);
+
+  // Confirm all 4 lighting presets used for boot PMREM pre-baking are defined cleanly
+  for (const mode of ['afternoon', 'golden', 'overcast', 'night'] as const) {
+    assert.ok(TIME_OF_DAY_PRESETS[mode], `Missing TIME_OF_DAY_PRESETS.${mode}`);
+    assert.ok(TIME_OF_DAY_PRESETS[mode].envIntensity > 0);
+  }
+});

@@ -1,0 +1,715 @@
+export type SurfaceType = 'asphalt' | 'curb' | 'gravel' | 'grass';
+export type TrackId = 'alpine-gp' | 'monza-speed' | 'canyon-rush';
+export type TrackTheme = 'alpine' | 'parkland' | 'canyon';
+
+export interface TrackConfig {
+  id: TrackId;
+  name: string;
+  bannerTitle: string;
+  subtitle: string;
+  theme: TrackTheme;
+  lengthLabel: string;
+  accentColor: string;
+  controlPoints: readonly Vec3[];
+}
+
+export const DEFAULT_TRACK_ID: TrackId = 'alpine-gp';
+
+export const TRACK_PRESETS: readonly TrackConfig[] = [
+  {
+    id: 'alpine-gp',
+    name: 'Alpine GP',
+    bannerTitle: 'ALPINE GP',
+    subtitle: 'Alpen-Klassiker · Technisch',
+    theme: 'alpine',
+    lengthLabel: '1.3 km',
+    accentColor: '#38bdf8',
+    controlPoints: [
+      { x: 0,   y: 0.0, z: -72 },
+      { x: 0,   y: 0.0, z: 0 },      // Start / Finish at (0, 0, 0) heading +Z
+      { x: 0,   y: 0.0, z: 96 },     // Main straight
+      { x: 26,  y: 0.9, z: 172 },    // Turn 1 wide sweeping left
+      { x: 100, y: 2.5, z: 202 },    // Fast exit crest
+      { x: 176, y: 4.6, z: 170 },    // Uphill left-right transition
+      { x: 218, y: 6.4, z: 96 },     // Flowing esses entry
+      { x: 174, y: 7.2, z: 24 },     // Mid-sector technical right apex
+      { x: 214, y: 8.4, z: -56 },    // Alpine high-speed kink
+      { x: 186, y: 8.6, z: -136 },   // Alpine hairpin entry
+      { x: 122, y: 6.2, z: -168 },   // Hairpin apex
+      { x: 64,  y: 3.4, z: -146 },   // Downhill stadium sweeper
+      { x: 16,  y: 1.0, z: -124 },   // Final corner onto main straight
+    ],
+  },
+  {
+    id: 'monza-speed',
+    name: 'Autodromo Veloce',
+    bannerTitle: 'AUTODROMO VELOCE',
+    subtitle: 'High-Speed · Lange Geraden',
+    theme: 'parkland',
+    lengthLabel: '1.6 km',
+    accentColor: '#34d399',
+    controlPoints: [
+      { x: 0,   y: 0.0, z: -80 },
+      { x: 0,   y: 0.0, z: 0 },
+      { x: 0,   y: 0.0, z: 120 },
+      { x: 18,  y: 0.4, z: 225 },
+      { x: 96,  y: 1.2, z: 278 },
+      { x: 190, y: 2.0, z: 248 },
+      { x: 245, y: 2.6, z: 155 },
+      { x: 220, y: 2.2, z: 55 },
+      { x: 268, y: 3.0, z: -45 },
+      { x: 245, y: 2.4, z: -158 },
+      { x: 155, y: 1.2, z: -215 },
+      { x: 56,  y: 0.4, z: -190 },
+      { x: 6,   y: 0.0, z: -140 },
+    ],
+  },
+  {
+    id: 'canyon-rush',
+    name: 'Red Rock Canyon',
+    bannerTitle: 'RED ROCK CANYON',
+    subtitle: 'Wüsten-Canyon · Höhenmeter',
+    theme: 'canyon',
+    lengthLabel: '1.4 km',
+    accentColor: '#f59e0b',
+    controlPoints: [
+      { x: 0,    y: 0.0,  z: -74 },
+      { x: 0,    y: 0.0,  z: 0 },
+      { x: 0,    y: 0.0,  z: 92 },
+      { x: -34,  y: 1.8,  z: 175 },
+      { x: -120, y: 4.5,  z: 205 },
+      { x: -206, y: 7.4,  z: 158 },
+      { x: -222, y: 9.8,  z: 66 },
+      { x: -150, y: 11.2, z: 4 },
+      { x: -212, y: 9.4,  z: -86 },
+      { x: -178, y: 6.2,  z: -176 },
+      { x: -96,  y: 3.0,  z: -195 },
+      { x: -24,  y: 1.0,  z: -146 },
+    ],
+  },
+];
+
+export function getTrackConfigById(id: TrackId): TrackConfig {
+  return TRACK_PRESETS.find((t) => t.id === id) ?? TRACK_PRESETS[0];
+}
+
+export interface Vec3 {
+  x: number;
+  y: number;
+  z: number;
+}
+
+export interface TrackSample {
+  t: number; // 0..1 normalized progress along closed loop
+  distance: number; // meters from start/finish
+  x: number;
+  y: number;
+  z: number;
+  tx: number; // unit forward tangent X
+  ty: number; // unit forward tangent Y
+  tz: number; // unit forward tangent Z
+  rx: number; // unit right normal X (horizontal)
+  rz: number; // unit right normal Z (horizontal)
+  curvature: number; // signed rad/m (+ right turn, - left turn)
+  recommendedSpeedMs: number; // target speed for AI / braking indicator
+  idealLaneOffset: number; // optimal outside-apex-outside racing line offset (meters, + right)
+  hasLeftCurb: boolean;
+  hasRightCurb: boolean;
+}
+
+export interface TrackProjection {
+  sample: TrackSample;
+  sampleIndex: number;
+  t: number; // 0..1
+  distance: number; // meters
+  lateralOffset: number; // signed meters (+ right of center, - left)
+  surface: SurfaceType;
+  groundY: number;
+  headingRad: number; // yaw angle matching tangent
+  outsideBarrierDist: number; // positive if inside barriers, negative if past barrier
+}
+
+export interface SurfaceProperties {
+  gripMultiplier: number;
+  rollingResistance: number;
+  rumbleIntensity: number;
+}
+
+export const SURFACE_PROPS: Record<SurfaceType, SurfaceProperties> = {
+  asphalt: { gripMultiplier: 1.0, rollingResistance: 0.014, rumbleIntensity: 0 },
+  curb: { gripMultiplier: 0.91, rollingResistance: 0.024, rumbleIntensity: 0.65 },
+  gravel: { gripMultiplier: 0.60, rollingResistance: 0.085, rumbleIntensity: 0.9 },
+  grass: { gripMultiplier: 0.56, rollingResistance: 0.068, rumbleIntensity: 0.5 },
+};
+
+export const TRACK_HALF_WIDTH = 8.2; // 16.4m wide GP track
+export const CURB_WIDTH = 1.4;
+export const RUNOFF_HALF_WIDTH = 16.0; // Barrier wall at +/- 16m from center
+export const CHECKPOINT_COUNT = 4;
+
+/**
+ * Hand-crafted Alpine GP Circuit control points (x, y, z) in meters.
+ * Designed with:
+ *  - Long main start/finish straight along +Z (facing iconic start gantry & alpine vista)
+ *  - Fast Turn 1 sweeping right-hander
+ *  - Flowing uphill S-curves
+ *  - Technical hairpin crest
+ *  - High-speed downhill back straight into final chicane
+ * Closed Catmull-Rom spline produces ~1,280m circuit with smooth elevation changes.
+ */
+function catmullRom(p0: number, p1: number, p2: number, p3: number, t: number): number {
+  const t2 = t * t;
+  const t3 = t2 * t;
+  return (
+    0.5 *
+    (2 * p1 +
+      (-p0 + p2) * t +
+      (2 * p0 - 5 * p1 + 4 * p2 - p3) * t2 +
+      (-p0 + 3 * p1 - 3 * p2 + p3) * t3)
+  );
+}
+
+function sampleRawControlSpline(points: readonly Vec3[], u: number): Vec3 {
+  const n = points.length;
+  const wrapped = ((u % 1) + 1) % 1;
+  const scaled = wrapped * n;
+  const i1 = Math.floor(scaled) % n;
+  const f = scaled - Math.floor(scaled);
+  const i0 = (i1 - 1 + n) % n;
+  const i2 = (i1 + 1) % n;
+  const i3 = (i1 + 2) % n;
+
+  const p0 = points[i0];
+  const p1 = points[i1];
+  const p2 = points[i2];
+  const p3 = points[i3];
+
+  return {
+    x: catmullRom(p0.x, p1.x, p2.x, p3.x, f),
+    y: catmullRom(p0.y, p1.y, p2.y, p3.y, f),
+    z: catmullRom(p0.z, p1.z, p2.z, p3.z, f),
+  };
+}
+
+export interface RaceTrackOptions {
+  useExactLine?: boolean;
+  maxIdealLaneOffset?: number;
+}
+
+export class RaceTrack {
+  readonly config: TrackConfig;
+  readonly samples: TrackSample[];
+  readonly totalLength: number;
+  readonly sampleCount: number;
+  readonly trackHalfWidth: number;
+  readonly barrierHalfWidth: number;
+  readonly minY: number;
+  readonly bounds: { minX: number; maxX: number; minZ: number; maxZ: number };
+
+  constructor(
+    sampleCount = 360,
+    trackIdOrConfig: TrackId | TrackConfig = DEFAULT_TRACK_ID,
+    anchorStart: { x: number; z: number } = { x: 0, z: 0 },
+    trackHalfWidth = TRACK_HALF_WIDTH,
+    barrierHalfWidth = RUNOFF_HALF_WIDTH,
+    options?: RaceTrackOptions,
+  ) {
+    this.config =
+      typeof trackIdOrConfig === 'string'
+        ? getTrackConfigById(trackIdOrConfig)
+        : trackIdOrConfig;
+    this.sampleCount = sampleCount;
+    this.trackHalfWidth = trackHalfWidth;
+    this.barrierHalfWidth = barrierHalfWidth;
+
+    // 1. Oversample spline to build arc-length LUT so samples are uniformly spaced
+    const lutCount = sampleCount * 4;
+    const rawPts: Vec3[] = [];
+    const cumLen: number[] = [0];
+    for (let i = 0; i <= lutCount; i++) {
+      rawPts.push(sampleRawControlSpline(this.config.controlPoints, i / lutCount));
+      if (i > 0) {
+        const dx = rawPts[i].x - rawPts[i - 1].x;
+        const dy = rawPts[i].y - rawPts[i - 1].y;
+        const dz = rawPts[i].z - rawPts[i - 1].z;
+        cumLen.push(cumLen[i - 1] + Math.hypot(dx, dy, dz));
+      }
+    }
+    this.totalLength = cumLen[lutCount];
+
+    // Find arc-length parameter closest to anchorStart so t=0 is right at start line
+    let startLutIdx = 0;
+    let bestDistSq = Infinity;
+    for (let i = 0; i < lutCount; i++) {
+      const p = rawPts[i];
+      const dx = p.x - anchorStart.x;
+      const dz = p.z - anchorStart.z;
+      const d2 = dx * dx + dz * dz;
+      if (d2 < bestDistSq) {
+        bestDistSq = d2;
+        startLutIdx = i;
+      }
+    }
+    const startOffsetLen = cumLen[startLutIdx];
+
+    // 2. Resample uniformly by arc length starting from Start/Finish
+    const uniformPts: Vec3[] = [];
+    for (let i = 0; i < sampleCount; i++) {
+      const targetLen = (startOffsetLen + (i / sampleCount) * this.totalLength) % this.totalLength;
+      // Binary search in cumLen
+      let lo = 0;
+      let hi = lutCount;
+      while (lo + 1 < hi) {
+        const mid = (lo + hi) >> 1;
+        if (cumLen[mid] <= targetLen) lo = mid;
+        else hi = mid;
+      }
+      const segLen = Math.max(1e-6, cumLen[hi] - cumLen[lo]);
+      const alpha = (targetLen - cumLen[lo]) / segLen;
+      const a = rawPts[lo];
+      const b = rawPts[hi];
+      uniformPts.push({
+        x: a.x + (b.x - a.x) * alpha,
+        y: a.y + (b.y - a.y) * alpha,
+        z: a.z + (b.z - a.z) * alpha,
+      });
+    }
+
+    // 3. Compute tangents, right vectors, curvature, curbs, and recommended AI speeds
+    let minX = Infinity;
+    let maxX = -Infinity;
+    let minZ = Infinity;
+    let maxZ = -Infinity;
+    let minY = Infinity;
+    const ds = this.totalLength / sampleCount;
+
+    const samples: TrackSample[] = [];
+    for (let i = 0; i < sampleCount; i++) {
+      const prev = uniformPts[(i - 1 + sampleCount) % sampleCount];
+      const curr = uniformPts[i];
+      const next = uniformPts[(i + 1) % sampleCount];
+
+      minX = Math.min(minX, curr.x);
+      maxX = Math.max(maxX, curr.x);
+      minZ = Math.min(minZ, curr.z);
+      maxZ = Math.max(maxZ, curr.z);
+      minY = Math.min(minY, curr.y);
+
+      const dx = next.x - prev.x;
+      const dy = next.y - prev.y;
+      const dz = next.z - prev.z;
+      const len = Math.hypot(dx, dy, dz) || 1;
+      const tx = dx / len;
+      const ty = dy / len;
+      const tz = dz / len;
+
+      // Right vector in XZ plane (cross(tangent, up) -> (-tz, 0, tx)? Let's verify!)
+      // In right-handed coords: forward = (0,0,1), up = (0,1,0).
+      // forward x up = (0*0 - 1*1, 1*0 - 0*0, 0*1 - 0*0) = (-1, 0, 0).
+      // So right (looking down +Z from behind, screen-right is -X!).
+      // Wait: if camera is at (0, 3, -7) looking toward (0, 1, +10):
+      // forward = (0, 0, +1), up = (0, 1, 0), screen-right = forward x up = (-1, 0, 0)!
+      // Let's keep right = cross(forward, up) = (-tz, 0, tx) normalized in XZ.
+      const hLen = Math.hypot(tx, tz) || 1;
+      const rx = -tz / hLen;
+      const rz = tx / hLen;
+
+      // Signed curvature in XZ plane
+      const v1x = curr.x - prev.x;
+      const v1z = curr.z - prev.z;
+      const v2x = next.x - curr.x;
+      const v2z = next.z - curr.z;
+      const crossY = v1x * v2z - v1z * v2x;
+      const dotXZ = v1x * v2x + v1z * v2z;
+      const dAngle = Math.atan2(crossY, dotXZ);
+      // With forward=(0,0,1) and right=(-1,0,0), a turn toward (-1,0,0) has crossY > 0?
+      // v1=(0,1), v2=(-0.1,1) => crossY = 0*1 - 1*(-0.1) = +0.1 (right turn!).
+      const curvature = dAngle / ds;
+
+      samples.push({
+        t: i / sampleCount,
+        distance: i * ds,
+        x: curr.x,
+        y: curr.y,
+        z: curr.z,
+        tx,
+        ty,
+        tz,
+        rx,
+        rz,
+        curvature,
+        recommendedSpeedMs: 75,
+        idealLaneOffset: 0,
+        hasLeftCurb: false,
+        hasRightCurb: false,
+      });
+    }
+
+    // 4. Smooth curvature & compute apex curbs + lookahead braking speeds for AI
+    // Keep ~56m physical smoothing span on dense 1:1 GLB circuits while preserving procedural track window
+    const curvHalfWin = this.totalLength >= 3000 ? Math.max(3, Math.round(28 / ds)) : 3;
+    const curvWinCount = curvHalfWin * 2 + 1;
+    const smoothCurv = new Float32Array(sampleCount);
+    for (let i = 0; i < sampleCount; i++) {
+      let acc = 0;
+      for (let k = -curvHalfWin; k <= curvHalfWin; k++) {
+        acc += samples[(i + k + sampleCount) % sampleCount].curvature;
+      }
+      smoothCurv[i] = acc / curvWinCount;
+      samples[i].curvature = smoothCurv[i];
+      // Place FIA curbs on inside apex & exit of corners
+      samples[i].hasRightCurb = smoothCurv[i] > 0.0085;
+      samples[i].hasLeftCurb = smoothCurv[i] < -0.0085;
+    }
+
+    // Compute optimal outside-apex-outside racing line (exact centerline when useExactLine is set)
+    const useExactLine = Boolean(options?.useExactLine);
+    const maxIdealOffset = options?.maxIdealLaneOffset ?? 4.8;
+    const idealScale = options?.maxIdealLaneOffset !== undefined ? 0.42 : 1.0;
+    if (useExactLine) {
+      for (let i = 0; i < sampleCount; i++) {
+        samples[i].idealLaneOffset = 0;
+      }
+    } else {
+      const rawLanes = new Float32Array(sampleCount);
+      for (let i = 0; i < sampleCount; i++) {
+        const k0 = smoothCurv[i];
+        const kAhead = smoothCurv[(i + 12) % sampleCount];
+        const kBehind = smoothCurv[(i - 10 + sampleCount) % sampleCount];
+        const raw = (k0 * 210 - (kAhead - k0) * 110 - (kBehind - k0) * 75) * idealScale;
+        rawLanes[i] = Math.max(-maxIdealOffset, Math.min(maxIdealOffset, raw));
+      }
+      let laneBufA = rawLanes;
+      let laneBufB = new Float32Array(sampleCount);
+      for (let pass = 0; pass < 2; pass++) {
+        for (let i = 0; i < sampleCount; i++) {
+          let sum = 0;
+          for (let k = -5; k <= 5; k++) {
+            sum += laneBufA[(i + k + sampleCount) % sampleCount];
+          }
+          laneBufB[i] = sum / 11;
+        }
+        const tmp = laneBufA;
+        laneBufA = laneBufB;
+        laneBufB = tmp;
+      }
+      for (let i = 0; i < sampleCount; i++) {
+        samples[i].idealLaneOffset = laneBufA[i];
+      }
+    }
+
+    // Max GT3 cornering speed v = sqrt(a_lat / |k|), then backward braking pass
+    const maxLatAccel = 13.6; // m/s^2 sustainable GT3 cornering inside Kamm circle
+    const rawSpeed = new Float32Array(sampleCount);
+    for (let i = 0; i < sampleCount; i++) {
+      const absK = Math.abs(smoothCurv[i]);
+      rawSpeed[i] = absK > 0.0015 ? Math.min(84, Math.sqrt(maxLatAccel / absK)) : 84;
+    }
+    // Backward braking propagation (2 passes for closed loop)
+    const maxDecel = 13.4; // m/s^2 so heavy braking finishes before turn-in
+    for (let pass = 0; pass < 2; pass++) {
+      for (let i = sampleCount - 1; i >= 0; i--) {
+        const nextIdx = (i + 1) % sampleCount;
+        const vNext = rawSpeed[nextIdx];
+        const vMaxBraking = Math.sqrt(vNext * vNext + 2 * maxDecel * ds);
+        if (rawSpeed[i] > vMaxBraking) {
+          rawSpeed[i] = vMaxBraking;
+        }
+      }
+    }
+    for (let i = 0; i < sampleCount; i++) {
+      samples[i].recommendedSpeedMs = Math.max(16, rawSpeed[i]);
+    }
+
+    this.samples = samples;
+    this.minY = Number.isFinite(minY) ? minY : 0;
+    this.bounds = { minX, maxX, minZ, maxZ };
+  }
+
+  sampleAt(t: number): TrackSample {
+    const wrapped = ((t % 1) + 1) % 1;
+    const fIdx = wrapped * this.sampleCount;
+    const i0 = Math.floor(fIdx) % this.sampleCount;
+    const i1 = (i0 + 1) % this.sampleCount;
+    const a = fIdx - Math.floor(fIdx);
+    const s0 = this.samples[i0];
+    const s1 = this.samples[i1];
+
+    const tx = s0.tx + (s1.tx - s0.tx) * a;
+    const ty = s0.ty + (s1.ty - s0.ty) * a;
+    const tz = s0.tz + (s1.tz - s0.tz) * a;
+    const tLen = Math.hypot(tx, ty, tz) || 1;
+    const hLen = Math.hypot(tx, tz) || 1;
+
+    return {
+      t: wrapped,
+      distance: wrapped * this.totalLength,
+      x: s0.x + (s1.x - s0.x) * a,
+      y: s0.y + (s1.y - s0.y) * a,
+      z: s0.z + (s1.z - s0.z) * a,
+      tx: tx / tLen,
+      ty: ty / tLen,
+      tz: tz / tLen,
+      rx: -tz / hLen,
+      rz: tx / hLen,
+      curvature: s0.curvature + (s1.curvature - s0.curvature) * a,
+      recommendedSpeedMs: s0.recommendedSpeedMs + (s1.recommendedSpeedMs - s0.recommendedSpeedMs) * a,
+      idealLaneOffset: s0.idealLaneOffset + (s1.idealLaneOffset - s0.idealLaneOffset) * a,
+      hasLeftCurb: s0.hasLeftCurb || s1.hasLeftCurb,
+      hasRightCurb: s0.hasRightCurb || s1.hasRightCurb,
+    };
+  }
+
+  /**
+   * Projects world (x, z) onto the track centerline.
+   * Uses hintIndex for O(1) local search when provided, falling back to full scan if far.
+   */
+  project(x: number, z: number, hintIndex?: number): TrackProjection {
+    let bestIdx = 0;
+    let bestDistSq = Infinity;
+    const n = this.sampleCount;
+
+    if (hintIndex !== undefined && hintIndex >= 0 && hintIndex < n) {
+      const window = Math.max(18, Math.ceil(160 / (this.totalLength / n)));
+      for (let offset = -window; offset <= window; offset++) {
+        const idx = (hintIndex + offset + n) % n;
+        const s = this.samples[idx];
+        const dx = x - s.x;
+        const dz = z - s.z;
+        const d2 = dx * dx + dz * dz;
+        if (d2 < bestDistSq) {
+          bestDistSq = d2;
+          bestIdx = idx;
+        }
+      }
+    }
+
+    // Fallback to full scan if local window is too far (> 25m) or no hint
+    if (bestDistSq > 625) {
+      bestDistSq = Infinity;
+      for (let i = 0; i < n; i++) {
+        const s = this.samples[i];
+        const dx = x - s.x;
+        const dz = z - s.z;
+        const d2 = dx * dx + dz * dz;
+        if (d2 < bestDistSq) {
+          bestDistSq = d2;
+          bestIdx = i;
+        }
+      }
+    }
+
+    // Refine fraction along segment [bestIdx, bestIdx+1] or [bestIdx-1, bestIdx]
+    const sCurr = this.samples[bestIdx];
+    const sNext = this.samples[(bestIdx + 1) % n];
+    const segDx = sNext.x - sCurr.x;
+    const segDz = sNext.z - sCurr.z;
+    const segLenSq = segDx * segDx + segDz * segDz || 1;
+    const proj = ((x - sCurr.x) * segDx + (z - sCurr.z) * segDz) / segLenSq;
+
+    let refinedT: number;
+    if (proj >= 0 && proj <= 1) {
+      refinedT = (bestIdx + proj) / n;
+    } else if (proj < 0) {
+      const sPrev = this.samples[(bestIdx - 1 + n) % n];
+      const pDx = sCurr.x - sPrev.x;
+      const pDz = sCurr.z - sPrev.z;
+      const pLenSq = pDx * pDx + pDz * pDz || 1;
+      const pProj = Math.max(0, Math.min(1, ((x - sPrev.x) * pDx + (z - sPrev.z) * pDz) / pLenSq));
+      refinedT = (((bestIdx - 1 + n) % n) + pProj) / n;
+    } else {
+      refinedT = (bestIdx + Math.min(1, proj)) / n;
+    }
+
+    const sample = this.sampleAt(refinedT);
+    const relX = x - sample.x;
+    const relZ = z - sample.z;
+    const lateralOffset = relX * sample.rx + relZ * sample.rz;
+    const absLat = Math.abs(lateralOffset);
+
+    let surface: SurfaceType = 'asphalt';
+    if (absLat <= TRACK_HALF_WIDTH) {
+      surface = 'asphalt';
+    } else if (absLat <= TRACK_HALF_WIDTH + CURB_WIDTH) {
+      const onCurbSide =
+        (lateralOffset > 0 && sample.hasRightCurb) ||
+        (lateralOffset < 0 && sample.hasLeftCurb);
+      surface = onCurbSide ? 'curb' : 'grass';
+    } else if (absLat <= RUNOFF_HALF_WIDTH - 2.2) {
+      surface = 'gravel';
+    } else {
+      surface = 'grass';
+    }
+
+    // Subtle elevation falloff outside the road apron
+    const extraOff = Math.max(0, absLat - (TRACK_HALF_WIDTH + 1.5));
+    const groundY = sample.y - Math.min(0.45, extraOff * 0.025);
+    const headingRad = Math.atan2(sample.tx, sample.tz);
+
+    return {
+      sample,
+      sampleIndex: bestIdx,
+      t: sample.t,
+      distance: sample.distance,
+      lateralOffset,
+      surface,
+      groundY,
+      headingRad,
+      outsideBarrierDist: RUNOFF_HALF_WIDTH - absLat,
+    };
+  }
+
+  /**
+   * Returns starting grid slot (position, heading) behind the Start/Finish line.
+   * Slot 0 is pole position; slot 3 is player starting grid in 4-car race (or pole in time trial).
+   */
+  getGridTransform(slotIndex: number): { x: number; y: number; z: number; headingRad: number; t: number } {
+    const metersBehind = 8 + slotIndex * 7.5;
+    const t = (((-metersBehind / this.totalLength) % 1) + 1) % 1;
+    const s = this.sampleAt(t);
+    const laneOffset = slotIndex % 2 === 0 ? -2.15 : 2.15;
+    return {
+      x: s.x + s.rx * laneOffset,
+      y: s.y,
+      z: s.z + s.rz * laneOffset,
+      headingRad: Math.atan2(s.tx, s.tz),
+      t,
+    };
+  }
+}
+
+/**
+ * Builds a RaceTrack spline from extracted 1:1 real-world circuit control points
+ * (Hungaroring 2020, Spa-Francorchamps 2009, Silverstone 2024, Imola 2024, Zandvoort 2023)
+ * so AI rivals, lap timing, and standings work identically to procedural tracks.
+ */
+const GLB_TRACK_META: Record<
+  'hungaroring' | 'spa' | 'silverstone' | 'imola' | 'zandvoort',
+  {
+    name: string;
+    bannerTitle: string;
+    subtitle: string;
+    lengthLabel: string;
+    accentColor: string;
+    samples: number;
+    trackHalfWidth: number;
+    barrierHalfWidth: number;
+    fallbackId: TrackId;
+    useExactLine?: boolean;
+  }
+> = {
+  hungaroring: {
+    name: 'Hungaroring 2020',
+    bannerTitle: 'HUNGARORING 2020',
+    subtitle: 'Budapest · 4,31 km · 1:1',
+    lengthLabel: '4.31 km',
+    accentColor: '#ef4444',
+    samples: 600,
+    trackHalfWidth: 8.5,
+    barrierHalfWidth: 16.0,
+    fallbackId: 'alpine-gp',
+    useExactLine: true,
+  },
+  spa: {
+    name: 'Spa-Francorchamps',
+    bannerTitle: 'SPA-FRANCORCHAMPS',
+    subtitle: 'Ardennen · 6,97 km · 1:1',
+    lengthLabel: '6.97 km',
+    accentColor: '#0ea5e9',
+    samples: 960,
+    trackHalfWidth: 8.5,
+    barrierHalfWidth: 16.5,
+    fallbackId: 'monza-speed',
+    useExactLine: true,
+  },
+  silverstone: {
+    name: 'Silverstone GP 2024',
+    bannerTitle: 'SILVERSTONE GP 2024',
+    subtitle: 'Northamptonshire · 5,89 km · 1:1',
+    lengthLabel: '5.89 km',
+    accentColor: '#3b82f6',
+    samples: 640,
+    trackHalfWidth: 9.0,
+    barrierHalfWidth: 17.5,
+    fallbackId: 'monza-speed',
+  },
+  imola: {
+    name: 'Imola 2024',
+    bannerTitle: 'IMOLA 2024',
+    subtitle: 'Emilia-Romagna · 4,89 km · 1:1',
+    lengthLabel: '4.89 km',
+    accentColor: '#10b981',
+    samples: 680,
+    trackHalfWidth: 8.5,
+    barrierHalfWidth: 16.0,
+    fallbackId: 'alpine-gp',
+    useExactLine: true,
+  },
+  zandvoort: {
+    name: 'Zandvoort 2023',
+    bannerTitle: 'ZANDVOORT 2023',
+    subtitle: 'Nordseeküste · 4,26 km · 1:1',
+    lengthLabel: '4.26 km',
+    accentColor: '#f97316',
+    samples: 480,
+    trackHalfWidth: 8.0,
+    barrierHalfWidth: 15.5,
+    fallbackId: 'canyon-rush',
+  },
+};
+
+export function isExactGlbCircuitLine(
+  id: 'hungaroring' | 'spa' | 'silverstone' | 'imola' | 'zandvoort',
+): boolean {
+  return Boolean(GLB_TRACK_META[id].useExactLine);
+}
+
+export function createGlbCircuitTrack(
+  id: 'hungaroring' | 'spa' | 'silverstone' | 'imola' | 'zandvoort',
+  controlPoints: readonly Vec3[],
+  anchorStart: { x: number; z: number },
+  options?: RaceTrackOptions,
+): RaceTrack {
+  const meta = GLB_TRACK_META[id];
+  const cfg: TrackConfig = {
+    id: meta.fallbackId,
+    name: meta.name,
+    bannerTitle: meta.bannerTitle,
+    subtitle: meta.subtitle,
+    theme: 'alpine',
+    lengthLabel: meta.lengthLabel,
+    accentColor: meta.accentColor,
+    controlPoints,
+  };
+  return new RaceTrack(
+    meta.samples,
+    cfg,
+    anchorStart,
+    meta.trackHalfWidth,
+    meta.barrierHalfWidth,
+    options ?? (meta.useExactLine ? { useExactLine: true } : { maxIdealLaneOffset: 1.8 }),
+  );
+}
+
+/**
+ * Shared terrain height function for distant Alpine hills outside the track corridor.
+ */
+export function getAlpineTerrainHeight(x: number, z: number, trackProj: TrackProjection): number {
+  const distFromTrack = Math.abs(trackProj.lateralOffset);
+  if (distFromTrack <= RUNOFF_HALF_WIDTH) {
+    return trackProj.groundY;
+  }
+  const blend = Math.min(1, (distFromTrack - RUNOFF_HALF_WIDTH) / 38);
+  const smoothBlend = blend * blend * (3 - 2 * blend);
+
+  // Rolling hills + distant mountain amphitheater around the circuit
+  const radial = Math.hypot(x - 95, z - 15);
+  const ridge = Math.max(0, (radial - 185) * 0.28);
+  const hills =
+    Math.sin(x * 0.017) * Math.cos(z * 0.019) * 14 +
+    Math.sin(x * 0.041 + 1.2) * Math.sin(z * 0.037) * 5.5 +
+    ridge * (0.7 + 0.35 * Math.sin(Math.atan2(z - 15, x - 95) * 5));
+
+  const targetY = trackProj.sample.y - 0.5 + hills * 0.8 + Math.max(0, hills) * 0.6;
+  return trackProj.groundY * (1 - smoothBlend) + targetY * smoothBlend;
+}
