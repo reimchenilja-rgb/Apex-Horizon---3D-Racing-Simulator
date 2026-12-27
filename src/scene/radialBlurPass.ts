@@ -35,7 +35,8 @@ const RADIAL_BLUR_SHADER = {
     uOuterRadius: { value: RADIAL_BLUR_CONFIG.outerBlurRadius },
     // GT7 Filmic Color Grading, Vignette & Subtle Sun Lens Flare (single-pass, zero extra RT cost)
     uGradeEnabled: { value: 0.0 },
-    uVignetteStrength: { value: 0.18 },
+    uGoldenTint: { value: 0.0 },
+    uVignetteStrength: { value: 0.20 },
     uSunScreenPos: { value: new THREE.Vector2(0.5, 0.5) },
     uSunFlareIntensity: { value: 0.0 },
     uSunFlareColor: { value: new THREE.Color(1.0, 0.88, 0.68) },
@@ -57,6 +58,7 @@ const RADIAL_BLUR_SHADER = {
     uniform float uInnerRadius;
     uniform float uOuterRadius;
     uniform float uGradeEnabled;
+    uniform float uGoldenTint;
     uniform float uVignetteStrength;
     uniform vec2 uSunScreenPos;
     uniform float uSunFlareIntensity;
@@ -72,15 +74,18 @@ const RADIAL_BLUR_SHADER = {
     }
 
     vec3 applyGt7Grading(vec3 col) {
-      // Subtle cool shadow lift / clean neutral highlights / natural desaturation
+      // Subtle cool shadow lift / clean warm-neutral highlights / motorsport saturation
       float luma = dot(col, vec3(0.2126, 0.7152, 0.0722));
-      float shadowMask = clamp(1.0 - smoothstep(0.05, 0.55, luma), 0.0, 1.0);
-      vec3 coolShift = vec3(0.96, 0.985, 1.03);
-      col *= mix(vec3(1.0), coolShift, shadowMask * 0.45);
-      // Natural motorsport saturation (~1.04 — preserves rich paint color & foliage without washed-out look)
-      col = mix(vec3(luma), col, 1.04);
-      // Subtle filmic micro-contrast punch around mid-grey without clipping highlights
-      col = col * (1.0 + 0.02 * smoothstep(0.25, 0.85, luma)) - vec3(0.010 * (1.0 - smoothstep(0.0, 0.35, luma)));
+      float shadowMask = clamp(1.0 - smoothstep(0.04, 0.52, luma), 0.0, 1.0);
+      float highMask = smoothstep(0.40, 0.95, luma);
+      vec3 coolShadow = mix(vec3(0.955, 0.985, 1.035), vec3(0.93, 0.95, 1.05), uGoldenTint);
+      col *= mix(vec3(1.0), coolShadow, shadowMask * 0.48);
+      // Warm amber sunset kiss on sunlit highlights when in Golden Hour
+      col *= mix(vec3(1.0), vec3(1.06, 0.985, 0.90), highMask * uGoldenTint * 0.55);
+      // Rich motorsport saturation without neon clipping
+      col = mix(vec3(luma), col, mix(1.06, 1.10, uGoldenTint));
+      // Filmic S-curve micro-contrast around mid-grey for crisp daylight & sunset punch
+      col = col * (1.0 + 0.045 * smoothstep(0.22, 0.88, luma)) - vec3(0.014 * (1.0 - smoothstep(0.0, 0.36, luma)));
       return max(col, vec3(0.0));
     }
 
@@ -90,21 +95,30 @@ const RADIAL_BLUR_SHADER = {
       vec2 toSun = (uv - uSunScreenPos) * asp;
       float dSun = length(toSun);
 
-      // Soft solar bloom corona + delicate horizontal anamorphic streak
-      float corona = exp(-dSun * dSun * 12.0) * 0.22 + exp(-dSun * 3.8) * 0.11;
-      float streak = exp(-abs(toSun.y) * 28.0) * exp(-abs(toSun.x) * 2.2) * 0.16;
+      // Soft warm backlit atmospheric veil + solar bloom corona + anamorphic horizontal streak
+      float veil = exp(-dSun * 2.85) * mix(0.055, 0.095, uGoldenTint);
+      float corona = exp(-dSun * dSun * 10.5) * 0.28 + exp(-dSun * 3.2) * 0.15;
+      float streak =
+        exp(-abs(toSun.y) * 26.0) * exp(-abs(toSun.x) * 1.55) * mix(0.18, 0.34, uGoldenTint) +
+        exp(-abs(toSun.y) * 65.0) * exp(-abs(toSun.x) * 2.8) * 0.18;
 
-      // Two subtle optical lens ghosts along the screen-center axis
+      // Delicate optical aperture ghosts along the screen-center axis
       vec2 axis = vec2(0.5, 0.5) - uSunScreenPos;
-      vec2 g1Pos = uSunScreenPos + axis * 0.62;
-      vec2 g2Pos = uSunScreenPos + axis * 1.18;
+      vec2 g1Pos = uSunScreenPos + axis * 0.58;
+      vec2 g2Pos = uSunScreenPos + axis * 1.12;
+      vec2 g3Pos = uSunScreenPos + axis * 1.48;
       float d1 = length((uv - g1Pos) * asp);
       float d2 = length((uv - g2Pos) * asp);
-      float ghost1 = smoothstep(0.095, 0.015, d1) * 0.075;
-      float ghost2 = smoothstep(0.145, 0.028, d2) * 0.048;
+      float d3 = length((uv - g3Pos) * asp);
+      float ghost1 = smoothstep(0.095, 0.015, d1) * 0.085;
+      float ghost2 = smoothstep(0.145, 0.028, d2) * 0.055;
+      float ring = exp(-pow((d3 - 0.11) / 0.018, 2.0)) * 0.045;
 
       vec3 tint = uSunFlareColor;
-      return (corona + streak) * tint + ghost1 * mix(tint, vec3(0.75, 0.88, 1.0), 0.35) + ghost2 * vec3(1.0, 0.86, 0.72);
+      return (veil + corona + streak) * tint
+        + ghost1 * mix(tint, vec3(0.76, 0.88, 1.0), 0.35)
+        + ghost2 * vec3(1.0, 0.84, 0.66)
+        + ring * tint;
     }
 
     void main() {
@@ -144,7 +158,7 @@ const RADIAL_BLUR_SHADER = {
       if (uGradeEnabled > 0.5) {
         vec3 graded = applyGt7Grading(color.rgb);
         graded += computeSunLensFlare(vUv) * uSunFlareIntensity;
-        // Subtle broadcast lens vignette (~0.18 edge falloff)
+        // Subtle broadcast lens vignette (~0.20 edge falloff)
         vec2 vd = (vUv - vec2(0.5)) * vec2(1.15, 1.05);
         float vig = 1.0 - smoothstep(0.42, 0.98, length(vd)) * uVignetteStrength;
         color.rgb = graded * vig;

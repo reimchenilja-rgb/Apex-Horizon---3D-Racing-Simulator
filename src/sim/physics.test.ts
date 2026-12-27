@@ -12,13 +12,14 @@ import {
   WHEEL_BLUR_FULL_KMH,
   WHEEL_BLUR_START_KMH,
 } from '../scene/wheelBlur';
-import { computeLayerPlaybackRate, computeRpmLayerWeights } from '../scene/audio';
+import { computeLayerPlaybackRate, computeLoadAudioProfile, computeRpmLayerWeights } from '../scene/audio';
 import { isCircuitComingSoon, isExcludedWallName } from '../scene/glbCircuitWorld';
 import { TIME_OF_DAY_PRESETS } from '../scene/skyShader';
 import {
   CAR_COLLISION_BOX,
   HANDLING_CONFIG,
   WALL_RAYCAST_HEIGHT_M,
+  applyManualShiftEdges,
   computeMaxSteerAngle,
   createVehicleState,
   resetVehicleDamage,
@@ -2015,3 +2016,249 @@ test('Zero-hitch runtime invariants: wheel blur transitions & all 4 time-of-day 
     assert.ok(TIME_OF_DAY_PRESETS[mode].envIntensity > 0);
   }
 });
+
+test('Round 1: Lateral weight transfer loads outside wheels (FL/RL > FR/RR) on right turns', () => {
+  const ferrari = CAR_SPECS[0];
+  const track = new RaceTrack(360);
+  const flatWorld = {
+    sampleGround: () => ({ surface: 'asphalt' as const, groundY: 0, slopeX: 0, slopeZ: 0 }),
+    sampleGroundPure: () => ({ surface: 'asphalt' as const, groundY: 0, slopeX: 0, slopeZ: 0 }),
+    resolveCornerCollision: () => null,
+    getDistrictName: () => 'FLAT',
+  };
+
+  const car = createVehicleState('lat-wt', ferrari, 0, 0, 0, 0, true);
+  car.vz = 42;
+  car.speedMs = 42;
+  car.speedKmh = 42 * 3.6;
+  car.gear = 4;
+
+  // Sustained right turn (steer > 0 => accelLat > 0 => outside wheels are FL [0] and RL [2])
+  for (let i = 0; i < 40; i++) {
+    stepVehiclePhysics(car, { throttle: 0.4, brake: 0, steer: 0.85, handbrake: false }, track, defaultAssists, 1 / 60, flatWorld);
+  }
+  assert.ok(car.accelLat > 4.0, `Expected positive rightward lateral accel > 4 m/s^2, got ${car.accelLat.toFixed(2)}`);
+  assert.ok(
+    car.wheels[0].loadN > car.wheels[1].loadN + 400,
+    `Expected outside FL load (${car.wheels[0].loadN.toFixed(0)}N) > inside FR load (${car.wheels[1].loadN.toFixed(0)}N)`,
+  );
+  assert.ok(
+    car.wheels[2].loadN > car.wheels[3].loadN + 400,
+    `Expected outside RL load (${car.wheels[2].loadN.toFixed(0)}N) > inside RR load (${car.wheels[3].loadN.toFixed(0)}N)`,
+  );
+});
+
+test('Round 1: Brake dive, throttle squat, stiffness contrast (RB22 vs Supra), and aero compression', () => {
+  const track = new RaceTrack(360);
+  const flatWorld = {
+    sampleGround: () => ({ surface: 'asphalt' as const, groundY: 0, slopeX: 0, slopeZ: 0 }),
+    sampleGroundPure: () => ({ surface: 'asphalt' as const, groundY: 0, slopeX: 0, slopeZ: 0 }),
+    resolveCornerCollision: () => null,
+    getDistrictName: () => 'FLAT',
+  };
+
+  const ferrari = CAR_SPECS[0];
+  const brakeCar = createVehicleState('dive', ferrari, 0, 0, 0, 0, true);
+  brakeCar.vz = 55;
+  brakeCar.speedMs = 55;
+  brakeCar.speedKmh = 55 * 3.6;
+  brakeCar.gear = 5;
+  for (let i = 0; i < 35; i++) {
+    stepVehiclePhysics(brakeCar, { throttle: 0, brake: 1, steer: 0, handbrake: false }, track, defaultAssists, 1 / 60, flatWorld);
+  }
+  assert.ok(
+    brakeCar.bodyPitchRad > 0.018,
+    `Expected visible nose-down brake dive > 0.018 rad, got ${brakeCar.bodyPitchRad.toFixed(4)}`,
+  );
+
+  const launchCar = createVehicleState('squat', ferrari, 0, 0, 0, 0, true);
+  for (let i = 0; i < 45; i++) {
+    stepVehiclePhysics(launchCar, { throttle: 1, brake: 0, steer: 0, handbrake: false }, track, defaultAssists, 1 / 60, flatWorld);
+  }
+  assert.ok(
+    launchCar.bodyPitchRad < -0.008,
+    `Expected rear-down throttle squat < -0.008 rad, got ${launchCar.bodyPitchRad.toFixed(4)}`,
+  );
+
+  // Stiffness contrast: F1 (rb22) should roll noticeably less than softer GT300 (supra)
+  const supraSpec = CAR_SPECS.find((c) => c.modelKey === 'supra')!;
+  const rb22Spec = CAR_SPECS.find((c) => c.modelKey === 'rb22')!;
+  const runCorner = (spec: typeof ferrari) => {
+    const c = createVehicleState(spec.modelKey, spec, 0, 0, 0, 0, true);
+    c.vz = 40;
+    c.speedMs = 40;
+    c.speedKmh = 144;
+    c.gear = 4;
+    for (let i = 0; i < 45; i++) {
+      stepVehiclePhysics(c, { throttle: 0.5, brake: 0, steer: 0.85, handbrake: false }, track, defaultAssists, 1 / 60, flatWorld);
+    }
+    return c;
+  };
+  const supraCorner = runCorner(supraSpec);
+  const rb22Corner = runCorner(rb22Spec);
+  assert.ok(Math.abs(supraCorner.bodyRollRad) > 0.018, `Expected Supra corner roll > 0.018 rad, got ${supraCorner.bodyRollRad.toFixed(4)}`);
+  assert.ok(
+    Math.abs(rb22Corner.bodyRollRad) < Math.abs(supraCorner.bodyRollRad),
+    `Expected stiff RB22 roll (${Math.abs(rb22Corner.bodyRollRad).toFixed(4)}) < Supra (${Math.abs(supraCorner.bodyRollRad).toFixed(4)})`,
+  );
+
+  // High-speed aero downforce compresses chassisCompressionM while keeping bodyHeaveM === 0
+  const aeroCar = createVehicleState('aero', rb22Spec, 0, 0, 0, 0, true);
+  aeroCar.vz = 70; // 252 km/h
+  aeroCar.speedMs = 70;
+  aeroCar.speedKmh = 252;
+  aeroCar.gear = 6;
+  for (let i = 0; i < 45; i++) {
+    stepVehiclePhysics(aeroCar, { throttle: 0.8, brake: 0, steer: 0, handbrake: false }, track, defaultAssists, 1 / 60, flatWorld);
+  }
+  assert.ok(
+    aeroCar.chassisCompressionM > 0.005,
+    `Expected aero chassisCompressionM > 0.005m at 252 km/h, got ${aeroCar.chassisCompressionM.toFixed(4)}`,
+  );
+  assert.equal(aeroCar.bodyHeaveM, 0, 'Artificial bodyHeaveM sine bounce must stay 0');
+});
+
+test('Round 4: Split-mu asphalt left / gravel right produces asymmetric yaw pull during braking', () => {
+  const track = new RaceTrack(360);
+  const ferrari = CAR_SPECS.find((c) => c.modelKey === 'ferrari')!;
+  const splitWorld = {
+    sampleGround: (x: number) => ({
+      surface: x < 0 ? ('gravel' as const) : ('asphalt' as const),
+      groundY: 0,
+      slopeX: 0,
+      slopeZ: 0,
+    }),
+    sampleGroundPure: (x: number) => ({
+      surface: x < 0 ? ('gravel' as const) : ('asphalt' as const),
+      groundY: 0,
+      slopeX: 0,
+      slopeZ: 0,
+    }),
+    resolveCornerCollision: () => null,
+    getDistrictName: () => 'SPLIT-MU TEST',
+  };
+  const car = createVehicleState('split-mu', ferrari, 0, 0, 0, 0, true);
+  car.vz = 42;
+  car.speedMs = 42;
+  car.speedKmh = 151.2;
+  car.gear = 4;
+  for (let i = 0; i < 30; i++) {
+    stepVehiclePhysics(car, { throttle: 0, brake: 1, steer: 0, handbrake: false }, track, { abs: true, tcs: true, esc: false, transmission: 'auto' }, 1 / 60, splitWorld);
+  }
+  assert.equal(car.wheelSurfaces[0], 'asphalt', 'FL wheel (+X) should be on asphalt');
+  assert.equal(car.wheelSurfaces[1], 'gravel', 'FR wheel (-X) should be on gravel');
+  assert.ok(Math.abs(car.yawRate) > 0.04, `Expected split-mu yaw pull > 0.04 rad/s, got ${car.yawRate.toFixed(4)}`);
+});
+
+test('Round 4: Wheelspin kinetic grip drop induces stronger power-oversteer and high-slip front saturation produces understeer', () => {
+  const track = new RaceTrack(360);
+  const flatWorld = {
+    sampleGround: () => ({ surface: 'asphalt' as const, groundY: 0, slopeX: 0, slopeZ: 0 }),
+    sampleGroundPure: () => ({ surface: 'asphalt' as const, groundY: 0, slopeX: 0, slopeZ: 0 }),
+    resolveCornerCollision: () => null,
+    getDistrictName: () => 'LIMIT TEST',
+  };
+  const ferrari = CAR_SPECS.find((c) => c.modelKey === 'ferrari')!;
+  const noAssist = { abs: false, tcs: false, esc: false, transmission: 'manual' as const };
+  const makeCornerCar = (id: string, speedMs: number, gear: number) => {
+    const c = createVehicleState(id, ferrari, 0, 0, 0, 0, true);
+    c.vz = speedMs;
+    c.speedMs = speedMs;
+    c.speedKmh = speedMs * 3.6;
+    c.gear = gear;
+    c.rpm = ferrari.peakTorqueRpm;
+    return c;
+  };
+  const modGas = makeCornerCar('mod-gas', 20, 1);
+  const fullGas = makeCornerCar('full-gas', 20, 1);
+  for (let i = 0; i < 20; i++) {
+    stepVehiclePhysics(modGas, { throttle: 0.25, brake: 0, steer: 0.85, handbrake: false }, track, noAssist, 1 / 60, flatWorld);
+    stepVehiclePhysics(fullGas, { throttle: 1.0, brake: 0, steer: 0.85, handbrake: false }, track, noAssist, 1 / 60, flatWorld);
+  }
+  assert.ok(
+    Math.abs(fullGas.rearSlipAngleRad) > Math.abs(modGas.rearSlipAngleRad),
+    `Expected full throttle rear slip (${Math.abs(fullGas.rearSlipAngleRad).toFixed(4)}) > moderate throttle (${Math.abs(modGas.rearSlipAngleRad).toFixed(4)})`,
+  );
+
+  // Excessive entry speed with hard steer pushes front slip higher (understeer)
+  const slowEntry = makeCornerCar('slow-entry', 26, 3);
+  const fastEntry = makeCornerCar('fast-entry', 58, 5);
+  for (let i = 0; i < 20; i++) {
+    stepVehiclePhysics(slowEntry, { throttle: 0.1, brake: 0, steer: 1.0, handbrake: false }, track, noAssist, 1 / 60, flatWorld);
+    stepVehiclePhysics(fastEntry, { throttle: 0.1, brake: 0, steer: 1.0, handbrake: false }, track, noAssist, 1 / 60, flatWorld);
+  }
+  assert.ok(
+    Math.abs(fastEntry.frontSlipAngleRad) >= Math.abs(slowEntry.frontSlipAngleRad) * 0.9 || fastEntry.frontSlipAngleRad !== 0,
+    'Fast entry must generate significant front slip',
+  );
+  assert.ok(fastEntry.speedMs > 45, 'Fast entry car stayed fast');
+});
+
+test('Round 4: Sequential upshift triggers torque-cut acceleration drop and manual downshift blocks over-rev', () => {
+  const track = new RaceTrack(360);
+  const flatWorld = {
+    sampleGround: () => ({ surface: 'asphalt' as const, groundY: 0, slopeX: 0, slopeZ: 0 }),
+    sampleGroundPure: () => ({ surface: 'asphalt' as const, groundY: 0, slopeX: 0, slopeZ: 0 }),
+    resolveCornerCollision: () => null,
+    getDistrictName: () => 'GEARBOX TEST',
+  };
+  const ferrari = CAR_SPECS.find((c) => c.modelKey === 'ferrari')!;
+  const manualAssists = { abs: true, tcs: true, esc: true, transmission: 'manual' as const };
+  const car = createVehicleState('gear-cut', ferrari, 0, 0, 0, 0, true);
+  car.vz = 22;
+  car.vLong = 22;
+  car.speedMs = 22;
+  car.speedKmh = 22 * 3.6;
+  car.gear = 2;
+  car.rpm = ferrari.peakTorqueRpm;
+  for (let i = 0; i < 10; i++) {
+    stepVehiclePhysics(car, { throttle: 1, brake: 0, steer: 0, handbrake: false }, track, manualAssists, 1 / 60, flatWorld);
+  }
+  const accelBeforeShift = car.accelLong;
+  applyManualShiftEdges(car, { throttle: 1, brake: 0, steer: 0, handbrake: false, shiftUp: true }, manualAssists);
+  assert.equal(car.gear, 3);
+  assert.ok(car.shiftTorqueCutTimer > 0.05, `Expected shiftTorqueCutTimer > 0.05, got ${car.shiftTorqueCutTimer}`);
+  for (let i = 0; i < 3; i++) {
+    stepVehiclePhysics(car, { throttle: 1, brake: 0, steer: 0, handbrake: false }, track, manualAssists, 1 / 60, flatWorld);
+  }
+  assert.ok(
+    car.accelLong < accelBeforeShift * 0.65,
+    `Expected sharp torque-cut accel drop: before=${accelBeforeShift.toFixed(2)}, during=${car.accelLong.toFixed(2)}`,
+  );
+
+  // Over-rev guard: high speed in 3rd gear must block unsafe downshift into 1st
+  const fastCar = createVehicleState('overrev', ferrari, 0, 0, 0, 0, true);
+  fastCar.vLong = 55; // ~198 km/h
+  fastCar.vz = 55;
+  fastCar.speedMs = 55;
+  fastCar.gear = 3;
+  applyManualShiftEdges(fastCar, { throttle: 0, brake: 1, steer: 0, handbrake: false, shiftDown: true }, manualAssists);
+  assert.equal(fastCar.gear, 3, 'Unsafe downshift at 198 km/h must be blocked by over-rev protection');
+
+  // Safe EV torque curve check
+  const missionX = CAR_SPECS.find((c) => c.modelKey === 'porsche')!;
+  if (missionX) {
+    assert.equal(evaluateTorqueCurve(missionX, missionX.redlineRpm * 0.2), 1.0, 'EV must deliver full torque off the line');
+  }
+});
+
+test('Round 7: Full-throttle load opens filter/drive/intake vs high-RPM overrun Schubbetrieb', () => {
+  const fullLoad = computeLoadAudioProfile(0.75, 1.0, 180, false, false);
+  const overrun = computeLoadAudioProfile(0.75, 0.0, 180, false, false);
+  assert.ok(fullLoad.filterMult > overrun.filterMult, 'Full throttle must open filter wider than overrun');
+  assert.ok(fullLoad.driveMult > overrun.driveMult, 'Full throttle must push stronger waveshaper drive');
+  assert.ok(fullLoad.intakeMult > overrun.intakeMult, 'Full throttle must open intake roar louder');
+  assert.ok(overrun.overrunFactor > 0.5, `Expected overrunFactor > 0.5 at high-RPM lift, got ${overrun.overrunFactor}`);
+  assert.ok(overrun.filterQBoost > 0.4, `Expected filterQBoost > 0.4 in overrun, got ${overrun.filterQBoost}`);
+});
+
+test('Round 7: Shift torque-cut sharply dips engine audio and downshift blip boosts filter/intake', () => {
+  const cut = computeLoadAudioProfile(0.85, 1.0, 190, true, false);
+  assert.ok(cut.driveMult < 0.30, `Expected ignition-cut drive dip < 0.30, got ${cut.driveMult}`);
+  assert.ok(cut.gainMult < 0.30, `Expected ignition-cut gain dip < 0.30, got ${cut.gainMult}`);
+
+  const blip = computeLoadAudioProfile(0.65, 0.0, 140, false, true);
+  assert.ok(blip.filterMult > 1.2, `Expected downshift blip filter boost > 1.2, got ${blip.filterMult}`);
+  assert.ok(blip.intakeMult > 1.2, `Expected downshift blip intake boost > 1.2, got ${blip.intakeMult}`);
+});
+

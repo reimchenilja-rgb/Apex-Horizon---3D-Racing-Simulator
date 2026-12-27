@@ -41,19 +41,19 @@ export const TIME_OF_DAY_PRESETS: Record<TimeOfDayMode, TimeOfDayPreset> = {
     shortLabel: 'DAY',
     sunDir: SUN_DIRECTION.clone(),
     sunColor: 0xfff0d6,
-    sunIntensity: 2.35,
+    sunIntensity: 2.65,
     hemiSky: 0x8fb8f0,
     hemiGround: 0x302d28,
-    hemiIntensity: 0.42,
+    hemiIntensity: 0.46,
     rimColor: 0x9ec5ff,
-    rimIntensity: 0.10,
+    rimIntensity: 0.14,
     backgroundColor: 0x8fb8e6,
     fogColor: 0xa6c4e2,
-    fogDensity: 0.00072,
-    exposure: 0.94,
-    envIntensity: 0.52,
-    bloomStrength: 0.06,
-    bloomThreshold: 1.55,
+    fogDensity: 0.00068,
+    exposure: 0.96,
+    envIntensity: 0.65,
+    bloomStrength: 0.13,
+    bloomThreshold: 1.42,
     headlightIntensity: 0.04,
     goldenFactor: 0.0,
     overcastFactor: 0.0,
@@ -63,22 +63,22 @@ export const TIME_OF_DAY_PRESETS: Record<TimeOfDayMode, TimeOfDayPreset> = {
     mode: 'golden',
     label: 'Golden Hour',
     shortLabel: 'GOLDEN HOUR',
-    sunDir: new THREE.Vector3(92, 22, 48).normalize(),
-    sunColor: 0xffb36e,
-    sunIntensity: 2.20,
-    hemiSky: 0xe2a07c,
-    hemiGround: 0x3b2c24,
-    hemiIntensity: 0.48,
-    rimColor: 0x6f90c6,
-    rimIntensity: 0.14,
+    sunDir: new THREE.Vector3(96, 20.0, 44).normalize(),
+    sunColor: 0xffa458,
+    sunIntensity: 2.75,
+    hemiSky: 0x8b90c4,
+    hemiGround: 0x2b201a,
+    hemiIntensity: 0.50,
+    rimColor: 0xffc088,
+    rimIntensity: 0.24,
     backgroundColor: 0xc97f58,
-    fogColor: 0xc98a68,
-    fogDensity: 0.00080,
-    exposure: 0.90,
-    envIntensity: 0.50,
-    bloomStrength: 0.07,
-    bloomThreshold: 1.60,
-    headlightIntensity: 1.55,
+    fogColor: 0xd48e62,
+    fogDensity: 0.00072,
+    exposure: 0.95,
+    envIntensity: 0.78,
+    bloomStrength: 0.24,
+    bloomThreshold: 1.12,
+    headlightIntensity: 1.85,
     goldenFactor: 1.0,
     overcastFactor: 0.0,
     nightFactor: 0.0,
@@ -147,6 +147,7 @@ const SKY_FRAG = /* glsl */ `
   uniform float uOvercastFactor;
   uniform float uNightFactor;
   uniform float uEnvBake;
+  uniform float uTime;
   varying vec3 vDir;
 
   float hash21(vec2 p) {
@@ -215,7 +216,7 @@ const SKY_FRAG = /* glsl */ `
     vec3 zenithGold = vec3(0.11, 0.14, 0.34);
     vec3 midGold = vec3(0.58, 0.33, 0.30);
     vec3 horizCoolGold = vec3(0.72, 0.43, 0.36);
-    vec3 horizWarmGold = vec3(0.96, 0.48, 0.22);
+    vec3 horizWarmGold = vec3(1.10, 0.50, 0.22);
 
     // Deep midnight-blue GT7 night sky gradient (#050a14 zenith → #14223a clear horizon)
     vec3 zenithNight = vec3(0.003, 0.007, 0.018);
@@ -237,8 +238,8 @@ const SKY_FRAG = /* glsl */ `
 
     vec3 horizCool = mix(horizCoolDay, horizCoolGold, uGoldenFactor);
     vec3 horizWarm = mix(horizWarmDay, horizWarmGold, uGoldenFactor);
-    float sunAzimuthGlow = pow(max(dot(normalize(vec3(dir.x, 0.0, dir.z) + vec3(0.0001, 0.0, 0.0)), normalize(vec3(sunDir.x, 0.0, sunDir.z) + vec3(0.0001, 0.0, 0.0))), 0.0), mix(3.0, 2.0, uGoldenFactor));
-    vec3 horizonCol = mix(horizCool, horizWarm, sunAzimuthGlow * mix(0.68, 0.92, uGoldenFactor));
+    float sunAzimuthGlow = pow(max(dot(normalize(vec3(dir.x, 0.0, dir.z) + vec3(0.0001, 0.0, 0.0)), normalize(vec3(sunDir.x, 0.0, sunDir.z) + vec3(0.0001, 0.0, 0.0))), 0.0), mix(3.0, 1.85, uGoldenFactor));
+    vec3 horizonCol = mix(horizCool, horizWarm, sunAzimuthGlow * mix(0.68, 0.96, uGoldenFactor));
     horizonCol = mix(horizonCol, horizOvercast, uOvercastFactor);
     horizonCol = mix(horizonCol, horizNight, uNightFactor);
 
@@ -246,13 +247,17 @@ const SKY_FRAG = /* glsl */ `
     upperSky = mix(upperSky, zenithCol, smoothstep(0.22, 0.86, h));
 
     // Mie forward scattering corona + crisp solar/lunar disc
-    float mieScale = mix(1.0, 0.85, uGoldenFactor);
+    float mieScale = mix(1.0, 0.95, uGoldenFactor);
     float mieHalo = (pow(sunDot, 18.0) * 0.35 + pow(sunDot, 140.0) * 1.15) * mieScale;
     vec3 mieDay = vec3(1.0, 0.83, 0.56);
-    vec3 mieGold = vec3(1.15, 0.55, 0.20);
+    vec3 mieGold = vec3(1.22, 0.58, 0.22);
     vec3 mieNight = vec3(0.35, 0.48, 0.72);
     vec3 mieTint = mix(mix(mieDay, mieGold, uGoldenFactor), mieNight, uNightFactor);
     vec3 mieCol = mieTint * mieHalo * mix(1.0, 0.22, uNightFactor);
+
+    // Extra warm golden-hour forward scatter hugging the low horizon around the sun
+    float horizScatter = exp(-h * 7.5) * pow(sunDot, 3.0) * uGoldenFactor * (1.0 - uOvercastFactor);
+    mieCol += vec3(0.52, 0.24, 0.08) * horizScatter;
 
     float discEdge = mix(0.9991, 0.9988, uNightFactor);
     float discSoft = mix(0.99965, 0.99935, uNightFactor);
@@ -277,7 +282,7 @@ const SKY_FRAG = /* glsl */ `
 
     // 4-octave FBM cumulus clouds + subtle high-altitude cirrus veil
     if (dir.y > 0.015) {
-      vec2 cloudUv = dir.xz / (dir.y + 0.18) * 1.35 + vec2(2.4, -1.7);
+      vec2 cloudUv = dir.xz / (dir.y + 0.18) * 1.35 + vec2(2.4, -1.7) + vec2(uTime * 0.0045, uTime * 0.0018);
       float cBase = fbm(cloudUv);
       float cDetail = fbm(cloudUv * 2.1 + vec2(5.2, 1.3));
       float cloudDensity = smoothstep(0.42, 0.72, cBase * 0.76 + cDetail * 0.24);
@@ -337,6 +342,7 @@ export function createSkyMaterial(
       uOvercastFactor: { value: preset.overcastFactor },
       uNightFactor: { value: preset.nightFactor },
       uEnvBake: { value: 0.0 },
+      uTime: { value: 0.0 },
     },
     vertexShader: SKY_VERT,
     fragmentShader: SKY_FRAG,
@@ -405,21 +411,44 @@ export function bakeSkyEnvironment(
   const extraDisposables: Array<{ dispose: () => void }> = [];
 
   if (mode === 'afternoon') {
+    // Crisp high-altitude specular sun card + dark ground contrast for liquid-sharp clearcoat bodywork
+    const sunCardGeo = new THREE.PlaneGeometry(11, 2.2);
+    const sunCardMat = new THREE.MeshBasicMaterial({
+      color: new THREE.Color(2.2, 1.95, 1.55),
+      side: THREE.DoubleSide,
+    });
+    const sunCard = new THREE.Mesh(sunCardGeo, sunCardMat);
+    sunCard.position.copy(preset.sunDir).multiplyScalar(14);
+    sunCard.lookAt(0, 0, 0);
+    envScene.add(sunCard);
+
+    // Subtle cool sky horizon strip opposite the sun for two-tone sculpted reflections
+    const bandGeo = new THREE.PlaneGeometry(18, 2.6);
+    const bandMat = new THREE.MeshBasicMaterial({
+      color: new THREE.Color(0.55, 0.72, 1.05),
+      side: THREE.DoubleSide,
+    });
+    const band = new THREE.Mesh(bandGeo, bandMat);
+    band.position.set(-preset.sunDir.x * 14, 3.2, -preset.sunDir.z * 14);
+    band.lookAt(0, 0, 0);
+    envScene.add(band);
+
     // Dark asphalt/ground bounce below horizon so curved lower bodywork reflects realistic road contrast instead of pale sky
     const groundGeo = new THREE.CircleGeometry(18, 24);
     groundGeo.rotateX(-Math.PI / 2);
     const groundMat = new THREE.MeshBasicMaterial({
-      color: 0x1c2026,
+      color: 0x16191e,
       side: THREE.DoubleSide,
     });
     const groundDisc = new THREE.Mesh(groundGeo, groundMat);
     groundDisc.position.set(0, -6, 0);
     envScene.add(groundDisc);
-    extraDisposables.push(groundGeo, groundMat);
+    extraDisposables.push(sunCardGeo, sunCardMat, bandGeo, bandMat, groundGeo, groundMat);
   } else if (mode === 'golden') {
-    const bounceGeo = new THREE.PlaneGeometry(14, 3.5);
+    // Rich coral-gold low solar bounce ribbon for dramatic GT7 sunset clearcoat streaks
+    const bounceGeo = new THREE.PlaneGeometry(16, 3.8);
     const bounceMat = new THREE.MeshBasicMaterial({
-      color: new THREE.Color(0.95, 0.50, 0.24),
+      color: new THREE.Color(1.65, 0.78, 0.34),
       side: THREE.DoubleSide,
     });
     const card = new THREE.Mesh(bounceGeo, bounceMat);
@@ -427,17 +456,28 @@ export function bakeSkyEnvironment(
     card.lookAt(0, 0, 0);
     envScene.add(card);
 
+    // Cool indigo twilight horizon band opposite the sun for warm/cool clearcoat separation
+    const coolGeo = new THREE.PlaneGeometry(18, 3.0);
+    const coolMat = new THREE.MeshBasicMaterial({
+      color: new THREE.Color(0.28, 0.34, 0.60),
+      side: THREE.DoubleSide,
+    });
+    const coolCard = new THREE.Mesh(coolGeo, coolMat);
+    coolCard.position.set(-preset.sunDir.x * 14, 2.8, -preset.sunDir.z * 14);
+    coolCard.lookAt(0, 0, 0);
+    envScene.add(coolCard);
+
     // Dark warm-asphalt ground bounce below horizon so lower bodywork reflects realistic road contrast
     const groundGeo = new THREE.CircleGeometry(18, 24);
     groundGeo.rotateX(-Math.PI / 2);
     const groundMat = new THREE.MeshBasicMaterial({
-      color: 0x1e1a18,
+      color: 0x181412,
       side: THREE.DoubleSide,
     });
     const groundDisc = new THREE.Mesh(groundGeo, groundMat);
     groundDisc.position.set(0, -6, 0);
     envScene.add(groundDisc);
-    extraDisposables.push(bounceGeo, bounceMat, groundGeo, groundMat);
+    extraDisposables.push(bounceGeo, bounceMat, coolGeo, coolMat, groundGeo, groundMat);
   } else if (mode === 'overcast') {
     // Broad soft overhead skybox bounce for liquid-silver GT7 overcast clearcoat reflections
     const softGeo = new THREE.PlaneGeometry(24, 16);
@@ -478,7 +518,7 @@ export function bakeSkyEnvironment(
 
   const pmrem = new THREE.PMREMGenerator(renderer);
   pmrem.compileEquirectangularShader();
-  const sigma = mode === 'afternoon' || mode === 'golden' ? 0.040 : 0.0;
+  const sigma = mode === 'afternoon' || mode === 'golden' ? 0.008 : 0.0;
   const target = pmrem.fromScene(envScene, sigma);
 
   pmrem.dispose();

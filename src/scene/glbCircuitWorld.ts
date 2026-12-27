@@ -583,20 +583,20 @@ vec2 asphPatchUv = mat2(0.80, -0.60, 0.60, 0.80) * (vAsphaltWorldPos.xz * 0.014)
 float asphPatch = texture2D(uAsphDetail, asphPatchUv).r;
 float asphTar = texture2D(uAsphDetail, mat2(0.62, 0.78, -0.78, 0.62) * (vAsphaltWorldPos.xz * 0.036)).g;
 float asphGrain = mix(asphFine.r, asphMacro, 0.26);
-vec3 asphTone = mix(vec3(0.94, 0.95, 0.99), vec3(1.04, 1.01, 0.97), asphPatch);
-float asphWear = mix(0.94, 1.05, asphTar);
-diffuseColor.rgb *= mix(0.72, 1.09, asphGrain) * asphTone * asphWear;`,
+vec3 asphTone = mix(vec3(0.92, 0.94, 0.99), vec3(1.05, 1.01, 0.96), asphPatch);
+float asphWear = mix(0.90, 1.05, asphTar);
+diffuseColor.rgb *= mix(0.56, 0.96, asphGrain) * asphTone * asphWear * 0.86;`,
       )
       .replace(
         '#include <roughnessmap_fragment>',
         `#include <roughnessmap_fragment>
-roughnessFactor = clamp(roughnessFactor + (asphFine.g - 0.5) * 0.36 - (1.0 - asphMacro) * 0.09 + (asphPatch - 0.5) * 0.14 - (0.5 - asphTar) * 0.06, 0.36, 0.94);`,
+roughnessFactor = clamp(roughnessFactor + (asphFine.g - 0.5) * 0.40 - (1.0 - asphMacro) * 0.12 + (asphPatch - 0.5) * 0.16 - (0.5 - asphTar) * 0.08, 0.30, 0.94);`,
       )
       .replace(
         '#include <normal_fragment_maps>',
         `#include <normal_fragment_maps>
 vec2 asphN = asphFine.ba * 2.0 - 1.0;
-normal = normalize(normal + (viewMatrix * vec4(asphN.x, 0.0, asphN.y, 0.0)).xyz * 0.42);`,
+normal = normalize(normal + (viewMatrix * vec4(asphN.x, 0.0, asphN.y, 0.0)).xyz * 0.48);`,
       );
   };
   mat.needsUpdate = true;
@@ -885,6 +885,8 @@ export function createGlbCircuitWorld(
   let disposed = false;
   let ready = false;
   let loadedRoot: THREE.Object3D | null = null;
+  let blenderPropsGroup: THREE.Group | null = null;
+  let rubberRibbonTex: THREE.CanvasTexture | null = null;
   let currentMode: TimeOfDayMode = 'afternoon';
   let spawnPoint: GlbCircuitSpawnPoint = { ...cfg.spawnSeed };
   let worldBounds = { minX: -1200, maxX: 1200, minZ: -1200, maxZ: 1200 };
@@ -976,9 +978,9 @@ export function createGlbCircuitWorld(
   function applyTimeOfDay(mode: TimeOfDayMode): void {
     currentMode = mode;
     const rough =
-      mode === 'night' ? 0.55 : mode === 'overcast' ? 0.68 : mode === 'golden' ? 0.72 : 0.76;
+      mode === 'night' ? 0.55 : mode === 'overcast' ? 0.68 : mode === 'golden' ? 0.66 : 0.72;
     const envInt =
-      mode === 'night' ? 1.15 : mode === 'overcast' ? 0.98 : mode === 'golden' ? 0.85 : 0.72;
+      mode === 'night' ? 1.20 : mode === 'overcast' ? 0.98 : mode === 'golden' ? 1.05 : 0.85;
     const metal = mode === 'night' ? 0.14 : mode === 'overcast' ? 0.06 : 0.04;
     for (const m of roadMats) {
       if (!m.roughnessMap) m.roughness = rough;
@@ -1480,6 +1482,18 @@ export function createGlbCircuitWorld(
   loader.setDRACOLoader(draco);
   loader.setMeshoptDecoder(MeshoptDecoder);
 
+  function loadPropGltf(url: string): Promise<THREE.Group | null> {
+    return new Promise((resolve) => {
+      loader.load(
+        url,
+        (g) => resolve(g.scene),
+        undefined,
+        () => resolve(null),
+      );
+    });
+  }
+  const trackPropsPackPromise = loadPropGltf('/models/track/track_props_pack.glb');
+
   loader.load(
     cfg.path,
     (gltf) => {
@@ -1497,7 +1511,10 @@ export function createGlbCircuitWorld(
       let aMaxZ = -Infinity;
       let totalTris = 0;
       let meshCount = 0;
+      let shadowCasterCount = 0;
       const tmpV = new THREE.Vector3();
+      const meshBox = new THREE.Box3();
+      const meshSize = new THREE.Vector3();
 
       root.traverse((obj) => {
         if (!(obj as THREE.Mesh).isMesh) return;
@@ -1518,6 +1535,14 @@ export function createGlbCircuitWorld(
         const nextMats: THREE.Material[] = [];
         let surfaceRole: SurfaceType | null = null;
         let isMainMinimapAsphalt = false;
+        let hasGrooveDecal = false;
+        let hasLineMarking = false;
+        let hasSkyMat = false;
+        let hasFoliageMesh = false;
+        let hasNonCutoutTransparent = false;
+        let hasArchOrBarrierName = /(guard|armco|metalrail|rail_met|wall|concrete|stand|grand|pit|tower|build|kerb|curb|bridge|gantry)/i.test(
+          mesh.name || '',
+        );
 
         for (const rawMat of mats) {
           if (!rawMat) continue;
@@ -1533,12 +1558,29 @@ export function createGlbCircuitWorld(
             isMainMinimapAsphalt = true;
           }
 
+          const localIsGrooveDecal =
+            /^groove/i.test(mName) ||
+            (circuitId === 'hungaroring' && /^drs_floor_a_01\.001_(10|11|12)$/.test(mName));
+          const localIsLineMarking = /^line\.005$/i.test(mName);
+          const localIsSky = /sky|dome|cloud|horizon_bg/i.test(mName) || /sky|dome/i.test(mesh.name || '');
+          const localIsFoliage =
+            /tree|bush|hedge|bbgrass|it_pines|drs_floor_a_01\.001_77|^Dado_LW_041_(68|47|5)$/i.test(mName);
+          if (localIsGrooveDecal) hasGrooveDecal = true;
+          if (localIsLineMarking) hasLineMarking = true;
+          if (localIsSky) hasSkyMat = true;
+          if (localIsFoliage) hasFoliageMesh = true;
+          if (
+            /(guard|armco|metalrail|rail_met|wall|concrete|stand|grand|pit|tower|build|kerb|curb|bridge|gantry)/i.test(
+              mName,
+            )
+          ) {
+            hasArchOrBarrierName = true;
+          }
+
           let outMat = matCache.get(m);
           if (!outMat) {
             const isRoadPbr = role === 'asphalt' || role === 'curb';
-            const isGrooveDecal =
-              /^groove/i.test(mName) ||
-              (circuitId === 'hungaroring' && /^drs_floor_a_01\.001_(10|11|12)$/.test(mName));
+            const isGrooveDecal = localIsGrooveDecal;
             const isHungaroringCrackDecal =
               circuitId === 'hungaroring' && mName === 'drs_floor_a_01.001_12';
             const isHungaroringArmco =
@@ -1549,8 +1591,8 @@ export function createGlbCircuitWorld(
               (mName === 'drs_floor_a_01.001' || mName === 'drs_floor_a_01.001_29');
             const isSpaGlass =
               circuitId === 'spa' && /^(Glass|Glass-blend|glasswall)\.005$/i.test(mName);
-            const isLineMarking = /^line\.005$/i.test(mName);
-            const isFoliageMat = /tree|bush|hedge|bbgrass|it_pines|drs_floor_a_01\.001_77|^Dado_LW_041_(68|47|5)$/i.test(mName);
+            const isLineMarking = localIsLineMarking;
+            const isFoliageMat = localIsFoliage;
             const isCutoutScenery =
               isFoliageMat ||
               /fence|grille|transp-alpha|carpet|sand\.005|fence2_at|drs_floor_a_01\.001_(44|82)/i.test(mName);
@@ -1710,12 +1752,41 @@ export function createGlbCircuitWorld(
             }
             matCache.set(m, outMat);
           }
+          if (outMat.transparent && (outMat.alphaTest ?? 0) <= 0) {
+            hasNonCutoutTransparent = true;
+          }
           nextMats.push(outMat);
         }
 
         mesh.material = Array.isArray(mesh.material) ? nextMats : (nextMats[0] ?? mesh.material);
-        // Receive soft PCF shadows ONLY on drivable track/ground surfaces (saves huge GPU cost on trees/fences/stands)
-        mesh.receiveShadow = surfaceRole !== null;
+
+        // Selective shadow casting on real 3D trackside structures (gantries, grandstands, pit buildings, walls, trees)
+        // Skip flat ground, decals, sky domes, transparent glass/proxy planes, and massive distant backdrop terrain.
+        let isVerticalStructure = false;
+        if (
+          geo &&
+          surfaceRole === null &&
+          !hasGrooveDecal &&
+          !hasLineMarking &&
+          !hasSkyMat &&
+          !hasNonCutoutTransparent
+        ) {
+          if (!geo.boundingBox) geo.computeBoundingBox();
+          if (geo.boundingBox) {
+            meshBox.copy(geo.boundingBox).applyMatrix4(mesh.matrixWorld);
+            meshBox.getSize(meshSize);
+            if (meshSize.y > 0.55 && meshSize.y < 85 && Math.max(meshSize.x, meshSize.z) < 220) {
+              isVerticalStructure = true;
+              mesh.castShadow = true;
+              shadowCasterCount++;
+            }
+          }
+        }
+        // Receive soft PCF shadows on road, curbs, barriers, and solid vertical architecture (never cutout foliage)
+        mesh.receiveShadow =
+          surfaceRole !== null ||
+          hasArchOrBarrierName ||
+          (isVerticalStructure && !hasFoliageMesh);
 
         if (geo && circuitId === 'hungaroring') {
           const gridAtlasMat = mats.find(
@@ -1890,8 +1961,9 @@ export function createGlbCircuitWorld(
       ready = true;
 
       console.info(
-        `[${cfg.name}] Geladen! Meshes: ${meshCount} | Tris: ${Math.round(totalTris).toLocaleString()} | GroundTris: ${tris.length.toLocaleString()} | WallSegs: ${wallSegs.length.toLocaleString()} | GridCells: ${grid.size.toLocaleString()} | Spawn: (${spawnPoint.x.toFixed(1)}, ${spawnPoint.y.toFixed(2)}, ${spawnPoint.z.toFixed(1)})`,
+        `[${cfg.name}] Geladen! Meshes: ${meshCount} | ShadowCasters: ${shadowCasterCount} | Tris: ${Math.round(totalTris).toLocaleString()} | GroundTris: ${tris.length.toLocaleString()} | WallSegs: ${wallSegs.length.toLocaleString()} | GridCells: ${grid.size.toLocaleString()} | Spawn: (${spawnPoint.x.toFixed(1)}, ${spawnPoint.y.toFixed(2)}, ${spawnPoint.z.toFixed(1)})`,
       );
+      void attachBlenderTrackProps(spawnPoint);
       onReady?.(spawnPoint);
     },
     undefined,
@@ -1900,6 +1972,607 @@ export function createGlbCircuitWorld(
       onError?.(err);
     },
   );
+
+  interface ArcSample {
+    x: number;
+    y: number;
+    z: number;
+    tx: number;
+    tz: number;
+    rx: number;
+    rz: number;
+    dist: number;
+    curvature: number;
+  }
+
+  function createIdealLineRubberAlphaTexture(): THREE.CanvasTexture {
+    const w = 128;
+    const h = 64;
+    const canvas = document.createElement('canvas');
+    canvas.width = w;
+    canvas.height = h;
+    const ctx = canvas.getContext('2d')!;
+    const img = ctx.createImageData(w, h);
+    let seed = 918273;
+    const rand = () => {
+      seed = (seed * 16807) % 2147483647;
+      return (seed - 1) / 2147483646;
+    };
+    const streakNoise = new Float32Array(w);
+    for (let x = 0; x < w; x++) streakNoise[x] = 0.85 + 0.15 * rand();
+
+    for (let y = 0; y < h; y++) {
+      const v = y / h;
+      const longWave = 0.88 + 0.12 * Math.sin(v * Math.PI * 6.0);
+      for (let x = 0; x < w; x++) {
+        const u = x / (w - 1);
+        const edgeFade = Math.sin(u * Math.PI);
+        const softEdge = Math.pow(Math.max(0, edgeFade), 1.35);
+        // Subtle dual-tire racing groove concentration near u = 0.27 & u = 0.73
+        const dL = (u - 0.27) / 0.19;
+        const dR = (u - 0.73) / 0.19;
+        const groove = 0.42 + 0.58 * Math.min(1, Math.exp(-dL * dL) + Math.exp(-dR * dR));
+        const val = Math.max(0, Math.min(1, softEdge * groove * streakNoise[x] * longWave));
+        const byte = Math.round(val * 255);
+        const idx = (y * w + x) * 4;
+        img.data[idx] = byte;
+        img.data[idx + 1] = byte;
+        img.data[idx + 2] = byte;
+        img.data[idx + 3] = 255;
+      }
+    }
+    ctx.putImageData(img, 0, 0);
+    const tex = new THREE.CanvasTexture(canvas);
+    tex.wrapS = THREE.ClampToEdgeWrapping;
+    tex.wrapT = THREE.RepeatWrapping;
+    tex.colorSpace = THREE.NoColorSpace;
+    tex.anisotropy = Math.max(1, Math.min(4, maxAnisotropy));
+    tex.needsUpdate = true;
+    return tex;
+  }
+
+  function buildCorridorArcSamples(spawn: GlbCircuitSpawnPoint, stepM = 4.0): ArcSample[] {
+    const n = corridorPts.length;
+    if (n < 4) return [];
+    let startIdx = 0;
+    let bestSq = Infinity;
+    for (let i = 0; i < n; i++) {
+      const dx = corridorPts[i].x - spawn.x;
+      const dz = corridorPts[i].z - spawn.z;
+      const dSq = dx * dx + dz * dz;
+      if (dSq < bestSq) {
+        bestSq = dSq;
+        startIdx = i;
+      }
+    }
+    const fSin = Math.sin(spawn.heading);
+    const fCos = Math.cos(spawn.heading);
+    const p0 = corridorPts[startIdx];
+    const pNext = corridorPts[(startIdx + 1) % n];
+    const dirSign = (pNext.x - p0.x) * fSin + (pNext.z - p0.z) * fCos >= 0 ? 1 : -1;
+
+    const ordered: Array<{ x: number; y: number; z: number }> = [];
+    for (let k = 0; k < n; k++) {
+      ordered.push(corridorPts[(startIdx + k * dirSign + n * 2) % n]);
+    }
+    ordered.push(ordered[0]);
+
+    const samples: ArcSample[] = [];
+    let accum = 0;
+    let nextEmit = 0;
+    for (let i = 0; i < ordered.length - 1; i++) {
+      const a = ordered[i];
+      const b = ordered[i + 1];
+      const segDx = b.x - a.x;
+      const segDz = b.z - a.z;
+      const segLen = Math.hypot(segDx, segDz);
+      if (segLen < 1e-4) continue;
+      const tx = segDx / segLen;
+      const tz = segDz / segLen;
+      const rx = -tz;
+      const rz = tx;
+
+      while (nextEmit <= accum + segLen) {
+        const t = (nextEmit - accum) / segLen;
+        samples.push({
+          x: a.x + segDx * t,
+          y: a.y + (b.y - a.y) * t,
+          z: a.z + segDz * t,
+          tx,
+          tz,
+          rx,
+          rz,
+          dist: nextEmit,
+          curvature: 0,
+        });
+        nextEmit += stepM;
+      }
+      accum += segLen;
+    }
+
+    const m = samples.length;
+    for (let i = 0; i < m; i++) {
+      const prev = samples[(i - 2 + m) % m];
+      const next = samples[(i + 2) % m];
+      const turn = Math.abs(prev.tx * next.tz - prev.tz * next.tx);
+      samples[i].curvature = Math.min(1, turn * 3.5);
+    }
+    return samples;
+  }
+
+  function minDistToCorridor(x: number, z: number): number {
+    const n = corridorPts.length;
+    let bestSq = Infinity;
+    for (let i = 0; i < n; i++) {
+      const a = corridorPts[i];
+      const b = corridorPts[(i + 1) % n];
+      const abx = b.x - a.x;
+      const abz = b.z - a.z;
+      const abLenSq = abx * abx + abz * abz;
+      if (abLenSq < 1e-6) continue;
+      let t = ((x - a.x) * abx + (z - a.z) * abz) / abLenSq;
+      if (t < 0) t = 0;
+      else if (t > 1) t = 1;
+      const dx = x - (a.x + abx * t);
+      const dz = z - (a.z + abz * t);
+      const dSq = dx * dx + dz * dz;
+      if (dSq < bestSq) bestSq = dSq;
+    }
+    return Math.sqrt(bestSq);
+  }
+
+  function minDistToWalls(x: number, z: number, searchRadius = 5.0): number {
+    if (wallSegs.length === 0) return Infinity;
+    const gx0 = Math.floor((x - searchRadius) / WALL_CELL_SIZE);
+    const gx1 = Math.floor((x + searchRadius) / WALL_CELL_SIZE);
+    const gz0 = Math.floor((z - searchRadius) / WALL_CELL_SIZE);
+    const gz1 = Math.floor((z + searchRadius) / WALL_CELL_SIZE);
+    let bestSq = Infinity;
+    for (let gx = gx0; gx <= gx1; gx++) {
+      for (let gz = gz0; gz <= gz1; gz++) {
+        const bucket = wallGrid.get(cellKey(gx, gz));
+        if (!bucket) continue;
+        for (let i = 0; i < bucket.length; i++) {
+          const seg = wallSegs[bucket[i]];
+          const sdx = seg.bx - seg.ax;
+          const sdz = seg.bz - seg.az;
+          const lenSq = sdx * sdx + sdz * sdz;
+          if (lenSq < 1e-6) continue;
+          let t = ((x - seg.ax) * sdx + (z - seg.az) * sdz) / lenSq;
+          if (t < 0) t = 0;
+          else if (t > 1) t = 1;
+          const dx = x - (seg.ax + sdx * t);
+          const dz = z - (seg.az + sdz * t);
+          const dSq = dx * dx + dz * dz;
+          if (dSq < bestSq) bestSq = dSq;
+        }
+      }
+    }
+    return Math.sqrt(bestSq);
+  }
+
+  function buildIdealLineRibbon(samples: ArcSample[], parent: THREE.Group): number {
+    if (samples.length < 4) return 0;
+    const halfW = 1.65;
+    const positions: number[] = [];
+    const normals: number[] = [];
+    const uvs: number[] = [];
+    const colors: number[] = [];
+    const indices: number[] = [];
+    let vCount = 0;
+    let quadCount = 0;
+
+    for (let i = 0; i < samples.length; i++) {
+      const a = samples[i];
+      const b = samples[(i + 1) % samples.length];
+      if (Math.hypot(b.x - a.x, b.z - a.z) > 16) continue;
+
+      const alx = a.x - a.rx * halfW;
+      const alz = a.z - a.rz * halfW;
+      const arx = a.x + a.rx * halfW;
+      const arz = a.z + a.rz * halfW;
+      const blx = b.x - b.rx * halfW;
+      const blz = b.z - b.rz * halfW;
+      const brx = b.x + b.rx * halfW;
+      const brz = b.z + b.rz * halfW;
+
+      const hAL = sampleGroundPure(alx, alz, a.y);
+      const hAR = sampleGroundPure(arx, arz, a.y);
+      const hBL = sampleGroundPure(blx, blz, b.y);
+      const hBR = sampleGroundPure(brx, brz, b.y);
+      if (
+        !hAL ||
+        !hAR ||
+        !hBL ||
+        !hBR ||
+        hAL.surface !== 'asphalt' ||
+        hAR.surface !== 'asphalt' ||
+        hBL.surface !== 'asphalt' ||
+        hBR.surface !== 'asphalt'
+      ) {
+        continue;
+      }
+      const shadeA = 1.0 - 0.35 * a.curvature;
+      const shadeB = 1.0 - 0.35 * b.curvature;
+      const va = a.dist * 0.08;
+      const vb = b.dist * 0.08;
+
+      positions.push(
+        alx, hAL.groundY + 0.018, alz,
+        arx, hAR.groundY + 0.018, arz,
+        blx, hBL.groundY + 0.018, blz,
+        brx, hBR.groundY + 0.018, brz,
+      );
+      normals.push(0, 1, 0, 0, 1, 0, 0, 1, 0, 0, 1, 0);
+      uvs.push(0, va, 1, va, 0, vb, 1, vb);
+      colors.push(
+        shadeA, shadeA, shadeA,
+        shadeA, shadeA, shadeA,
+        shadeB, shadeB, shadeB,
+        shadeB, shadeB, shadeB,
+      );
+      indices.push(vCount, vCount + 2, vCount + 1, vCount + 1, vCount + 2, vCount + 3);
+      vCount += 4;
+      quadCount++;
+    }
+
+    if (quadCount === 0) return 0;
+    const geo = new THREE.BufferGeometry();
+    geo.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3));
+    geo.setAttribute('normal', new THREE.Float32BufferAttribute(normals, 3));
+    geo.setAttribute('uv', new THREE.Float32BufferAttribute(uvs, 2));
+    geo.setAttribute('color', new THREE.Float32BufferAttribute(colors, 3));
+    geo.setIndex(indices);
+
+    rubberRibbonTex = createIdealLineRubberAlphaTexture();
+    const mat = new THREE.MeshStandardMaterial({
+      color: 0x060709,
+      alphaMap: rubberRibbonTex,
+      vertexColors: true,
+      transparent: true,
+      opacity: 0.34,
+      roughness: 0.44,
+      metalness: 0.03,
+      envMapIntensity: 0.92,
+      depthWrite: false,
+      polygonOffset: true,
+      polygonOffsetFactor: -1.5,
+      polygonOffsetUnits: -2,
+    });
+    rubberGrooveMats.push(mat);
+
+    const mesh = new THREE.Mesh(geo, mat);
+    mesh.name = 'IdealLine_RubberRibbon';
+    mesh.receiveShadow = true;
+    mesh.castShadow = false;
+    mesh.renderOrder = 1;
+    mesh.matrixAutoUpdate = false;
+    mesh.updateMatrix();
+    parent.add(mesh);
+    return quadCount;
+  }
+
+  function createInstancedFromMeshes(
+    meshes: THREE.Mesh[],
+    matrices: THREE.Matrix4[],
+    castShadowFn: (name: string) => boolean,
+    receiveShadow: boolean,
+    customizeMat?: (mesh: THREE.Mesh, mat: THREE.Material) => THREE.Material,
+  ): THREE.InstancedMesh[] {
+    const out: THREE.InstancedMesh[] = [];
+    if (matrices.length === 0) return out;
+    for (const src of meshes) {
+      const geo = src.geometry.clone();
+      src.updateWorldMatrix(true, false);
+      geo.applyMatrix4(src.matrixWorld);
+      const rawMat = Array.isArray(src.material) ? src.material[0] : src.material;
+      const cloned = rawMat.clone();
+      const finalMat = customizeMat ? customizeMat(src, cloned) : cloned;
+      const inst = new THREE.InstancedMesh(geo, finalMat, matrices.length);
+      inst.name = `Inst_${src.name}`;
+      inst.castShadow = castShadowFn(src.name);
+      inst.receiveShadow = receiveShadow;
+      for (let i = 0; i < matrices.length; i++) {
+        inst.setMatrixAt(i, matrices[i]);
+      }
+      inst.instanceMatrix.needsUpdate = true;
+      inst.computeBoundingSphere();
+      inst.frustumCulled = true;
+      inst.matrixAutoUpdate = false;
+      inst.updateMatrix();
+      out.push(inst);
+    }
+    return out;
+  }
+
+  async function attachBlenderTrackProps(spawn: GlbCircuitSpawnPoint): Promise<void> {
+    if (disposed) return;
+    const propsGroup = new THREE.Group();
+    propsGroup.name = 'Blender_TrackProps';
+    blenderPropsGroup = propsGroup;
+
+    const samples = buildCorridorArcSamples(spawn, 4.0);
+    const rubberQuads = buildIdealLineRibbon(samples, propsGroup);
+    group.add(propsGroup);
+    propsGroup.matrixAutoUpdate = false;
+    propsGroup.updateMatrix();
+    propsGroup.updateMatrixWorld(true);
+
+    const dummy = new THREE.Object3D();
+    let placedGantry = 0;
+    let placedCurbs = 0;
+    let placedArmco = 0;
+    let placedFences = 0;
+    let placedTrees = 0;
+
+    // Await single combined Blender track props pack started at T=0 alongside the circuit GLB
+    const pack = await trackPropsPackPromise;
+    if (disposed) return;
+    if (!pack) {
+      console.warn(`[${cfg.name}] track_props_pack.glb konnte nicht geladen werden (nur Ideallinien-Abrieb aktiv).`);
+      return;
+    }
+
+    const gantryScene = pack.getObjectByName('Start_Gantry');
+    if (gantryScene && samples.length > 10) {
+      const tryDists = [155, 195, 240, 120, 300];
+      for (const td of tryDists) {
+        const s = samples.find((pt) => pt.dist >= td);
+        if (!s) continue;
+        // Probe outward until clear of road/curb AND existing barriers
+        let rightLat = -1;
+        let leftLat = -1;
+        for (let r = 10.5; r <= 18.5; r += 0.5) {
+          const px = s.x + s.rx * r;
+          const pz = s.z + s.rz * r;
+          const h = sampleGroundPure(px, pz, s.y);
+          if (h && h.surface !== 'asphalt' && h.surface !== 'curb' && minDistToWalls(px, pz, 2.5) >= 1.2) {
+            rightLat = r;
+            break;
+          }
+        }
+        for (let l = 10.5; l <= 18.5; l += 0.5) {
+          const px = s.x - s.rx * l;
+          const pz = s.z - s.rz * l;
+          const h = sampleGroundPure(px, pz, s.y);
+          if (h && h.surface !== 'asphalt' && h.surface !== 'curb' && minDistToWalls(px, pz, 2.5) >= 1.2) {
+            leftLat = l;
+            break;
+          }
+        }
+        if (rightLat < 0 || leftLat < 0) continue;
+        const hR = sampleGroundPure(s.x + s.rx * rightLat, s.z + s.rz * rightLat, s.y);
+        const hL = sampleGroundPure(s.x - s.rx * leftLat, s.z - s.rz * leftLat, s.y);
+        if (!hR || !hL || Math.abs(hR.groundY - s.y) > 4.5 || Math.abs(hL.groundY - s.y) > 4.5) continue;
+        const centerLat = (rightLat - leftLat) * 0.5;
+        const scaleX = Math.max(0.92, Math.min(1.45, (rightLat + leftLat) / 24.4));
+        const baseY = Math.min(hR.groundY, hL.groundY, s.y) - 0.12;
+        gantryScene.position.set(s.x + s.rx * centerLat, baseY, s.z + s.rz * centerLat);
+        gantryScene.rotation.set(0, Math.atan2(s.tx, s.tz), 0);
+        gantryScene.scale.set(scaleX, 1.0, 1.0);
+        gantryScene.traverse((obj) => {
+          if (!(obj as THREE.Mesh).isMesh) return;
+          const m = obj as THREE.Mesh;
+          const isLight = /Light/i.test(m.name);
+          m.castShadow = !isLight;
+          m.receiveShadow = !isLight;
+          if (isLight && (m.material as THREE.MeshStandardMaterial).isMeshStandardMaterial) {
+            const lm = m.material as THREE.MeshStandardMaterial;
+            lm.emissive.setHex(0xff2211);
+            lm.emissiveIntensity = currentMode === 'night' ? 3.2 : 1.6;
+          }
+          m.matrixAutoUpdate = false;
+          m.updateMatrix();
+        });
+        gantryScene.matrixAutoUpdate = false;
+        gantryScene.updateMatrix();
+        propsGroup.add(gantryScene);
+        placedGantry = 1;
+        break;
+      }
+    }
+
+    const curbScene = pack.getObjectByName('FIA_Curb_Segment');
+    if (curbScene && samples.length > 10) {
+      const curbMeshes: THREE.Mesh[] = [];
+      curbScene.traverse((obj) => {
+        if ((obj as THREE.Mesh).isMesh) curbMeshes.push(obj as THREE.Mesh);
+      });
+      const curbMats: THREE.Matrix4[] = [];
+      for (let i = 0; i < samples.length && curbMats.length < 24; i++) {
+        const s = samples[i];
+        if (s.dist < 14 || s.dist > 180) continue;
+        let placed = false;
+        for (const side of [1, -1]) {
+          let lastAsphLat = -1;
+          let hitEdge = false;
+          let edgeY = s.y;
+          for (let lat = 4.2; lat <= 11.2; lat += 0.4) {
+            const px = s.x + s.rx * side * lat;
+            const pz = s.z + s.rz * side * lat;
+            const h = sampleGroundPure(px, pz, s.y);
+            if (!h) break;
+            if (h.surface === 'asphalt') {
+              lastAsphLat = lat;
+              edgeY = h.groundY;
+            } else if (h.surface === 'curb') {
+              // Existing circuit curb already present here
+              lastAsphLat = -1;
+              break;
+            } else if (lastAsphLat > 0) {
+              hitEdge = true;
+              break;
+            }
+          }
+          if (hitEdge && lastAsphLat > 0) {
+            const placeLat = lastAsphLat + 0.42;
+            const px = s.x + s.rx * side * placeLat;
+            const pz = s.z + s.rz * side * placeLat;
+            const hp = sampleGroundPure(px, pz, edgeY);
+            const y = hp ? Math.min(hp.groundY, edgeY) - 0.015 : edgeY - 0.015;
+            dummy.position.set(px, y, pz);
+            dummy.rotation.set(0, Math.atan2(s.tx, s.tz) + (side < 0 ? Math.PI : 0), 0);
+            dummy.scale.set(1, 1, 1);
+            dummy.updateMatrix();
+            curbMats.push(dummy.matrix.clone());
+            placed = true;
+            break;
+          }
+        }
+        if (placed) continue;
+      }
+      const insts = createInstancedFromMeshes(curbMeshes, curbMats, () => false, true);
+      for (const inst of insts) propsGroup.add(inst);
+      placedCurbs = curbMats.length;
+    }
+
+    const armcoScene = pack.getObjectByName('Armco_Barrier');
+    const fenceScene = pack.getObjectByName('Catch_Fence');
+    if ((armcoScene || fenceScene) && samples.length > 10) {
+      const barrierMatrices: THREE.Matrix4[] = [];
+      const fenceMatrices: THREE.Matrix4[] = [];
+      for (let i = 0; i < samples.length && barrierMatrices.length < 16; i++) {
+        const s = samples[i];
+        if (s.dist < 16 || s.dist > 340) continue;
+        for (const lat of [13.5, 14.5, 12.2, 16.0]) {
+          const px = s.x + s.rx * lat;
+          const pz = s.z + s.rz * lat;
+          if (minDistToCorridor(px, pz) < 9.2) continue;
+          const h = sampleGroundPure(px, pz, s.y);
+          if (!h || (h.surface !== 'grass' && h.surface !== 'gravel')) continue;
+          if (minDistToWalls(px, pz, 4.0) < 2.2) continue;
+          const yaw = Math.atan2(s.tx, s.tz);
+          dummy.position.set(px, h.groundY - 0.06, pz);
+          dummy.rotation.set(0, yaw, 0);
+          dummy.scale.set(1, 1, 1);
+          dummy.updateMatrix();
+          barrierMatrices.push(dummy.matrix.clone());
+
+          const fx = px + s.rx * 0.55;
+          const fz = pz + s.rz * 0.55;
+          const fh = sampleGroundPure(fx, fz, h.groundY);
+          dummy.position.set(fx, (fh ? fh.groundY : h.groundY) - 0.08, fz);
+          dummy.updateMatrix();
+          fenceMatrices.push(dummy.matrix.clone());
+          break;
+        }
+      }
+      if (armcoScene && barrierMatrices.length > 0) {
+        const armcoMeshes: THREE.Mesh[] = [];
+        armcoScene.traverse((obj) => {
+          if ((obj as THREE.Mesh).isMesh) armcoMeshes.push(obj as THREE.Mesh);
+        });
+        const insts = createInstancedFromMeshes(armcoMeshes, barrierMatrices, (n) => /WBeam/i.test(n), true);
+        for (const inst of insts) propsGroup.add(inst);
+        placedArmco = barrierMatrices.length;
+      }
+      if (fenceScene && fenceMatrices.length > 0) {
+        const fenceMeshes: THREE.Mesh[] = [];
+        fenceScene.traverse((obj) => {
+          if ((obj as THREE.Mesh).isMesh) fenceMeshes.push(obj as THREE.Mesh);
+        });
+        const insts = createInstancedFromMeshes(
+          fenceMeshes,
+          fenceMatrices,
+          (name) => !/Mesh/i.test(name),
+          true,
+          (mesh, mat) => {
+            if (/Mesh/i.test(mesh.name) && (mat as THREE.MeshStandardMaterial).isMeshStandardMaterial) {
+              const sm = mat as THREE.MeshStandardMaterial;
+              sm.alphaTest = 0.45;
+              sm.side = THREE.DoubleSide;
+              sm.transparent = false;
+              sm.depthWrite = true;
+            }
+            return mat;
+          },
+        );
+        for (const inst of insts) propsGroup.add(inst);
+        placedFences = fenceMatrices.length;
+      }
+    }
+
+    if (samples.length > 10) {
+      const coniferMeshes: THREE.Mesh[] = [];
+      const decidMeshes: THREE.Mesh[] = [];
+      const shrubMeshes: THREE.Mesh[] = [];
+      const cRoot = pack.getObjectByName('Tree_Conifer');
+      const dRoot = pack.getObjectByName('Tree_Deciduous');
+      const sRoot = pack.getObjectByName('Shrub_Cluster');
+      cRoot?.traverse((obj) => { if ((obj as THREE.Mesh).isMesh) coniferMeshes.push(obj as THREE.Mesh); });
+      dRoot?.traverse((obj) => { if ((obj as THREE.Mesh).isMesh) decidMeshes.push(obj as THREE.Mesh); });
+      sRoot?.traverse((obj) => { if ((obj as THREE.Mesh).isMesh) shrubMeshes.push(obj as THREE.Mesh); });
+
+      let seed = 1337 + circuitId.length * 97;
+      const rand = () => {
+        seed = (seed * 16807) % 2147483647;
+        return (seed - 1) / 2147483646;
+      };
+      const collectVegMatrices = (targetCount: number, minScale: number, maxScale: number): THREE.Matrix4[] => {
+        const mats: THREE.Matrix4[] = [];
+        for (let attempt = 0; attempt < targetCount * 22 && mats.length < targetCount; attempt++) {
+          // Bias 65% of attempts into the first 420m visible sector behind/beside start & Turn 1
+          const useFront = rand() < 0.65;
+          const idx = useFront
+            ? Math.floor(rand() * Math.min(samples.length, 105))
+            : Math.floor(rand() * samples.length);
+          const s = samples[idx];
+          const side = rand() < 0.62 ? 1 : -1;
+          const lat = 25 + rand() * 44;
+          const px = s.x + s.rx * side * lat + (rand() - 0.5) * 6;
+          const pz = s.z + s.rz * side * lat + (rand() - 0.5) * 6;
+          if (minDistToCorridor(px, pz) < 24.0) continue;
+          const h = sampleGroundPure(px, pz, s.y);
+          if (!h || h.surface !== 'grass') continue;
+          if (Math.hypot(h.slopeX, h.slopeZ) > 0.65) continue;
+          const sc = minScale + rand() * (maxScale - minScale);
+          dummy.position.set(px, h.groundY - 0.22, pz);
+          dummy.rotation.set(0, rand() * Math.PI * 2, 0);
+          dummy.scale.set(sc, sc * (0.9 + rand() * 0.25), sc);
+          dummy.updateMatrix();
+          mats.push(dummy.matrix.clone());
+        }
+        return mats;
+      };
+
+      const makeLeafMat = (mesh: THREE.Mesh, mat: THREE.Material): THREE.Material => {
+        if (/Foliage/i.test(mesh.name) && (mat as THREE.MeshStandardMaterial).isMeshStandardMaterial) {
+          const sm = mat as THREE.MeshStandardMaterial;
+          const lam = new THREE.MeshLambertMaterial({
+            color: sm.color.clone(),
+            map: sm.map,
+            alphaTest: 0.45,
+            side: THREE.DoubleSide,
+          });
+          foliageMats.push(lam);
+          sm.dispose();
+          return lam;
+        }
+        return mat;
+      };
+
+      const coniferMats = collectVegMatrices(22, 0.90, 1.48);
+      const decidMats = collectVegMatrices(14, 0.85, 1.38);
+      const shrubMats = collectVegMatrices(16, 0.78, 1.32);
+
+      for (const inst of createInstancedFromMeshes(coniferMeshes, coniferMats, (n) => /Trunk/i.test(n), true, makeLeafMat)) {
+        propsGroup.add(inst);
+      }
+      for (const inst of createInstancedFromMeshes(decidMeshes, decidMats, (n) => /Trunk/i.test(n), true, makeLeafMat)) {
+        propsGroup.add(inst);
+      }
+      for (const inst of createInstancedFromMeshes(shrubMeshes, shrubMats, () => false, true, makeLeafMat)) {
+        propsGroup.add(inst);
+      }
+      placedTrees = coniferMats.length + decidMats.length + shrubMats.length;
+    }
+
+    applyTimeOfDay(currentMode);
+    propsGroup.updateMatrixWorld(true);
+    console.info(
+      `[${cfg.name}] Blender-Track-Props geladen | RubberQuads: ${rubberQuads} | Gantry: ${placedGantry} | Curbs: ${placedCurbs} | Armco: ${placedArmco} | Fences: ${placedFences} | Vegetation: ${placedTrees}`,
+    );
+  }
 
   function resolveCornerCollision(
     x: number,
@@ -2113,6 +2786,8 @@ export function createGlbCircuitWorld(
       disposed = true;
       asphaltDetailTex.dispose();
       grassDetailTex.dispose();
+      rubberRibbonTex?.dispose();
+      rubberRibbonTex = null;
       tris.length = 0;
       grid.clear();
       wallSegs.length = 0;
@@ -2121,10 +2796,11 @@ export function createGlbCircuitWorld(
       corridorGrid.clear();
       startGridPts.length = 0;
       nightLightAnchors.length = 0;
-      if (loadedRoot) {
+      const disposeSubtree = (rootObj: THREE.Object3D | null) => {
+        if (!rootObj) return;
         const disposedMats = new Set<THREE.Material>();
         const disposedTex = new Set<THREE.Texture>();
-        loadedRoot.traverse((obj) => {
+        rootObj.traverse((obj) => {
           if (!(obj as THREE.Mesh).isMesh) return;
           const m = obj as THREE.Mesh;
           m.geometry?.dispose();
@@ -2143,8 +2819,11 @@ export function createGlbCircuitWorld(
             mat.dispose();
           }
         });
-        group.remove(loadedRoot);
-      }
+        group.remove(rootObj);
+      };
+      disposeSubtree(blenderPropsGroup);
+      blenderPropsGroup = null;
+      disposeSubtree(loadedRoot);
     },
   };
 }

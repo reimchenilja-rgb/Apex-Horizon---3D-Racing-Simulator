@@ -2,6 +2,7 @@ import type { CarModelKey } from '../sim/carSpecs';
 
 type EngineWaveKind = 'v6' | 'v8' | 'v10' | 'i6' | 'v12';
 export type AudioCameraMode = 'chase' | 'cockpit' | 'dash' | 'hood' | 'bumper';
+const HAS_EXTERNAL_OGG_BANKS = false;
 
 export interface RpmLayerWeights {
   idle: number;
@@ -44,6 +45,58 @@ export function computeLayerPlaybackRate(rpmNormRaw: number, anchorRpmNorm: numb
   const anchor = Math.max(0.08, Math.min(0.95, anchorRpmNorm));
   const delta = r - anchor;
   return Math.max(0.72, Math.min(1.42, 1.0 + delta * 1.15));
+}
+
+export interface LoadAudioProfile {
+  loadFactor: number;
+  overrunFactor: number;
+  filterMult: number;
+  filterQBoost: number;
+  driveMult: number;
+  gainMult: number;
+  intakeMult: number;
+  overrunFlutterHz: number;
+}
+
+/**
+ * Pure telemetry-to-acoustics mapper separating full-throttle load, high-RPM overrun
+ * (Schubbetrieb), sequential ignition-cut dips, and downshift rev-match blips.
+ */
+export function computeLoadAudioProfile(
+  rpmNormRaw: number,
+  throttleRaw: number,
+  speedKmh: number,
+  shiftCutActive = false,
+  downshiftBlipActive = false,
+): LoadAudioProfile {
+  const rpmNorm = Math.max(0, Math.min(1, rpmNormRaw));
+  const throttle = Math.max(0, Math.min(1, throttleRaw));
+  const loadFactor = Math.pow(throttle, 0.85);
+  const overrunFactor =
+    throttle < 0.12 && rpmNorm > 0.32 && speedKmh > 25
+      ? (1 - throttle / 0.12) * Math.min(1, (rpmNorm - 0.32) / 0.45)
+      : 0;
+
+  let filterMult = 0.78 + 0.44 * loadFactor;
+  if (downshiftBlipActive) filterMult = Math.max(filterMult, 1.28);
+  else if (overrunFactor > 0) filterMult = Math.min(filterMult, 0.84 - 0.06 * overrunFactor);
+
+  const filterQBoost = 1.1 * overrunFactor;
+  const driveMult = shiftCutActive ? 0.18 : 0.78 + 0.42 * loadFactor - 0.08 * overrunFactor;
+  const gainMult = shiftCutActive ? 0.22 : 0.86 + 0.24 * loadFactor + 0.10 * overrunFactor;
+  const intakeMult = shiftCutActive ? 0.12 : downshiftBlipActive ? 1.45 : loadFactor;
+  const overrunFlutterHz = 14 + rpmNorm * 10;
+
+  return {
+    loadFactor,
+    overrunFactor,
+    filterMult,
+    filterQBoost,
+    driveMult,
+    gainMult,
+    intakeMult,
+    overrunFlutterHz,
+  };
 }
 
 interface EngineProfileParams {
@@ -635,10 +688,17 @@ export class RacingAudioEngine {
 
   private curbOsc: OscillatorNode | null = null;
   private curbGain: GainNode | null = null;
+  private curbHarmOsc: OscillatorNode | null = null;
+  private curbHarmFilter: BiquadFilterNode | null = null;
+  private curbHarmGain: GainNode | null = null;
 
   private gravelHighNode: AudioBufferSourceNode | null = null;
   private gravelHighFilter: BiquadFilterNode | null = null;
   private gravelHighGain: GainNode | null = null;
+
+  private grassNode: AudioBufferSourceNode | null = null;
+  private grassFilter: BiquadFilterNode | null = null;
+  private grassGain: GainNode | null = null;
 
   private muted = false;
   private active = false;
@@ -690,7 +750,8 @@ export class RacingAudioEngine {
   }
 
   private ensureSampleBankLoaded(modelKey: CarModelKey): void {
-    if (!this.ctx) return;
+    // External public/sounds/*/*.ogg banks are not bundled in this repository; run procedural Web Audio directly.
+    if (!HAS_EXTERNAL_OGG_BANKS || !this.ctx) return;
     const sampleDir = ENGINE_PROFILES[modelKey].sampleDir;
     if (this.sampleBanks.has(sampleDir) || this.loadingBanks.has(sampleDir)) return;
     this.loadingBanks.add(sampleDir);
@@ -1082,6 +1143,24 @@ export class RacingAudioEngine {
     this.gravelHighGain.connect(this.cameraFilter);
     this.gravelHighNode.start();
 
+    // Dedicated grass swish bandpass noise channel (soft rustle distinct from gravel stone patter)
+    this.grassNode = ctx.createBufferSource();
+    this.grassNode.buffer = noiseBuffer;
+    this.grassNode.loop = true;
+
+    this.grassFilter = ctx.createBiquadFilter();
+    this.grassFilter.type = 'bandpass';
+    this.grassFilter.frequency.value = 780;
+    this.grassFilter.Q.value = 0.9;
+
+    this.grassGain = ctx.createGain();
+    this.grassGain.gain.value = 0;
+
+    this.grassNode.connect(this.grassFilter);
+    this.grassFilter.connect(this.grassGain);
+    this.grassGain.connect(this.cameraFilter);
+    this.grassNode.start();
+
     // Aerodynamic high-speed wind rush layer (starts at ~140 km/h)
     this.windNoiseNode = ctx.createBufferSource();
     this.windNoiseNode.buffer = noiseBuffer;
@@ -1100,7 +1179,7 @@ export class RacingAudioEngine {
     this.windGain.connect(this.cameraFilter);
     this.windNoiseNode.start();
 
-    // Dedicated corrugated FIA curb rumble oscillator
+    // Dedicated corrugated FIA curb rumble oscillator + punchy 2nd harmonic
     this.curbOsc = ctx.createOscillator();
     this.curbOsc.type = 'triangle';
     this.curbOsc.frequency.value = 34;
@@ -1111,6 +1190,22 @@ export class RacingAudioEngine {
     this.curbOsc.connect(this.curbGain);
     this.curbGain.connect(this.masterGain);
     this.curbOsc.start();
+
+    this.curbHarmOsc = ctx.createOscillator();
+    this.curbHarmOsc.type = 'sawtooth';
+    this.curbHarmOsc.frequency.value = 68;
+
+    this.curbHarmFilter = ctx.createBiquadFilter();
+    this.curbHarmFilter.type = 'lowpass';
+    this.curbHarmFilter.frequency.value = 220;
+
+    this.curbHarmGain = ctx.createGain();
+    this.curbHarmGain.gain.value = 0;
+
+    this.curbHarmOsc.connect(this.curbHarmFilter);
+    this.curbHarmFilter.connect(this.curbHarmGain);
+    this.curbHarmGain.connect(this.masterGain);
+    this.curbHarmOsc.start();
   }
 
   setCameraMode(mode: AudioCameraMode): void {
@@ -1161,7 +1256,9 @@ export class RacingAudioEngine {
     this.tireScrubGain?.gain.setTargetAtTime(0, now, 0.05);
     this.windGain?.gain.setTargetAtTime(0, now, 0.05);
     this.curbGain?.gain.setTargetAtTime(0, now, 0.04);
+    this.curbHarmGain?.gain.setTargetAtTime(0, now, 0.04);
     this.gravelHighGain?.gain.setTargetAtTime(0, now, 0.04);
+    this.grassGain?.gain.setTargetAtTime(0, now, 0.04);
   }
 
   setActive(active: boolean): void {
@@ -1201,6 +1298,11 @@ export class RacingAudioEngine {
     modelKey: CarModelKey = 'ferrari',
     slipstreamFactor = 0,
     cameraMode?: AudioCameraMode,
+    onGrass = false,
+    shiftCutActive = false,
+    downshiftBlipActive = false,
+    absActive = false,
+    brakeApplied = 0,
   ): void {
     if (cameraMode) this.cameraMode = cameraMode;
     if (
@@ -1225,6 +1327,13 @@ export class RacingAudioEngine {
     const p = ENGINE_PROFILES[modelKey];
     const rpmNorm = Math.max(0, Math.min(1, rpm / Math.max(1000, maxRpm)));
     const layers = computeRpmLayerWeights(rpmNorm);
+    const loadProfile = computeLoadAudioProfile(
+      rpmNorm,
+      throttle,
+      speedKmh,
+      shiftCutActive && !p.isElectric,
+      downshiftBlipActive && !p.isElectric,
+    );
     const isInterior = this.cameraMode === 'cockpit' || this.cameraMode === 'dash';
     const isHood = this.cameraMode === 'hood';
 
@@ -1245,22 +1354,37 @@ export class RacingAudioEngine {
         ? 0.42 + 0.58 * (Math.sin(now * 113.1) > 0 ? 1 : 0)
         : 1.0;
 
-    // Throttle-coupled dynamic low-pass filter (aggressive open under load, muffled off-throttle)
+    // Throttle-load & overrun-coupled dynamic filter (open on load/blip, resonant narrow on overrun)
+    const overrunFlutter =
+      !p.isElectric && loadProfile.overrunFactor > 0.01
+        ? 1 + 0.12 * loadProfile.overrunFactor * Math.sin(now * Math.PI * 2 * loadProfile.overrunFlutterHz)
+        : 1.0;
     this.engineFilter.frequency.setTargetAtTime(
-      p.filterMin + rpmNorm * p.filterSpan + throttle * p.throttleFilterBoost,
+      Math.max(
+        180,
+        (p.filterMin + rpmNorm * p.filterSpan + throttle * p.throttleFilterBoost) *
+          loadProfile.filterMult *
+          overrunFlutter,
+      ),
       now,
-      0.035,
+      shiftCutActive ? 0.015 : 0.032,
     );
-    this.engineFilter.Q.setTargetAtTime(p.filterQ, now, 0.05);
+    this.engineFilter.Q.setTargetAtTime(p.filterQ + loadProfile.filterQBoost, now, 0.04);
+    this.exhaustChestFilter?.gain.setTargetAtTime(
+      7.0 + loadProfile.overrunFactor * 2.5 * Math.sin(now * Math.PI * 2 * loadProfile.overrunFlutterHz),
+      now,
+      0.03,
+    );
     this.exhaustScreamFilter?.frequency.setTargetAtTime(980 + rpmNorm * 1150, now, 0.05);
 
     const activeBank = this.sampleBanks.get(p.sampleDir);
     const useSampleEngine = Boolean(activeBank?.hasEngineLoops && this.activeSampleCarDir === p.sampleDir);
+    const engineSmooth = shiftCutActive ? 0.015 : 0.03;
 
     if (useSampleEngine && this.sampleEngineBus) {
       // Seamless multi-layer .ogg RPM crossfading with subtle playbackRate pitching
-      const loadGain = (0.58 + 0.42 * throttle) * limiterCut;
-      this.sampleEngineBus.gain.setTargetAtTime(loadGain, now, 0.035);
+      const loadGain = (0.58 + 0.42 * throttle) * limiterCut * loadProfile.gainMult;
+      this.sampleEngineBus.gain.setTargetAtTime(loadGain, now, engineSmooth);
       for (const key of ['idle', 'low', 'mid', 'high'] as const) {
         const layer = this.sampleLayers[key];
         if (!layer) continue;
@@ -1275,7 +1399,7 @@ export class RacingAudioEngine {
       this.driveGain?.gain.setTargetAtTime(0, now, 0.04);
       this.engineGain.gain.setTargetAtTime(0, now, 0.04);
     } else {
-      // Rich procedural multi-layer fallback modulated smoothly by RPM layer weights
+      // Rich procedural multi-layer fallback modulated smoothly by RPM & load/overrun weights
       this.sampleEngineBus?.gain.setTargetAtTime(0, now, 0.04);
       const baseFreq = p.baseMin + rpmNorm * p.baseSpan;
       this.engineOscMain.frequency.setTargetAtTime(baseFreq, now, 0.022);
@@ -1301,14 +1425,16 @@ export class RacingAudioEngine {
       );
 
       this.driveGain?.gain.setTargetAtTime(
-        (p.driveBase + throttle * p.driveThrottle) * limiterCut,
+        (p.driveBase + throttle * p.driveThrottle) * limiterCut * loadProfile.driveMult,
         now,
-        0.03,
+        engineSmooth,
       );
       this.engineGain.gain.setTargetAtTime(
-        (p.engineGainBase + throttle * p.engineGainThrottle + rpmNorm * p.engineGainRpm) * limiterCut,
+        (p.engineGainBase + throttle * p.engineGainThrottle + rpmNorm * p.engineGainRpm) *
+          limiterCut *
+          loadProfile.gainMult,
         now,
-        0.03,
+        engineSmooth,
       );
     }
 
@@ -1338,7 +1464,7 @@ export class RacingAudioEngine {
       this.engineWhineHarmGain?.gain.setTargetAtTime(0, now, 0.05);
     }
 
-    // Throttle-gated intake airbox roar
+    // Throttle- & blip-gated intake airbox roar
     if (this.intakeFilter && this.intakeGain) {
       this.intakeFilter.frequency.setTargetAtTime(
         p.intakeFreqMin + rpmNorm * p.intakeFreqSpan,
@@ -1346,9 +1472,9 @@ export class RacingAudioEngine {
         0.04,
       );
       this.intakeGain.gain.setTargetAtTime(
-        p.intakeGain * throttle * (0.3 + 0.7 * rpmNorm) * limiterCut,
+        p.intakeGain * Math.max(throttle, downshiftBlipActive ? 0.8 : 0) * loadProfile.intakeMult * (0.3 + 0.7 * rpmNorm) * limiterCut,
         now,
-        0.035,
+        engineSmooth,
       );
     }
 
@@ -1390,11 +1516,16 @@ export class RacingAudioEngine {
       }
     }
 
-    // Road-roll tarmac hum + 2-stage progressive tire scrub/squeal (reuses existing nodes, zero extra cost)
+    // Road-roll tarmac hum + 2-stage progressive tire scrub/squeal with 12 Hz ABS chirp modulation
     const slipClamped = Math.max(0, Math.min(1, tireSlipIntensity));
-    const roadRollNorm = onGravel ? 0 : Math.max(0, Math.min(1, (speedKmh - 22) / 170));
+    const offRoadSurface = onGravel || onGrass;
+    const roadRollNorm = offRoadSurface ? 0 : Math.max(0, Math.min(1, (speedKmh - 22) / 170));
+    const absChirpMod =
+      absActive && brakeApplied > 0.4 && !offRoadSurface
+        ? 0.78 + 0.22 * Math.sin(now * 75.4)
+        : 1.0;
     const squeal = Math.max(0, (slipClamped - 0.22) / 0.78);
-    const squealCurve = squeal * squeal;
+    const squealCurve = squeal * squeal * absChirpMod;
     if (onGravel) {
       this.skidSampleGain?.gain.setTargetAtTime(0, now, 0.04);
       this.tireFilter.frequency.setTargetAtTime(360, now, 0.05);
@@ -1402,11 +1533,16 @@ export class RacingAudioEngine {
       this.tireGain.gain.setTargetAtTime(slipClamped * 0.22 * extFactor, now, 0.04);
       this.tireGainB?.gain.setTargetAtTime(0, now, 0.04);
       this.tireScrubGain?.gain.setTargetAtTime(slipClamped * 0.10 * extFactor, now, 0.04);
+    } else if (onGrass) {
+      this.skidSampleGain?.gain.setTargetAtTime(0, now, 0.04);
+      this.tireGain.gain.setTargetAtTime(0, now, 0.04);
+      this.tireGainB?.gain.setTargetAtTime(0, now, 0.04);
+      this.tireScrubGain?.gain.setTargetAtTime(Math.min(1, speedKmh / 110) * 0.065 * extFactor, now, 0.05);
     } else if (this.skidSampleGain && this.skidSampleSrc) {
       this.tireGain.gain.setTargetAtTime(0, now, 0.04);
       this.tireGainB?.gain.setTargetAtTime(0, now, 0.04);
       this.tireScrubGain?.gain.setTargetAtTime(roadRollNorm * 0.032 * extFactor, now, 0.05);
-      this.skidSampleGain.gain.setTargetAtTime(slipClamped * 0.34 * extFactor, now, 0.04);
+      this.skidSampleGain.gain.setTargetAtTime(slipClamped * 0.34 * extFactor * absChirpMod, now, 0.04);
       this.skidSampleSrc.playbackRate.setTargetAtTime(0.88 + slipClamped * 0.26, now, 0.05);
     } else {
       this.skidSampleGain?.gain.setTargetAtTime(0, now, 0.04);
@@ -1435,15 +1571,29 @@ export class RacingAudioEngine {
       this.gravelHighGain.gain.setTargetAtTime(patter, now, 0.03);
     }
 
-    // Dedicated corrugated FIA curb rumble voice
+    // Soft grass swish rustle (620..1050 Hz, clearly distinct from sharp gravel patter)
+    if (this.grassGain && this.grassFilter) {
+      const grassNorm = Math.max(0, Math.min(1, speedKmh / 130));
+      const swish =
+        onGrass && speedKmh > 8
+          ? (0.075 + 0.03 * Math.sin(now * 11.5)) * grassNorm * extFactor
+          : 0;
+      this.grassFilter.frequency.setTargetAtTime(620 + 430 * grassNorm, now, 0.06);
+      this.grassGain.gain.setTargetAtTime(swish, now, 0.04);
+    }
+
+    // Dedicated corrugated FIA curb rumble voice + punchy 2nd harmonic
     if (this.curbOsc && this.curbGain) {
       if (onCurb && speedKmh > 12) {
         const curbSpeedNorm = Math.max(0, Math.min(1, speedKmh / 180));
         const freq = 22 + curbSpeedNorm * 38;
         this.curbOsc.frequency.setTargetAtTime(freq, now, 0.04);
         this.curbGain.gain.setTargetAtTime(0.11 + curbSpeedNorm * 0.14, now, 0.03);
+        this.curbHarmOsc?.frequency.setTargetAtTime(freq * 2.0, now, 0.04);
+        this.curbHarmGain?.gain.setTargetAtTime((0.045 + curbSpeedNorm * 0.07) * extFactor, now, 0.03);
       } else {
         this.curbGain.gain.setTargetAtTime(0, now, 0.05);
+        this.curbHarmGain?.gain.setTargetAtTime(0, now, 0.05);
       }
     }
 

@@ -33,18 +33,19 @@ export const HANDLING_CONFIG = {
     // Trägheitsmoment-Faktoren um die Hochachse (Yaw)
     yawInertiaLongFactor: 0.24,
     yawInertiaLatFactor: 0.14,
-    // Straffes GT3-Fahrwerk: realistische Gewichtsverlagerung mit natürlicher Feder-Dämpfung
-    maxPitchRad: 0.030,
-    maxRollRad: 0.038,
-    pitchGain: 0.0022,
-    rollGain: 0.0028,
+    // Straffes GT3-Fahrwerk: realistische, spürbare Gewichtsverlagerung mit natürlicher Feder-Dämpfung
+    maxPitchRad: 0.048,
+    maxRollRad: 0.052,
+    pitchGain: 0.0026,
+    rollGain: 0.0031,
     suspensionDampHz: 7.2,
     roadHeightFreqRad: 26.0,
     roadPitchFreqRad: 17.0,
     roadRollFreqRad: 15.0,
-    bodyPitchFreqRad: 13.5,
-    bodyRollFreqRad: 12.0,
+    bodyPitchFreqRad: 12.5,
+    bodyRollFreqRad: 11.2,
     dampingRatio: 0.98,
+    bodyDampingRatio: 0.78,
     maxCurbSpikeM: 0.055,
     maxRoadAngVelRad: 1.05,
     // Geometrische Anhebung des Chassis bei Pitch/Roll, damit Räder nicht im Asphalt versinken
@@ -192,6 +193,9 @@ export interface VehicleState {
   gear: number; // -1 = R, 1..6
   rpm: number;
   shiftCooldown: number;
+  shiftTorqueCutTimer: number;
+  shiftTorqueCutDuration: number;
+  downshiftBlipTimer: number;
   throttleApplied: number;
   brakeApplied: number;
   // Steering & wheels
@@ -207,11 +211,15 @@ export interface VehicleState {
   bodyRollRad: number;
   bodyRollVel: number;
   bodyHeaveM: number;
+  chassisCompressionM: number;
+  chassisCompressionVel: number;
   roadPitchRad: number;
   roadPitchVel: number;
   roadRollRad: number;
   roadRollVel: number;
   wheelGroundY: [number, number, number, number];
+  wheelBumpDelta: [number, number, number, number];
+  wheelSurfaces: [SurfaceType, SurfaceType, SurfaceType, SurfaceType];
   // Slip, drift & assists feedback
   frontSlipAngleRad: number;
   rearSlipAngleRad: number;
@@ -343,6 +351,9 @@ export function createVehicleState(
     gear: 1,
     rpm: spec.idleRpm,
     shiftCooldown: 0,
+    shiftTorqueCutTimer: 0,
+    shiftTorqueCutDuration: 0.095,
+    downshiftBlipTimer: 0,
     throttleApplied: 0,
     brakeApplied: 0,
     steerInputSmoothed: 0,
@@ -356,11 +367,15 @@ export function createVehicleState(
     bodyRollRad: 0,
     bodyRollVel: 0,
     bodyHeaveM: 0,
+    chassisCompressionM: 0,
+    chassisCompressionVel: 0,
     roadPitchRad: 0,
     roadPitchVel: 0,
     roadRollRad: 0,
     roadRollVel: 0,
     wheelGroundY: [y, y, y, y],
+    wheelBumpDelta: [0, 0, 0, 0],
+    wheelSurfaces: ['asphalt', 'asphalt', 'asphalt', 'asphalt'],
     frontSlipAngleRad: 0,
     rearSlipAngleRad: 0,
     tireSlipIntensity: 0,
@@ -508,20 +523,36 @@ export function applyManualShiftEdges(
 ): void {
   if (assists.transmission !== 'manual') return;
   if (controls.shiftUp && state.gear < state.spec.gearRatios.length) {
+    const wasForward = state.gear >= 1;
     state.gear = state.gear === -1 ? 1 : state.gear + 1;
     state.shiftCooldown = state.spec.shiftTimeSec;
+    if (wasForward) {
+      const cutDur = state.spec.modelKey === 'rb22' ? 0.060 : 0.095;
+      state.shiftTorqueCutDuration = cutDur;
+      state.shiftTorqueCutTimer = cutDur;
+    }
     state.justShifted = true;
   } else if (controls.shiftDown && state.gear > -1) {
     if (state.gear === 1 && state.vLong < 2.5) {
       state.gear = -1;
+      state.shiftCooldown = state.spec.shiftTimeSec;
+      state.justShifted = true;
     } else if (state.gear > 1) {
+      const nextRatio = state.spec.gearRatios[state.gear - 2];
+      const wheelRpm = (Math.abs(state.vLong) / (2 * Math.PI * state.spec.wheelRadiusM)) * 60;
+      const estRpm = wheelRpm * Math.abs(nextRatio) * state.spec.finalDrive;
+      // Motorsport downshift over-rev protection (prevents mechanical money-shift lockup)
+      if (estRpm > state.spec.maxRpm * 0.97) {
+        return;
+      }
       state.gear -= 1;
+      state.downshiftBlipTimer = 0.11;
       if (state.spec.modelKey !== 'porsche') {
         state.backfirePulse = 1;
       }
+      state.shiftCooldown = state.spec.shiftTimeSec;
+      state.justShifted = true;
     }
-    state.shiftCooldown = state.spec.shiftTimeSec;
-    state.justShifted = true;
   }
 }
 
@@ -800,9 +831,15 @@ export function stepSubstep(
       ? s.steerAngleRad + Math.sin(s.wheelSpinRad * 7.5) * surfaceProps.steerVibrationAmp * Math.min(1, speed / 22)
       : s.steerAngleRad) + damagePullRad;
 
-  // Shift & damage cooldowns
+  // Shift, torque-cut, blip & damage cooldowns
   if (s.shiftCooldown > 0) {
     s.shiftCooldown = Math.max(0, s.shiftCooldown - dt);
+  }
+  if (s.shiftTorqueCutTimer > 0) {
+    s.shiftTorqueCutTimer = Math.max(0, s.shiftTorqueCutTimer - dt);
+  }
+  if (s.downshiftBlipTimer > 0) {
+    s.downshiftBlipTimer = Math.max(0, s.downshiftBlipTimer - dt);
   }
   if (s.damageCooldown > 0) {
     s.damageCooldown = Math.max(0, s.damageCooldown - dt);
@@ -814,14 +851,15 @@ export function stepSubstep(
   const wheelRpm = (Math.abs(vLong) / (2 * Math.PI * spec.wheelRadiusM)) * 60;
   const drivenRpm = wheelRpm * Math.abs(gearRatio) * spec.finalDrive;
 
-  // Clutch blending at launch so engine revs realistically from idle
+  // Clutch blending at launch so engine revs realistically from idle (+ short downshift rev-match blip)
   const clutchBlend = Math.min(1, Math.abs(vLong) / 5.5);
   const freeRevTarget = spec.idleRpm + throttle * (spec.redlineRpm * 0.62 - spec.idleRpm);
+  const blipBoost = s.downshiftBlipTimer > 0 ? spec.redlineRpm * 0.14 * (s.downshiftBlipTimer / 0.11) : 0;
   const targetRpm = Math.max(
     spec.idleRpm,
-    drivenRpm * clutchBlend + Math.max(drivenRpm, freeRevTarget) * (1 - clutchBlend),
+    drivenRpm * clutchBlend + Math.max(drivenRpm, freeRevTarget) * (1 - clutchBlend) + blipBoost,
   );
-  const rpmLambda = throttle > 0.05 ? 14 : 7;
+  const rpmLambda = throttle > 0.05 || s.downshiftBlipTimer > 0 ? 14 : 7;
   s.rpm += (Math.min(spec.maxRpm, targetRpm) - s.rpm) * (1 - Math.exp(-rpmLambda * dt));
 
   // Automatic gearbox shifting
@@ -833,6 +871,9 @@ export function stepSubstep(
     if (s.rpm >= upshiftRpm && s.gear < spec.gearRatios.length && vLong > 6) {
       s.gear += 1;
       s.shiftCooldown = spec.shiftTimeSec;
+      const cutDur = spec.modelKey === 'rb22' ? 0.060 : 0.095;
+      s.shiftTorqueCutDuration = cutDur;
+      s.shiftTorqueCutTimer = cutDur;
       s.justShifted = true;
       if (spec.modelKey !== 'porsche') {
         s.backfirePulse = 0.85;
@@ -840,6 +881,7 @@ export function stepSubstep(
     } else if (s.rpm <= downshiftRpm && s.gear > 1) {
       s.gear -= 1;
       s.shiftCooldown = spec.shiftTimeSec * 1.15;
+      s.downshiftBlipTimer = 0.11;
       s.justShifted = true;
       if (spec.modelKey !== 'porsche') {
         s.backfirePulse = 0.55;
@@ -883,10 +925,19 @@ export function stepSubstep(
     s.backfirePulse = 0.65;
   }
 
-  // Dynamic weight transfer (longitudinal & lateral) with aero downforce distribution
+  // Dynamic weight transfer (longitudinal & lateral) with aero downforce distribution & per-car ARB LLTD
   const totalStaticWeight = spec.massKg * GRAVITY;
+  const nomWheelLoad = totalStaticWeight * 0.25;
   const longTransfer = (spec.massKg * s.accelLong * spec.cgHeightM) / spec.wheelbaseM;
   const latTransfer = (spec.massKg * s.accelLat * spec.cgHeightM) / spec.trackWidthM;
+
+  // Per-car Anti-Roll Bar lateral load transfer distribution (frontRollShare vs rearRollShare)
+  const baseRollShare = spec.bodyStyle === 'drift' ? 0.46 : spec.drivetrain === 'AWD' ? 0.50 : 0.52;
+  const frontRollShare = Math.max(
+    0.42,
+    Math.min(0.58, baseRollShare + (spec.frontWeightBias - 0.47) * 0.45 + (0.016 - spec.rollStiffness) * 1.2),
+  );
+  const rearRollShare = 1 - frontRollShare;
 
   const frontAxleLoad = Math.max(
     totalStaticWeight * 0.18,
@@ -897,15 +948,29 @@ export function stepSubstep(
     totalStaticWeight * (1 - spec.frontWeightBias) + downforceN * (1 - spec.aeroFrontBias) + longTransfer,
   );
 
-  // Per-wheel loads (FL, FR, RL, RR)
-  const flLoad = Math.max(400, frontAxleLoad * 0.5 - latTransfer * 0.48);
-  const frLoad = Math.max(400, frontAxleLoad * 0.5 + latTransfer * 0.48);
-  const rlLoad = Math.max(400, rearAxleLoad * 0.5 - latTransfer * 0.52);
-  const rrLoad = Math.max(400, rearAxleLoad * 0.5 + latTransfer * 0.52);
+  // Bounded bump/curb vertical load perturbation from individual wheel ground height velocity
+  const bumpStiffness = spec.massKg * 1.85;
+  const bumpCap = nomWheelLoad * 0.28;
+  const bumpLoadFL = clampAbs(s.wheelBumpDelta[0] * bumpStiffness, bumpCap);
+  const bumpLoadFR = clampAbs(s.wheelBumpDelta[1] * bumpStiffness, bumpCap);
+  const bumpLoadRL = clampAbs(s.wheelBumpDelta[2] * bumpStiffness, bumpCap);
+  const bumpLoadRR = clampAbs(s.wheelBumpDelta[3] * bumpStiffness, bumpCap);
+
+  // Per-wheel loads (FL, FR, RL, RR): right turn (accelLat > 0, latTransfer > 0) loads outside LEFT wheels (FL/RL)
+  const flLoad = Math.max(350, frontAxleLoad * 0.5 + latTransfer * frontRollShare + bumpLoadFL);
+  const frLoad = Math.max(350, frontAxleLoad * 0.5 - latTransfer * frontRollShare + bumpLoadFR);
+  const rlLoad = Math.max(350, rearAxleLoad * 0.5 + latTransfer * rearRollShare + bumpLoadRL);
+  const rrLoad = Math.max(350, rearAxleLoad * 0.5 - latTransfer * rearRollShare + bumpLoadRR);
 
   // Engine drive force at contact patch + light engine braking when coasting off-throttle
   const revLimiterCut = s.rpm >= spec.maxRpm - 140 ? HANDLING_CONFIG.drivetrain.revLimiterCut : 1.0;
-  const shiftCut = s.shiftCooldown > 0 ? HANDLING_CONFIG.drivetrain.upshiftTorqueCut : 1.0;
+  let shiftCut = 1.0;
+  if (s.shiftTorqueCutTimer > 0) {
+    const progress = 1 - s.shiftTorqueCutTimer / Math.max(0.01, s.shiftTorqueCutDuration);
+    shiftCut = progress < 0.60 ? 0.06 : 0.06 + ((progress - 0.60) / 0.40) * 0.94;
+  } else if (s.shiftCooldown > 0) {
+    shiftCut = HANDLING_CONFIG.drivetrain.upshiftTorqueCut;
+  }
   const torqueDamageMult = 1 - 0.15 * damageOver50;
   const engineTorque =
     spec.peakTorqueNm * evaluateTorqueCurve(spec, s.rpm) * throttle * revLimiterCut * shiftCut * torqueDamageMult;
@@ -920,7 +985,7 @@ export function stepSubstep(
     rawDriveForce -= Math.sign(vLong) * engineBrakeForce;
   }
 
-  const muSurface = spec.tireGripPeak * HANDLING_CONFIG.tires.globalGripScale * surfaceProps.gripMultiplier;
+  const baseMuPeak = spec.tireGripPeak * HANDLING_CONFIG.tires.globalGripScale;
 
   // Distribute drive force by drivetrain (AWD 38/62 split vs RWD 0/100)
   const axleDriveFront = spec.drivetrain === 'AWD' ? rawDriveForce * 0.38 : 0;
@@ -967,6 +1032,7 @@ export function stepSubstep(
   let fLongTires = 0;
   let fLatTires = 0;
   let yawTorqueTires = 0;
+  let wheelRollResistTotal = 0;
   const baseComp = Math.min(0.04, downforceN / 220000);
   let frontSlipTelemetry = 0;
   let rearSlipTelemetry = 0;
@@ -977,6 +1043,18 @@ export function stepSubstep(
     const [lx, lz] = wheelCoords[w];
     const delta = wheelAngles[w];
     const load = wheelLoads[w];
+
+    // Per-wheel split-mu surface lookup (e.g. two tires on gravel/grass pull asymmetrically)
+    const wheelSurf = s.wheelSurfaces[w];
+    const rawWheelSurfProps = HANDLING_CONFIG.surfaces[wheelSurf];
+    const wheelSurfProps = offTrackSpline
+      ? {
+          ...rawWheelSurfProps,
+          gripMultiplier: rawWheelSurfProps.gripMultiplier * 0.84,
+          rollingResistance: rawWheelSurfProps.rollingResistance + 0.028,
+        }
+      : rawWheelSurfProps;
+    const muWheelSurface = baseMuPeak * wheelSurfProps.gripMultiplier;
 
     // Tire load sensitivity: overloaded outside tires lose a fraction of peak mu
     const loadSens = Math.max(
@@ -989,7 +1067,7 @@ export function stepSubstep(
     const offThrottleFrontBite =
       isFront && Math.abs(controls.steer) > 0.05 ? 1 + 0.06 * offThrottleFactor * (1 - brake * 0.7) : 1.0;
     const muWheel =
-      muSurface *
+      muWheelSurface *
       loadSens *
       (isFront ? offThrottleFrontBite : spec.rearGripBias * (controls.handbrake ? HANDLING_CONFIG.braking.handbrakeRearGripMult : 1.0));
     const peakGrip = load * muWheel;
@@ -1048,22 +1126,52 @@ export function stepSubstep(
       brakeW = -Math.sign(vLong) * Math.min(spec.maxBrakeForceN * HANDLING_CONFIG.braking.handbrakeForceRatio, peakGrip * 0.62);
     }
 
-    const fLongW = clampAbs(driveW + brakeW, peakGrip * 1.05);
-    const longUse = wheelLocked ? 0.97 : Math.min(0.92, Math.abs(fLongW) / Math.max(1, peakGrip));
+    // Excess throttle wheelspin kinetic friction drop (authentic power-oversteer instead of free traction!)
+    let excessSpin = 0;
+    let fLongReq = driveW + brakeW;
+    if (!wheelLocked && Math.abs(driveW) > peakGrip && peakGrip > 1) {
+      excessSpin = (Math.abs(driveW) - peakGrip) / peakGrip;
+      const spinMuDrop = Math.max(0.78, 1 / (1 + 0.24 * excessSpin));
+      fLongReq = Math.sign(fLongReq) * Math.min(Math.abs(fLongReq), peakGrip * spinMuDrop);
+    }
+    let fLongW = clampAbs(fLongReq, peakGrip);
+    const longUse = wheelLocked
+      ? 0.97
+      : excessSpin > 0
+        ? Math.min(0.96, 0.88 + excessSpin * 0.14)
+        : Math.min(0.92, Math.abs(fLongW) / Math.max(1, peakGrip));
     const latAvail = wheelLocked
       ? peakGrip * HANDLING_CONFIG.tires.noAbsLockupLatFloor
       : peakGrip * Math.sqrt(Math.max(HANDLING_CONFIG.tires.kammMinLatReserve, 1 - longUse * longUse));
 
     const stiffnessB = spec.tireStiffnessB * (isFront ? 1.0 : controls.handbrake ? 0.55 : 1.05);
     const pacejkaW = pacejkaForce(wt.effectiveSlipAngleRad, stiffnessB, spec.tireShapeC, 1.0, spec.tireCurvatureE);
-    const fyW = -pacejkaW * latAvail * moveFade;
+    // Progressive high-slip front saturation -> realistic entry-speed understeer push above ~8.3 deg slip
+    let frontSatScale = 1.0;
+    if (isFront && Math.abs(wt.effectiveSlipAngleRad) > 0.145) {
+      frontSatScale = Math.max(0.84, 1 - (Math.abs(wt.effectiveSlipAngleRad) - 0.145) * 0.65);
+    }
+    let fyW = -pacejkaW * latAvail * frontSatScale * moveFade;
+
+    // Symmetric Kamm friction-circle coupling when combined force exceeds tire capacity
+    const combinedMag = Math.hypot(fLongW, fyW);
+    const circleCap = peakGrip * 1.02;
+    if (combinedMag > circleCap && combinedMag > 1) {
+      const ellScale = peakGrip / combinedMag;
+      fLongW *= ellScale;
+      fyW *= ellScale;
+    }
+
+    // Per-wheel rolling resistance contributes real split-mu yaw pull when dipping wheels onto grass/gravel
+    const wheelRollW = Math.abs(vLong) > 0.05 ? -Math.sign(vLong) * wheelSurfProps.rollingResistance * load : 0;
+    wheelRollResistTotal += wheelRollW;
 
     // Project wheel forces into car local frame & accumulate yaw torque
     const fxCar = fLongW * cD - fyW * sD;
     const fyCar = fLongW * sD + fyW * cD;
     fLongTires += fxCar;
     fLatTires += fyCar;
-    yawTorqueTires += -lz * fyCar - lx * fxCar;
+    yawTorqueTires += -lz * fyCar - lx * (fxCar + wheelRollW);
 
     const rearSpin = !isFront && !assists.tcs && Math.abs(rawDriveW) > peakGrip * 1.02 && speed > 4;
     const handbrakeSlide = !isFront && controls.handbrake && speed > 5 && Math.abs(vLong) > 3;
@@ -1078,7 +1186,10 @@ export function stepSubstep(
     wt.loadN = load;
     wt.slipAngleRad = wt.effectiveSlipAngleRad;
     wt.slipRatio = longUse;
-    wt.suspensionCompression = baseComp + (load / Math.max(1, nomLoad) - 1) * 0.032;
+    wt.suspensionCompression = Math.max(
+      -0.055,
+      Math.min(0.055, baseComp + (load / Math.max(1, nomLoad) - 1) * 0.036 + s.wheelBumpDelta[w] * 0.015),
+    );
     wt.skidding = skid;
 
     // Actual wheel rotational surface speed (drives GT7 radial wheel motion blur & lockup sharpening)
@@ -1088,7 +1199,7 @@ export function stepSubstep(
     } else if (s.absActive && brake > 0.35) {
       targetWheelKmh *= 0.72 + 0.16 * Math.sin(s.wheelSpinRad * 6);
     } else if (rearSpin) {
-      targetWheelKmh *= 1.35;
+      targetWheelKmh *= 1.35 + Math.min(0.45, excessSpin * 0.4);
     }
     const wRate = wheelLocked || handbrakeSlide || brake > 0.35 ? 24 : 18;
     wt.wheelSpeedKmh += (targetWheelKmh - wt.wheelSpeedKmh) * (1 - Math.exp(-wRate * dt));
@@ -1097,9 +1208,8 @@ export function stepSubstep(
     wt.spinAngleRad += ((wDir * (wt.wheelSpeedKmh / 3.6)) / spec.wheelRadiusM) * dt;
   }
 
-  // Rolling resistance + subtle slope gravity component along track tangent
-  const rollingResist =
-    Math.abs(vLong) > 0.05 ? -Math.sign(vLong) * surfaceProps.rollingResistance * totalStaticWeight : 0;
+  // Per-wheel accumulated rolling resistance + subtle slope gravity component along track tangent
+  const rollingResist = wheelRollResistTotal;
   const dragLong = speed > 0.05 ? -(vLong / speed) * dragForce : 0;
   const dragLat = speed > 0.05 ? -(vLat / speed) * dragForce * 0.5 : 0;
   const roadSlopeSin = groundSample
@@ -1500,14 +1610,22 @@ export function stepSubstep(
     const prz = postSin;
     const ch = HANDLING_CONFIG.chassis;
 
-    const sampleWheelRaw = (latOff: number, fwdOff: number): { y: number; dx: number; dz: number } => {
+    const sampleWheelRaw = (
+      latOff: number,
+      fwdOff: number,
+    ): { y: number; dx: number; dz: number; surface: SurfaceType } => {
       const dx = pfx * fwdOff + prx * latOff;
       const dz = pfz * fwdOff + prz * latOff;
       if (openWorld.sampleGroundPure) {
         const hit = openWorld.sampleGroundPure(s.x + dx, s.z + dz, postGround.groundY);
-        if (hit) return { y: hit.groundY, dx, dz };
+        if (hit) return { y: hit.groundY, dx, dz, surface: hit.surface };
       }
-      return { y: postGround.groundY + postGround.slopeX * dx + postGround.slopeZ * dz, dx, dz };
+      return {
+        y: postGround.groundY + postGround.slopeX * dx + postGround.slopeZ * dz,
+        dx,
+        dz,
+        surface: postGround.surface,
+      };
     };
 
     const rawW = [
@@ -1521,12 +1639,16 @@ export function stepSubstep(
     // Filter extreme single-wheel curb/triangle spikes while never clipping genuine steep slopes (Eau Rouge)
     const downFilter = 1 - Math.exp(-36 * dt);
     const upFilter = 1 - Math.exp(-80 * dt);
+    const bumpDecay = Math.exp(-18 * dt);
     for (let i = 0; i < 4; i++) {
       const slopeAllow = Math.abs(postGround.slopeX * rawW[i].dx + postGround.slopeZ * rawW[i].dz) + ch.maxCurbSpikeM;
       const clampedY = rawAvg + clampAbs(rawW[i].y - rawAvg, slopeAllow);
       const prevWY = s.wheelGroundY[i];
       const alpha = clampedY > prevWY + 0.012 ? upFilter : downFilter;
       s.wheelGroundY[i] = prevWY + (clampedY - prevWY) * alpha;
+      const rawVel = clampAbs((clampedY - prevWY) / Math.max(0.004, dt), 1.8);
+      s.wheelBumpDelta[i] = s.wheelBumpDelta[i] * bumpDecay + rawVel * (1 - bumpDecay) * 0.45;
+      s.wheelSurfaces[i] = rawW[i].surface;
     }
 
     const yFL = s.wheelGroundY[0];
@@ -1607,6 +1729,23 @@ export function stepSubstep(
     s.lateralOffset = postProj.lateralOffset;
     s.surface = postProj.surface;
 
+    const pSin = Math.sin(s.heading);
+    const pCos = Math.cos(s.heading);
+    const prxP = -pCos;
+    const przP = pSin;
+    const procWheelOffs: ReadonlyArray<[number, number]> = [
+      [-halfTrack, lf],
+      [halfTrack, lf],
+      [-halfTrack, -lr],
+      [halfTrack, -lr],
+    ];
+    for (let i = 0; i < 4; i++) {
+      const [latOff, fwdOff] = procWheelOffs[i];
+      const wx = s.x + pSin * fwdOff + prxP * latOff;
+      const wz = s.z + pCos * fwdOff + przP * latOff;
+      s.wheelSurfaces[i] = track.project(wx, wz, s.trackHintIndex).surface;
+    }
+
     const ch = HANDLING_CONFIG.chassis;
     const postRoadAlignForPitch = fx * postProj.sample.tx + fz * postProj.sample.tz;
     const targetRoadPitch = -Math.asin(Math.max(-0.35, Math.min(0.35, postProj.sample.ty * postRoadAlignForPitch)));
@@ -1645,24 +1784,33 @@ export function stepSubstep(
     s.wheelGroundY[1] = s.y;
     s.wheelGroundY[2] = s.y;
     s.wheelGroundY[3] = s.y;
+    const procBumpDecay = Math.exp(-18 * dt);
+    s.wheelBumpDelta[0] *= procBumpDecay;
+    s.wheelBumpDelta[1] *= procBumpDecay;
+    s.wheelBumpDelta[2] *= procBumpDecay;
+    s.wheelBumpDelta[3] *= procBumpDecay;
   }
 
-  // Critically damped GT3 weight-transfer pitch (brake dive, accel squat) & subtle cornering body roll
+  // Damped sprung weight-transfer pitch (brake dive, accel squat, upshift nod) & cornering body roll
   const chBody = HANDLING_CONFIG.chassis;
+  const pitchScale = Math.max(0.65, Math.min(1.35, spec.pitchStiffness / 0.011));
+  const rollScale = Math.max(0.65, Math.min(1.35, spec.rollStiffness / 0.016));
+  const shiftPitchKick =
+    (s.shiftTorqueCutTimer > 0 || s.shiftCooldown > 0) && s.gear >= 2 && throttle > 0.4 ? 0.009 * pitchScale : 0;
   const targetPitch = Math.max(
     -chBody.maxPitchRad,
-    Math.min(chBody.maxPitchRad, -s.accelLong * chBody.pitchGain),
+    Math.min(chBody.maxPitchRad, -s.accelLong * chBody.pitchGain * pitchScale + shiftPitchKick),
   );
   const targetRoll = Math.max(
     -chBody.maxRollRad,
-    Math.min(chBody.maxRollRad, -s.accelLat * chBody.rollGain),
+    Math.min(chBody.maxRollRad, -s.accelLat * chBody.rollGain * rollScale),
   );
   [s.bodyPitchRad, s.bodyPitchVel] = stepCriticallyDamped(
     s.bodyPitchRad,
     s.bodyPitchVel,
     targetPitch,
     chBody.bodyPitchFreqRad,
-    chBody.dampingRatio,
+    chBody.bodyDampingRatio,
     dt,
   );
   [s.bodyRollRad, s.bodyRollVel] = stepCriticallyDamped(
@@ -1670,7 +1818,19 @@ export function stepSubstep(
     s.bodyRollVel,
     targetRoll,
     chBody.bodyRollFreqRad,
-    chBody.dampingRatio,
+    chBody.bodyDampingRatio,
+    dt,
+  );
+  const targetComp = Math.max(
+    0,
+    Math.min(0.036, downforceN / 260000 + Math.abs(s.accelLong) * 0.0005),
+  );
+  [s.chassisCompressionM, s.chassisCompressionVel] = stepCriticallyDamped(
+    s.chassisCompressionM,
+    s.chassisCompressionVel,
+    targetComp,
+    16.0,
+    0.85,
     dt,
   );
   // Zero artificial sinusoidal curb bounce so the chassis remains rock-steady over high curbs

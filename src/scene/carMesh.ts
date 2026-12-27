@@ -995,10 +995,13 @@ export function syncCarRigToPhysics(
     rig.root.rotation.z = state.roadRollRad;
   }
 
-  // Keep chassis & tires glued firmly onto the asphalt under acceleration (no artificial upward lift!)
-  rig.chassis.position.y = 0;
-  rig.chassis.rotation.x = Math.max(-0.0025, Math.min(0.0045, state.bodyPitchRad * 0.28));
-  rig.chassis.rotation.z = state.bodyRollRad * 0.35;
+  // Visible sprung chassis weight transfer (brake dive, throttle squat, cornering roll, aero compression)
+  const visualPitch = THREE.MathUtils.clamp(state.bodyPitchRad * 0.92, -0.028, 0.042);
+  const visualRoll = THREE.MathUtils.clamp(state.bodyRollRad * 0.88, -0.045, 0.045);
+  rig.chassis.position.y =
+    -Math.min(0.032, Math.max(0, state.chassisCompressionM)) - Math.abs(visualPitch) * 0.14;
+  rig.chassis.rotation.x = visualPitch;
+  rig.chassis.rotation.z = visualRoll;
 
   // True visual Ackermann steering geometry (inside front wheel turns sharper than outside wheel)
   // Remember: steerAngleRad > 0 is right turn -> negative Y rotation in Three.js

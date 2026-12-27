@@ -38,27 +38,78 @@ export default function App() {
   const engineRef = useRef<RacingEngine | null>(null);
   const hudRef = useRef<HudRefHandle>(null);
 
+  const [initialUrlParams] = useState(() => {
+    if (typeof window === 'undefined') {
+      return {
+        autostart: false,
+        skipCountdown: false,
+        timeOfDay: null as TimeOfDayMode | null,
+        camera: null as CameraMode | null,
+        car: null as string | null,
+        track: null as string | null,
+        forceFullGraphics: false,
+        demoAction: null as 'accel' | 'brake' | 'corner' | null,
+        autoFreeze: false,
+      };
+    }
+    const p = new URLSearchParams(window.location.search);
+    const todRaw = p.get('timeOfDay');
+    const timeOfDay: TimeOfDayMode | null =
+      todRaw === 'afternoon' || todRaw === 'golden' || todRaw === 'overcast' || todRaw === 'night'
+        ? todRaw
+        : null;
+    const camRaw = p.get('camera');
+    const camera: CameraMode | null =
+      camRaw === 'chase' || camRaw === 'cockpit' || camRaw === 'dash' || camRaw === 'hood' || camRaw === 'bumper'
+        ? camRaw
+        : null;
+    const carRaw = p.get('car');
+    const matchedCar = carRaw
+      ? (CAR_SPECS.find((c) => c.id === carRaw || c.modelKey === carRaw)?.id ?? null)
+      : null;
+    const demoRaw = p.get('demoAction');
+    const demoAction: 'accel' | 'brake' | 'corner' | null =
+      demoRaw === 'accel' || demoRaw === 'brake' || demoRaw === 'corner' ? demoRaw : null;
+    return {
+      autostart: p.get('autostart') === '1',
+      skipCountdown: p.get('skipCountdown') === '1',
+      timeOfDay,
+      camera,
+      car: matchedCar,
+      track: p.get('track'),
+      forceFullGraphics: p.get('forceFullGraphics') === '1',
+      demoAction,
+      autoFreeze: p.get('autoFreeze') === '1',
+    };
+  });
+
   const [phase, setPhase] = useState<GamePhase>('title');
   const [titleStep, setTitleStep] = useState<'track' | 'car'>('track');
   const [language, setLanguage] = useState<LanguageCode>(() => loadLanguage());
-  const [preloadProgress, setPreloadProgress] = useState<PreloadProgress>(() => {
-    const autostart =
-      typeof window !== 'undefined' &&
-      new URLSearchParams(window.location.search).get('autostart') === '1';
-    return {
-      loaded: autostart ? CAR_SPECS.length : 0,
-      total: CAR_SPECS.length,
-      label: '',
-      stage: autostart ? 'done' : 'cars',
-      done: autostart,
-    };
-  });
-  const [selectedCarId, setSelectedCarId] = useState<string>(CAR_SPECS[0].id);
-  const [selectedTrackId, setSelectedTrackId] = useState<TrackId>(DEFAULT_TRACK_ID);
+  const [preloadProgress, setPreloadProgress] = useState<PreloadProgress>(() => ({
+    loaded: initialUrlParams.autostart ? CAR_SPECS.length : 0,
+    total: CAR_SPECS.length,
+    label: '',
+    stage: initialUrlParams.autostart ? 'done' : 'cars',
+    done: initialUrlParams.autostart,
+  }));
+  const [selectedCarId, setSelectedCarId] = useState<string>(initialUrlParams.car ?? CAR_SPECS[0].id);
+  const [selectedTrackId, setSelectedTrackId] = useState<TrackId>(
+    initialUrlParams.track === 'alpine-gp' ||
+      initialUrlParams.track === 'monza-speed' ||
+      initialUrlParams.track === 'canyon-rush'
+      ? initialUrlParams.track
+      : DEFAULT_TRACK_ID,
+  );
   const [playerPaintId, setPlayerPaintId] = useState<PlayerPaintId>('rosso');
-  const [raceMode, setRaceMode] = useState<RaceMode>('hungaroring');
-  const [cameraMode, setCameraMode] = useState<CameraMode>('chase');
-  const [timeOfDay, setTimeOfDay] = useState<TimeOfDayMode>('afternoon');
+  const [raceMode, setRaceMode] = useState<RaceMode>(() => {
+    const tr = initialUrlParams.track;
+    if (tr === 'alpine-gp' || tr === 'monza-speed' || tr === 'canyon-rush') return 'race';
+    if (tr && isGlbCircuitMode(tr)) return tr;
+    return 'hungaroring';
+  });
+  const [cameraMode, setCameraMode] = useState<CameraMode>(initialUrlParams.camera ?? 'chase');
+  const [timeOfDay, setTimeOfDay] = useState<TimeOfDayMode>(initialUrlParams.timeOfDay ?? 'afternoon');
   const [muted, setMuted] = useState<boolean>(false);
   const [aiDifficulty, setAiDifficulty] = useState<AiDifficulty>('medium');
   const [performanceMode, setPerformanceMode] = useState<PerformanceMode>('fps60');
@@ -100,7 +151,7 @@ export default function App() {
     savedCount: 0,
     notice: null,
   });
-  const raceModeRef = useRef<RaceMode>('hungaroring');
+  const raceModeRef = useRef<RaceMode>(raceMode);
   useEffect(() => {
     raceModeRef.current = raceMode;
   }, [raceMode]);
@@ -110,8 +161,7 @@ export default function App() {
     const mount = canvasMountRef.current;
     if (!mount) return;
 
-    const params = new URLSearchParams(window.location.search);
-    const autostart = params.get('autostart') === '1';
+    const autostart = initialUrlParams.autostart;
 
     const engine = new RacingEngine(
       mount,
@@ -149,22 +199,35 @@ export default function App() {
         onLineRecordStateChange: (st) => setLineRecordState(st),
       },
       autostart,
+      {
+        skipCountdown: initialUrlParams.skipCountdown,
+        timeOfDay: initialUrlParams.timeOfDay ?? undefined,
+        cameraMode: initialUrlParams.camera ?? undefined,
+        carId: initialUrlParams.car ?? undefined,
+        track: initialUrlParams.track ?? undefined,
+        forceFullGraphics: initialUrlParams.forceFullGraphics,
+        demoAction: initialUrlParams.demoAction ?? undefined,
+        autoFreeze: initialUrlParams.autoFreeze,
+      },
     );
 
     engineRef.current = engine;
     const initialSettings = loadGameSettings();
-    setPerformanceMode(initialSettings.performanceMode);
-    setAiDifficulty(initialSettings.aiDifficulty);
-    setRacingLineEnabled(initialSettings.racingLineEnabled);
-    setMotionBlurEnabled(initialSettings.motionBlurIntensity > 0.001);
-    engine.applyGameSettings(initialSettings);
+    const effectiveSettings = initialUrlParams.camera
+      ? { ...initialSettings, cameraMode: initialUrlParams.camera }
+      : initialSettings;
+    setPerformanceMode(effectiveSettings.performanceMode);
+    setAiDifficulty(effectiveSettings.aiDifficulty);
+    setRacingLineEnabled(effectiveSettings.racingLineEnabled);
+    setMotionBlurEnabled(effectiveSettings.motionBlurIntensity > 0.001);
+    engine.applyGameSettings(effectiveSettings);
     setReadyTrack(engine.track);
 
     return () => {
       engine.dispose();
       engineRef.current = null;
     };
-  }, []);
+  }, [initialUrlParams]);
 
   const handleSelectLanguage = useCallback((lang: LanguageCode) => {
     setLanguage(lang);

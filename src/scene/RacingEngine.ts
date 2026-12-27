@@ -189,6 +189,17 @@ export interface EngineCallbacks {
   onLineRecordStateChange?: (state: LineRecordUiState) => void;
 }
 
+export interface EngineLaunchOptions {
+  skipCountdown?: boolean;
+  timeOfDay?: TimeOfDayMode;
+  cameraMode?: CameraMode;
+  carId?: string;
+  track?: string;
+  forceFullGraphics?: boolean;
+  demoAction?: 'accel' | 'brake' | 'corner';
+  autoFreeze?: boolean;
+}
+
 interface VehicleRenderPose {
   prevPos: THREE.Vector3;
   currPos: THREE.Vector3;
@@ -334,24 +345,38 @@ const AI_PROFILES_BY_CAR: Record<CarModelKey, AiDriverProfile> = {
   },
 };
 
-function detectSoftwareWebGL(): boolean {
+function detectWebGLInfo(): { isSoftwareGl: boolean; renderer: string } {
   try {
     const probeCanvas = document.createElement('canvas');
     const gl = probeCanvas.getContext('webgl2') || probeCanvas.getContext('webgl');
-    if (!gl) return true;
+    if (!gl) return { isSoftwareGl: true, renderer: 'none' };
     const ext = gl.getExtension('WEBGL_debug_renderer_info');
     const param = ext ? ext.UNMASKED_RENDERER_WEBGL : gl.RENDERER;
     const gpu = String(gl.getParameter(param) ?? '');
     gl.getExtension('WEBGL_lose_context')?.loseContext();
-    return /SwiftShader|llvmpipe|softpipe|Software|Basic Render/i.test(gpu);
+    return {
+      isSoftwareGl: /SwiftShader|llvmpipe|softpipe|Software|Basic Render/i.test(gpu),
+      renderer: gpu || 'unknown',
+    };
   } catch {
-    return true;
+    return { isSoftwareGl: true, renderer: 'error' };
   }
 }
 
 export class RacingEngine {
   track: RaceTrack;
   readonly isSoftwareGl: boolean;
+  private readonly isActualSoftwareGl: boolean;
+  private readonly webglRendererLabel: string;
+  private readonly launchSkipCountdown: boolean;
+  private readonly forceFullGraphics: boolean;
+  private captureFrozen = false;
+  private captureNeedsSingleRender = false;
+  private readonly demoAction: 'accel' | 'brake' | 'corner' | null;
+  private readonly autoFreezeAfterDemo: boolean;
+  private activePreloadSettled = false;
+  private demoActionDone = false;
+  private demoControlOverride: DriverControls | null = null;
 
   private readonly container: HTMLElement;
   private readonly callbacks: EngineCallbacks;
@@ -427,6 +452,7 @@ export class RacingEngine {
   private playerPaintId: PlayerPaintId = 'rosso';
   private cameraMode: CameraMode = 'chase';
   private timeOfDay: TimeOfDayMode = 'afternoon';
+  private skyElapsedSec = 0;
   private currentSunDir: THREE.Vector3 = SUN_DIRECTION.clone();
   private assists: DrivingAssists = { abs: true, tcs: true, esc: true, transmission: 'auto' };
 
@@ -461,6 +487,11 @@ export class RacingEngine {
   // Subtle GT7 chase-camera dynamics (only active in 'chase' mode; interior/hood/bumper stay rigidly locked)
   private chaseLongOffsetM = 0;
   private chaseLatLagM = 0;
+  private chasePitchOffsetM = 0;
+  private chaseHeightOffsetM = 0;
+  private chaseHeightVel = 0;
+  private chaseRollRad = 0;
+  private chaseShiftKickM = 0;
   private chaseVibPhase = 0;
   private smoothedSunFlare = 0;
   private readonly _sunProjVec = new THREE.Vector3();
@@ -545,11 +576,47 @@ export class RacingEngine {
   private readonly minimapBuffer: Array<{ x: number; z: number; heading: number; isPlayer: boolean; color: string }> = [];
   private readonly standingsBuffer: StandingEntry[] = [];
 
-  constructor(container: HTMLElement, callbacks: EngineCallbacks, autostart: boolean) {
+  constructor(
+    container: HTMLElement,
+    callbacks: EngineCallbacks,
+    autostart: boolean,
+    options?: EngineLaunchOptions,
+  ) {
     this.container = container;
     this.callbacks = callbacks;
+    this.launchSkipCountdown = Boolean(options?.skipCountdown);
+    this.forceFullGraphics = Boolean(options?.forceFullGraphics);
+    this.demoAction = options?.demoAction ?? null;
+    this.autoFreezeAfterDemo = Boolean(options?.autoFreeze);
+    if (options?.timeOfDay) {
+      this.timeOfDay = options.timeOfDay;
+      this.currentSunDir.copy(TIME_OF_DAY_PRESETS[options.timeOfDay].sunDir);
+    }
+    if (options?.cameraMode) {
+      this.cameraMode = options.cameraMode;
+    }
+    if (options?.carId) {
+      this.selectedCarId = options.carId;
+    }
+    if (options?.track) {
+      if (
+        options.track === 'alpine-gp' ||
+        options.track === 'monza-speed' ||
+        options.track === 'canyon-rush'
+      ) {
+        this.selectedTrackId = options.track;
+        this.raceMode = 'race';
+        this.storedBestLap = loadBestLapRecord(options.track);
+      } else if (isGlbCircuitId(options.track)) {
+        this.raceMode = options.track;
+        this.storedBestLap = loadBestLapRecord(options.track);
+      }
+    }
     this.track = new RaceTrack(360, this.selectedTrackId);
-    this.isSoftwareGl = detectSoftwareWebGL();
+    const glInfo = detectWebGLInfo();
+    this.webglRendererLabel = glInfo.renderer;
+    this.isActualSoftwareGl = glInfo.isSoftwareGl;
+    this.isSoftwareGl = !this.forceFullGraphics && glInfo.isSoftwareGl;
     this.audio = new RacingAudioEngine();
 
     // Renderer configured per Three.js studio PBR & software-WebGL standards
@@ -584,18 +651,20 @@ export class RacingEngine {
     this.scene.environment = this.envRenderTarget.texture;
     this.scene.environmentIntensity = defaultPreset.envIntensity;
 
-    // Optional real HDRI environment map (public/env/day.hdr) — silent fallback if absent
-    void loadOptionalDayHdri(this.renderer, '/env/day.hdr').then((bundle) => {
-      if (!bundle) return;
-      if (this.disposed) {
-        bundle.dispose();
-        return;
-      }
-      this.dayHdri = bundle;
-      if (this.phase !== 'title' && this.timeOfDay === 'afternoon') {
-        this.applyEnvironmentAndBackground();
-      }
-    });
+    // Optional real HDRI environment map (public/env/day.hdr) — only fetch when opted in via ?hdri=1
+    if (typeof window !== 'undefined' && new URLSearchParams(window.location.search).get('hdri') === '1') {
+      void loadOptionalDayHdri(this.renderer, '/env/day.hdr').then((bundle) => {
+        if (!bundle) return;
+        if (this.disposed) {
+          bundle.dispose();
+          return;
+        }
+        this.dayHdri = bundle;
+        if (this.phase !== 'title' && this.timeOfDay === 'afternoon') {
+          this.applyEnvironmentAndBackground();
+        }
+      });
+    }
 
     this.skyDome = createSkyDome(this.currentSunDir, this.timeOfDay);
     this.scene.add(this.skyDome.mesh);
@@ -629,9 +698,8 @@ export class RacingEngine {
     this.sunLight = new THREE.DirectionalLight(defaultPreset.sunColor, defaultPreset.sunIntensity);
     this.sunLight.position.set(SUN_DIRECTION.x * 115, SUN_DIRECTION.y * 115, SUN_DIRECTION.z * 115);
     this.sunLight.castShadow = !this.isSoftwareGl && this.gameSettings.shadowQuality !== 'off';
-    const isUltraShadow = this.performanceMode === 'ultra' && this.gameSettings.shadowQuality === 'high';
-    const initShadowRes = isUltraShadow ? 2048 : 1024;
-    const d = isUltraShadow ? 40 : 32;
+    const initShadowRes = this.gameSettings.shadowQuality === 'high' ? 2048 : 1024;
+    const d = this.performanceMode === 'ultra' ? 44 : 36;
     this.sunLight.shadow.mapSize.width = initShadowRes;
     this.sunLight.shadow.mapSize.height = initShadowRes;
     this.sunLight.shadow.camera.near = 10;
@@ -640,9 +708,10 @@ export class RacingEngine {
     this.sunLight.shadow.camera.right = d;
     this.sunLight.shadow.camera.top = d;
     this.sunLight.shadow.camera.bottom = -d;
-    this.sunLight.shadow.bias = -0.0003;
-    this.sunLight.shadow.normalBias = 0.03;
-    this.sunLight.shadow.intensity = 0.68;
+    this.sunLight.shadow.bias = -0.00025;
+    this.sunLight.shadow.normalBias = 0.025;
+    this.sunLight.shadow.intensity = 0.88;
+    this.sunLight.shadow.radius = 2.2;
     this.scene.add(this.sunLight);
     this.scene.add(this.sunLight.target);
 
@@ -768,7 +837,7 @@ export class RacingEngine {
       this.renderer.compile(this.scene, this.camera);
     }
 
-    // Load all 12 photorealistic GLB vehicles upfront (React BootLoadingScreen displays progress)
+    // Load all 12 photorealistic GLB vehicles upfront in normal boot; lean sequential active-grid load in autostart
     if (autostart) {
       this.preloadDone = true;
       this.callbacks.onPreloadProgress?.({
@@ -778,8 +847,9 @@ export class RacingEngine {
         stage: 'done',
         done: true,
       });
+    } else {
+      void this.preloadCarModels();
     }
-    void this.preloadCarModels();
 
     // Bind listeners
     window.addEventListener('resize', this.handleResize);
@@ -791,7 +861,8 @@ export class RacingEngine {
     document.addEventListener('visibilitychange', this.handleVisibilityChange);
 
     if (autostart) {
-      this.startRace();
+      this.startRace(this.launchSkipCountdown);
+      void this.preloadActiveRaceAssets();
     } else {
       this.setPhase('title');
       this.snapTitleCamera();
@@ -876,6 +947,32 @@ export class RacingEngine {
 
     this.glbLoadingPromises.set(modelKey, promise);
     return promise;
+  }
+
+  private async preloadActiveRaceAssets(): Promise<void> {
+    try {
+      if (this.isGlbCircuitMode(this.raceMode)) {
+        this.ensureGlbCircuitWorld(this.raceMode);
+        const circuitReady = this.glbCircuitReadyPromises[this.raceMode];
+        if (circuitReady) {
+          await Promise.race([
+            circuitReady,
+            new Promise<void>((resolve) => window.setTimeout(resolve, 18000)),
+          ]);
+        }
+      }
+      const ordered = [...this.vehicles].sort((a, b) => Number(b.isPlayer) - Number(a.isPlayer));
+      const seen = new Set<CarModelKey>();
+      for (const v of ordered) {
+        if (this.disposed) return;
+        const key = v.spec.modelKey;
+        if (seen.has(key)) continue;
+        seen.add(key);
+        await this.ensureCarModelLoaded(key);
+      }
+    } finally {
+      this.activePreloadSettled = true;
+    }
   }
 
   private async preloadCarModels(): Promise<void> {
@@ -1869,7 +1966,7 @@ export class RacingEngine {
           cachedAiRig ??
           buildProceduralCar(aiSpec, this.textures.contactShadowMap, !this.isSoftwareGl);
         if (rig.contactShadowMat) {
-          rig.contactShadowMat.opacity = 0.50 * this.gameSettings.contactShadowIntensity;
+          rig.contactShadowMat.opacity = 0.82 * this.gameSettings.contactShadowIntensity;
         }
         syncCarRigToPhysics(rig, aiState);
         this.syncPoseSnapshot(aiState, true);
@@ -1910,7 +2007,7 @@ export class RacingEngine {
       cachedPlayerRig ??
       buildProceduralCar(playerSpec, this.textures.contactShadowMap, !this.isSoftwareGl);
     if (playerRig.contactShadowMat) {
-      playerRig.contactShadowMat.opacity = 0.50 * this.gameSettings.contactShadowIntensity;
+      playerRig.contactShadowMat.opacity = 0.82 * this.gameSettings.contactShadowIntensity;
     }
     if (!cachedPlayerRig && this.preloadDone) {
       void this.ensureCarModelLoaded(playerSpec.modelKey);
@@ -1932,6 +2029,11 @@ export class RacingEngine {
     this.smoothedSlipBlend = 0;
     this.chaseLongOffsetM = 0;
     this.chaseLatLagM = 0;
+    this.chasePitchOffsetM = 0;
+    this.chaseHeightOffsetM = 0;
+    this.chaseHeightVel = 0;
+    this.chaseRollRad = 0;
+    this.chaseShiftKickM = 0;
     this.resetHelmetCamState();
     this.physicsAccumulator = 0;
     this.prevPlayerGear = playerState.gear;
@@ -2119,13 +2221,11 @@ export class RacingEngine {
       this.bloomPass.enabled = false;
       return;
     }
-    // Skip 11 fullscreen Gaussian blur passes in bright daylight and golden hour during fps60 mode
+    // Keep overcast bloom off in fps60+subtle (flat sky), while enabling realistic bloom in golden, night, and subtle afternoon
     if (
       this.performanceMode === 'fps60' &&
       this.gameSettings.bloomMode === 'subtle' &&
-      (this.timeOfDay === 'afternoon' ||
-        this.timeOfDay === 'overcast' ||
-        this.timeOfDay === 'golden')
+      this.timeOfDay === 'overcast'
     ) {
       this.bloomPass.enabled = false;
       return;
@@ -2147,9 +2247,8 @@ export class RacingEngine {
       const cast = next.shadowQuality !== 'off';
       this.sunLight.castShadow = cast;
       if (cast) {
-        const res =
-          this.performanceMode === 'ultra' && next.shadowQuality === 'high' ? 2048 : 1024;
-        const d = res === 2048 ? 40 : 32;
+        const res = next.shadowQuality === 'high' ? 2048 : 1024;
+        const d = this.performanceMode === 'ultra' ? 44 : 36;
         if (this.sunLight.shadow.mapSize.width !== res || this.sunLight.shadow.camera.right !== d) {
           this.sunLight.shadow.mapSize.set(res, res);
           this.sunLight.shadow.camera.left = -d;
@@ -2166,7 +2265,7 @@ export class RacingEngine {
     }
 
     // 2. Contact shadow opacity across all active & cached rigs
-    const shOp = 0.50 * next.contactShadowIntensity;
+    const shOp = 0.82 * next.contactShadowIntensity;
     this.carRigs.forEach((rig) => {
       if (rig.contactShadowMat) rig.contactShadowMat.opacity = shOp;
     });
@@ -2224,8 +2323,8 @@ export class RacingEngine {
     if (this.performanceMode === mode) return;
     this.performanceMode = mode;
     this.syncBloomEnabled();
-    const res = mode === 'fps60' ? 1024 : 2048;
-    const d = mode === 'fps60' ? 32 : 40;
+    const res = this.gameSettings.shadowQuality === 'high' ? 2048 : 1024;
+    const d = mode === 'ultra' ? 44 : 36;
     this.sunLight.shadow.mapSize.set(res, res);
     this.sunLight.shadow.camera.left = -d;
     this.sunLight.shadow.camera.right = d;
@@ -2246,9 +2345,10 @@ export class RacingEngine {
   private rebuildTvCameras(): void {
     const stations: TvCameraStation[] = [];
     const count = 10;
+    const activeTrack = this.getActiveTrack();
     for (let i = 0; i < count; i++) {
       const t = i / count;
-      const s = this.track.sampleAt(t);
+      const s = activeTrack.sampleAt(t);
       const side = i === 0 ? 1 : i % 2 === 0 ? -1 : 1;
       const offset = RUNOFF_HALF_WIDTH + (i === 0 ? 2.5 : 4.2);
       const height = i === 0 ? 5.6 : 2.6 + (i % 3) * 1.1;
@@ -2366,7 +2466,7 @@ export class RacingEngine {
       cachedRig ??
       buildProceduralCar(nextSpec, this.textures.contactShadowMap, !this.isSoftwareGl);
     if (nextRig.contactShadowMat) {
-      nextRig.contactShadowMat.opacity = 0.50 * this.gameSettings.contactShadowIntensity;
+      nextRig.contactShadowMat.opacity = 0.82 * this.gameSettings.contactShadowIntensity;
     }
 
     this.swapLiveCarRig(player.id, nextRig);
@@ -2476,6 +2576,8 @@ export class RacingEngine {
     if (this.isGlbCircuitMode(this.raceMode) && GLB_CIRCUIT_CONFIGS[this.raceMode].comingSoon) {
       return;
     }
+    this.captureFrozen = false;
+    this.captureNeedsSingleRender = true;
     this.audio.unlock();
     this.heldKeys.clear();
     this.pendingShiftUp = false;
@@ -2540,6 +2642,8 @@ export class RacingEngine {
   }
 
   returnToTitle(): void {
+    this.captureFrozen = false;
+    this.captureNeedsSingleRender = true;
     this.heldKeys.clear();
     this.lookBackButtonHeld = false;
     this.resetCameraOrbit(true);
@@ -2654,6 +2758,7 @@ export class RacingEngine {
     this.smoothedCamBlurX = 0;
     this.smoothedCamBlurY = 0;
     this.cameraInitialized = false;
+    this.captureNeedsSingleRender = true;
     this.syncCameraModeState();
     this.callbacks.onCameraModeChange(this.cameraMode);
   }
@@ -2661,6 +2766,7 @@ export class RacingEngine {
   setTimeOfDay(mode: TimeOfDayMode): void {
     if (this.timeOfDay === mode) return;
     this.timeOfDay = mode;
+    this.captureNeedsSingleRender = true;
     const preset = TIME_OF_DAY_PRESETS[mode];
     this.currentSunDir.copy(preset.sunDir);
 
@@ -2888,9 +2994,13 @@ export class RacingEngine {
     if (this.phase === 'title') {
       tailIntensity = 0;
     } else if (this.timeOfDay === 'night') {
-      tailIntensity = braking ? 3.8 : 1.7;
+      tailIntensity = braking ? 4.6 : 1.9;
     } else if (this.timeOfDay === 'golden') {
-      tailIntensity = braking ? 1.5 : 0.45;
+      tailIntensity = braking ? 2.8 : 0.70;
+    } else if (this.timeOfDay === 'overcast') {
+      tailIntensity = braking ? 1.1 : 0.18;
+    } else {
+      tailIntensity = braking ? 0.75 : 0;
     }
     for (const tl of this.tailSpillLights) {
       tl.intensity = tl.userData.enabled === false ? 0 : tailIntensity;
@@ -2993,7 +3103,7 @@ export class RacingEngine {
     }
 
     const hasCamBlur = Math.hypot(this.smoothedCamBlurX, this.smoothedCamBlurY) > 0.0005;
-    const gradeActive = this.phase !== 'title' && this.performanceMode !== 'fps60';
+    const gradeActive = this.phase !== 'title';
     if (!gradeActive && this.smoothedMotionBlur < 0.0005 && !hasCamBlur) {
       pass.uniforms.uStrength.value = 0;
       pass.uniforms.uCamBlurVel.value.set(0, 0);
@@ -3008,14 +3118,17 @@ export class RacingEngine {
     pass.uniforms.uCamBlurVel.value.set(this.smoothedCamBlurX, this.smoothedCamBlurY);
     pass.uniforms.uAspect.value = this.camera.aspect;
     pass.uniforms.uGradeEnabled.value = gradeActive ? 1.0 : 0.0;
-    pass.uniforms.uVignetteStrength.value = 0.18;
+    if (pass.uniforms.uGoldenTint) {
+      pass.uniforms.uGoldenTint.value = this.timeOfDay === 'golden' ? 1.0 : 0.0;
+    }
+    pass.uniforms.uVignetteStrength.value = 0.20;
 
     // Compute subtle sun lens flare (screen-space dot + low-angle barrier occlusion)
     let targetFlare = 0;
     if (gradeActive && this.timeOfDay !== 'night') {
       const sunDot = this._curCamForward.dot(this.currentSunDir);
       const presetMax =
-        this.timeOfDay === 'golden' ? 0.24 : this.timeOfDay === 'overcast' ? 0.16 : 0.62;
+        this.timeOfDay === 'golden' ? 0.68 : this.timeOfDay === 'overcast' ? 0.14 : 0.36;
       if (sunDot > 0.68 && this.currentSunDir.y > 0.02) {
         const cone = THREE.MathUtils.clamp((sunDot - 0.68) / 0.30, 0, 1);
         targetFlare = cone * cone * presetMax;
@@ -3129,6 +3242,14 @@ export class RacingEngine {
       else if (code === 'KeyM') this.toggleMute();
       else if (code === 'KeyE') this.pendingShiftUp = true;
       else if (code === 'KeyQ') this.pendingShiftDown = true;
+      else if (code === 'KeyK') {
+        this.captureFrozen = !this.captureFrozen;
+        this.captureNeedsSingleRender = true;
+        if (!this.captureFrozen) {
+          this.lastTimestamp = performance.now();
+        }
+        return;
+      }
     }
 
     this.heldKeys.add(code);
@@ -3186,11 +3307,15 @@ export class RacingEngine {
       this.composer.setSize(w, h);
     }
     if (this.bloomPass) {
-      this.bloomPass.resolution.set(Math.max(1, Math.round(w * 0.35)), Math.max(1, Math.round(h * 0.35)));
+      this.bloomPass.resolution.set(Math.max(1, Math.round(w * 0.25)), Math.max(1, Math.round(h * 0.25)));
     }
+    this.captureNeedsSingleRender = true;
   };
 
   private readPlayerControls(): DriverControls {
+    if (this.demoControlOverride) {
+      return this.demoControlOverride;
+    }
     const k = this.heldKeys;
     // Arrow keys are strictly reserved for horizontal camera rotation; drive with WASD / Touch / Gamepad
     let throttle = Math.max(this.touchInput.throttle, k.has('KeyW') ? 1 : 0);
@@ -3326,7 +3451,8 @@ export class RacingEngine {
       let deltaT = p.trackT - activeCam.t;
       if (deltaT < -0.5) deltaT += 1;
       if (deltaT > 0.5) deltaT -= 1;
-      const passedMeters = deltaT * this.track.totalLength;
+      const tvTrackLen = this.getActiveTrack().totalLength;
+      const passedMeters = deltaT * tvTrackLen;
       if (this.tvCamCutLock <= 0 && (passedMeters > 42 || passedMeters < -140)) {
         // Pick nearest TV station slightly ahead of the car
         let bestIdx = (this.activeTvCamIdx + 1) % this.tvCameras.length;
@@ -3334,7 +3460,7 @@ export class RacingEngine {
         for (let i = 0; i < this.tvCameras.length; i++) {
           let dtAhead = this.tvCameras[i].t - p.trackT;
           if (dtAhead < 0) dtAhead += 1;
-          const m = dtAhead * this.track.totalLength;
+          const m = dtAhead * tvTrackLen;
           if (m >= 18 && m < bestAhead) {
             bestAhead = m;
             bestIdx = i;
@@ -3470,17 +3596,40 @@ export class RacingEngine {
       if (!this.cameraInitialized) {
         this.smoothedChaseYaw = targetYaw;
         this.chaseLatLagM = 0;
+        this.chasePitchOffsetM = 0;
+        this.chaseHeightOffsetM = 0;
+        this.chaseHeightVel = 0;
+        this.chaseRollRad = 0;
+        this.chaseShiftKickM = 0;
         this.cameraInitialized = true;
       } else {
         const yawAlpha = 1 - Math.exp(-9.6 * clampedDt);
         this.smoothedChaseYaw = lerpAngle(this.smoothedChaseYaw, targetYaw, yawAlpha);
       }
 
-      // Smooth longitudinal accel/brake inertia (car pulls ahead slightly on full throttle, closes on braking)
+      // Smooth longitudinal accel/brake inertia + sequential upshift torque-cut kick
       const longG = THREE.MathUtils.clamp(p.accelLong / 9.81, -2.2, 2.2);
       const targetLongOff = THREE.MathUtils.clamp(longG * 0.17, -0.28, 0.34);
       const inertiaAlpha = 1 - Math.exp(-5.5 * clampedDt);
       this.chaseLongOffsetM += (targetLongOff - this.chaseLongOffsetM) * inertiaAlpha;
+      const targetShiftKick =
+        p.shiftTorqueCutTimer > 0
+          ? 0.14 * (p.shiftTorqueCutTimer / Math.max(0.01, p.shiftTorqueCutDuration))
+          : 0;
+      this.chaseShiftKickM += (targetShiftKick - this.chaseShiftKickM) * (1 - Math.exp(-18.0 * clampedDt));
+
+      // Brake dive / acceleration squat camera nod + critically damped curb/bump vertical spring
+      const targetPitchOff = THREE.MathUtils.clamp(-p.bodyPitchRad * 2.4, -0.16, 0.16);
+      this.chasePitchOffsetM += (targetPitchOff - this.chasePitchOffsetM) * (1 - Math.exp(-7.5 * clampedDt));
+      const camDipY = THREE.MathUtils.clamp(-p.bodyPitchRad * 1.6, -0.11, 0.10);
+      const curbImp = p.surface === 'curb' && p.speedKmh > 25 ? Math.sin(p.wheelSpinRad * 6) * 0.018 : 0;
+      const springAccel = -68.0 * this.chaseHeightOffsetM - 14.0 * this.chaseHeightVel + (p.chassisCompressionVel * 0.45 + curbImp) * 32.0;
+      this.chaseHeightVel += springAccel * clampedDt;
+      this.chaseHeightOffsetM = THREE.MathUtils.clamp(this.chaseHeightOffsetM + this.chaseHeightVel * clampedDt, -0.08, 0.08);
+
+      // Subtle cornering horizon roll (disabled when looking back or orbiting sideways)
+      const targetRoll = THREE.MathUtils.clamp(-p.bodyRollRad * 0.24, -0.028, 0.028);
+      this.chaseRollRad += (targetRoll - this.chaseRollRad) * (1 - Math.exp(-6.5 * clampedDt));
 
       // Smooth lateral camera lag in sweeping corners & drifts so you subtly see the side of the car
       const targetLatLag = THREE.MathUtils.clamp(-p.vLat * 0.035 - p.yawRate * 0.16, -0.32, 0.32);
@@ -3508,21 +3657,24 @@ export class RacingEngine {
         this._camPos.set(carX + camDirX * 5.45, carY + 1.88, carZ + camDirZ * 5.45);
         this._camTarget.set(carX - camDirX * 12, carY + 0.94, carZ - camDirZ * 12);
       } else {
+        if (Math.abs(this.camOrbitYaw) < 0.05) {
+          this.camera.up.set(Math.sin(this.chaseRollRad), Math.cos(this.chaseRollRad), 0);
+        }
         const effYaw = this.smoothedChaseYaw + this.camOrbitYaw;
         const dirX = Math.sin(effYaw);
         const dirZ = Math.cos(effYaw);
         const rightX = Math.cos(effYaw);
         const rightZ = -Math.sin(effYaw);
-        const followDist = 5.45 + this.chaseLongOffsetM;
+        const followDist = 5.45 + this.chaseLongOffsetM + this.chaseShiftKickM;
         const sideTotal = this.chaseLatLagM + vibX;
         this._camPos.set(
           carX - dirX * followDist + rightX * sideTotal,
-          carY + 1.88 + vibY,
+          carY + 1.88 + camDipY + this.chaseHeightOffsetM + vibY,
           carZ - dirZ * followDist + rightZ * sideTotal,
         );
         this._camTarget.set(
           carX + dirX * 12 + rightX * (this.chaseLatLagM * 0.25),
-          carY + 0.94,
+          carY + 0.94 + this.chasePitchOffsetM,
           carZ + dirZ * 12 + rightZ * (this.chaseLatLagM * 0.25),
         );
       }
@@ -3761,9 +3913,10 @@ export class RacingEngine {
   // --- Main Loop & Software-WebGL Pacing ---
 
   private afterDraw(cb: () => void): void {
+    const yieldMs = this.forceFullGraphics ? 240 : 80;
     const gl = this.renderer.getContext() as WebGL2RenderingContext;
     if (!gl || typeof gl.fenceSync !== 'function') {
-      this.frameId = window.setTimeout(cb, 80);
+      this.frameId = window.setTimeout(cb, yieldMs);
       return;
     }
     const sync = gl.fenceSync(gl.SYNC_GPU_COMMANDS_COMPLETE, 0);
@@ -3775,13 +3928,144 @@ export class RacingEngine {
       }
       const state = sync && gl.getSyncParameter(sync, gl.SYNC_STATUS);
       if (state === gl.UNSIGNALED) {
-        this.frameId = window.setTimeout(poll, 5);
+        this.frameId = window.setTimeout(poll, 10);
       } else {
         if (sync) gl.deleteSync(sync);
-        this.frameId = window.setTimeout(cb, 80);
+        this.frameId = window.setTimeout(cb, yieldMs);
       }
     };
-    this.frameId = window.setTimeout(poll, 5);
+    this.frameId = window.setTimeout(poll, 10);
+  }
+
+  private writeProfileSnapshot(): void {
+    if (typeof window === 'undefined') return;
+    const useComposerNow = Boolean(
+      this.composer && (this.bloomPass?.enabled || this.radialBlurPass?.enabled),
+    );
+    let shadowCasters = 0;
+    this.carRigs.forEach((rig) => {
+      if (!rig.root.visible) return;
+      rig.root.traverse((obj) => {
+        if ((obj as THREE.Mesh).isMesh && obj.visible && obj.castShadow) {
+          shadowCasters++;
+        }
+      });
+    });
+    let circuitShadowCasters = 0;
+    const activeWorldGroup = this.getActiveGlbCircuitWorld()?.group;
+    if (activeWorldGroup) {
+      activeWorldGroup.traverse((obj) => {
+        if ((obj as THREE.Mesh).isMesh && obj.visible && obj.castShadow) {
+          circuitShadowCasters++;
+        }
+      });
+    }
+    const pProf = this.getPlayer();
+    const activeCircuitReady = Boolean(
+      !this.isGlbCircuitMode() || this.getActiveGlbCircuitWorld()?.isReady(),
+    );
+    const playerModelReady = Boolean(
+      this.glbRigCache.has(getCarSpecById(this.selectedCarId).modelKey),
+    );
+    const allGridModelsReady =
+      this.vehicles.length > 0 &&
+      this.vehicles.every((v) => this.glbRigCache.has(v.spec.modelKey));
+    const profile = {
+      fps: this.currentFps,
+      frameMs: Math.round(this.lastFrameMs * 100) / 100,
+      simMs: Math.round(this.lastSimMs * 100) / 100,
+      renderCpuMs: Math.round(this.lastRenderCpuMs * 100) / 100,
+      drawCalls: this.renderer.info.render.calls,
+      triangles: this.renderer.info.render.triangles,
+      textures: this.renderer.info.memory.textures,
+      geometries: this.renderer.info.memory.geometries,
+      programs: this.renderer.info.programs?.length ?? 0,
+      useComposer: useComposerNow,
+      bloomEnabled: Boolean(this.bloomPass?.enabled),
+      radialBlurEnabled: Boolean(this.radialBlurPass?.enabled),
+      shadowEnabled: this.sunLight.castShadow,
+      shadowMapSize: this.sunLight.shadow.mapSize.width,
+      shadowCasters,
+      circuitShadowCasters,
+      canvasW: this.renderer.domElement.width,
+      canvasH: this.renderer.domElement.height,
+      dpr: Math.round(this.appliedPixelRatio * 100) / 100,
+      webglRenderer: this.webglRendererLabel,
+      carId: this.selectedCarId,
+      cameraMode: this.cameraMode,
+      timeOfDay: this.timeOfDay,
+      speedKmh: pProf ? Math.round(pProf.speedKmh * 10) / 10 : 0,
+      gear: pProf?.gear ?? 1,
+      rpm: pProf ? Math.round(pProf.rpm) : 0,
+      surface: pProf?.surface ?? 'asphalt',
+      bodyPitchDeg: pProf ? Math.round(((pProf.bodyPitchRad * 180) / Math.PI) * 100) / 100 : 0,
+      bodyRollDeg: pProf ? Math.round(((pProf.bodyRollRad * 180) / Math.PI) * 100) / 100 : 0,
+      chassisCompressionMm: pProf ? Math.round(pProf.chassisCompressionM * 10000) / 10 : 0,
+      absActive: Boolean(pProf?.absActive),
+      tcsActive: Boolean(pProf?.tcsActive),
+      captureFrozen: this.captureFrozen,
+      activeCircuitReady,
+      playerModelReady,
+      allGridModelsReady,
+      demoActionDone: this.demoAction === null || this.demoActionDone,
+    };
+    (window as unknown as Record<string, unknown>).__APEX_PROFILE__ = profile;
+    if (typeof document !== 'undefined' && document.body) {
+      document.body.setAttribute('data-apex-profile', JSON.stringify(profile));
+    }
+  }
+
+  private runDemoActionIfReady(): boolean {
+    if (!this.demoAction || this.demoActionDone || this.phase !== 'playing') return false;
+    const circuitReady = !this.isGlbCircuitMode() || Boolean(this.getActiveGlbCircuitWorld()?.isReady());
+    const playerReady = this.glbRigCache.has(getCarSpecById(this.selectedCarId).modelKey);
+    if (!circuitReady || !playerReady) return false;
+    // Wait until rival GLBs load or preload settles (never deadlock if a rival fetch fails)
+    const allReady = this.vehicles.every((v) => this.glbRigCache.has(v.spec.modelKey));
+    if (!allReady && !this.activePreloadSettled) return false;
+
+    const action = this.demoAction;
+    const accelSteps = action === 'corner' ? Math.round(3.0 / FIXED_DT) : Math.round(3.2 / FIXED_DT);
+    const tailSteps =
+      action === 'brake'
+        ? Math.round(0.50 / FIXED_DT)
+        : action === 'corner'
+          ? Math.round(0.45 / FIXED_DT)
+          : 0;
+
+    this.physicsAccumulator = 0;
+    this.demoControlOverride = { throttle: 1, brake: 0, steer: 0, handbrake: false };
+    for (let i = 0; i < accelSteps; i++) {
+      this.stepSimulation(FIXED_DT);
+      if (i % 4 === 0) {
+        this.interpolateVehicleMeshes(1, FIXED_DT * 4);
+        this.updateCamera(FIXED_DT * 4);
+        this.effects.update(FIXED_DT * 4);
+      }
+    }
+    if (action === 'brake') {
+      this.demoControlOverride = { throttle: 0, brake: 1, steer: 0.25, handbrake: false };
+    } else if (action === 'corner') {
+      this.demoControlOverride = { throttle: 0.70, brake: 0, steer: 0.65, handbrake: false };
+    }
+    for (let i = 0; i < tailSteps; i++) {
+      this.stepSimulation(FIXED_DT);
+      if (i % 2 === 0 || i === tailSteps - 1) {
+        this.interpolateVehicleMeshes(1, FIXED_DT * 2);
+        this.updateCamera(FIXED_DT * 2);
+        this.effects.update(FIXED_DT * 2);
+      }
+    }
+    this.interpolateVehicleMeshes(1, FIXED_DT);
+    this.updateCamera(FIXED_DT);
+    this.emitTelemetry(true);
+    this.demoControlOverride = null;
+    this.demoActionDone = true;
+    if (this.autoFreezeAfterDemo) {
+      this.captureFrozen = true;
+    }
+    this.captureNeedsSingleRender = true;
+    return true;
   }
 
   private tick = (): void => {
@@ -3789,63 +4073,39 @@ export class RacingEngine {
 
     const now = performance.now();
     const tTickStart = now;
+
+    // When capture-frozen (KeyK), keep the last full-graphics frame visible and Chromium completely idle
+    if (this.captureFrozen && !this.captureNeedsSingleRender) {
+      this.writeProfileSnapshot();
+      this.frameId = window.setTimeout(this.tick, 200);
+      return;
+    }
+
+    const didDemoAction = this.runDemoActionIfReady();
+    const frozenSingleFrame = this.captureFrozen && this.captureNeedsSingleRender && !didDemoAction;
+    if (frozenSingleFrame) {
+      this.captureNeedsSingleRender = false;
+    }
+
     const rawDt = (now - this.lastTimestamp) / 1000;
     this.lastTimestamp = now;
-    this.lastFrameMs = rawDt * 1000;
-    this.fpsFrameCount++;
-    if (this.fpsWindowStartMs === 0) {
-      this.fpsWindowStartMs = now;
-    } else if (now - this.fpsWindowStartMs >= 250) {
-      this.currentFps = Math.round((this.fpsFrameCount * 1000) / (now - this.fpsWindowStartMs));
-      this.fpsFrameCount = 0;
-      this.fpsWindowStartMs = now;
-      if (typeof window !== 'undefined') {
-        const useComposerNow = Boolean(
-          this.composer && (this.bloomPass?.enabled || this.radialBlurPass?.enabled),
-        );
-        let shadowCasters = 0;
-        this.carRigs.forEach((rig) => {
-          if (!rig.root.visible) return;
-          rig.root.traverse((obj) => {
-            if ((obj as THREE.Mesh).isMesh && obj.visible && obj.castShadow) {
-              shadowCasters++;
-            }
-          });
-        });
-        const profile = {
-          fps: this.currentFps,
-          frameMs: Math.round(this.lastFrameMs * 100) / 100,
-          simMs: Math.round(this.lastSimMs * 100) / 100,
-          renderCpuMs: Math.round(this.lastRenderCpuMs * 100) / 100,
-          drawCalls: this.renderer.info.render.calls,
-          triangles: this.renderer.info.render.triangles,
-          textures: this.renderer.info.memory.textures,
-          geometries: this.renderer.info.memory.geometries,
-          programs: this.renderer.info.programs?.length ?? 0,
-          useComposer: useComposerNow,
-          bloomEnabled: Boolean(this.bloomPass?.enabled),
-          radialBlurEnabled: Boolean(this.radialBlurPass?.enabled),
-          shadowEnabled: this.sunLight.castShadow,
-          shadowMapSize: this.sunLight.shadow.mapSize.width,
-          shadowCasters,
-          canvasW: this.renderer.domElement.width,
-          canvasH: this.renderer.domElement.height,
-          dpr: Math.round(this.appliedPixelRatio * 100) / 100,
-          carId: this.selectedCarId,
-          cameraMode: this.cameraMode,
-          timeOfDay: this.timeOfDay,
-        };
-        (window as unknown as Record<string, unknown>).__APEX_PROFILE__ = profile;
-        if (typeof document !== 'undefined' && document.body) {
-          document.body.setAttribute('data-apex-profile', JSON.stringify(profile));
-        }
+    if (!frozenSingleFrame) {
+      this.lastFrameMs = rawDt * 1000;
+      this.fpsFrameCount++;
+      if (this.fpsWindowStartMs === 0) {
+        this.fpsWindowStartMs = now;
+      } else if (didDemoAction || now - this.fpsWindowStartMs >= 250) {
+        this.currentFps = Math.round((this.fpsFrameCount * 1000) / Math.max(1, now - this.fpsWindowStartMs));
+        this.fpsFrameCount = 0;
+        this.fpsWindowStartMs = now;
+        this.writeProfileSnapshot();
       }
     }
-    const dt = Math.min(Math.max(rawDt, 0.001), MAX_FRAME_DT);
+    const dt = frozenSingleFrame || didDemoAction ? 0 : Math.min(Math.max(rawDt, 0.001), MAX_FRAME_DT);
 
     // Zero-GPU idle on Step 1 Track Select (2D SVG carousel handles all visuals)
     if (this.phase === 'title' && this.titleMenuStep === 'track') {
-      if (this.isSoftwareGl) {
+      if (this.isActualSoftwareGl) {
         this.frameId = window.setTimeout(this.tick, 80);
       } else {
         this.frameId = requestAnimationFrame(this.tick);
@@ -3855,7 +4115,7 @@ export class RacingEngine {
 
     // Strict loop ordering:
     // 1) Fixed-timestep physics steps (including AI cool-down lap after race finish!)
-    if (this.phase === 'playing' || this.phase === 'gameover') {
+    if (!frozenSingleFrame && !didDemoAction && (this.phase === 'playing' || this.phase === 'gameover')) {
       this.stepSimulation(dt);
     }
 
@@ -3894,10 +4154,16 @@ export class RacingEngine {
     }
 
     // 3) Update camera strictly from the final interpolated mesh pose, then render
-    this.updateCamera(dt);
-    this.updateRadialMotionBlur(dt);
+    this.updateCamera(dt || 0.016);
+    this.updateRadialMotionBlur(dt || 0.016);
     this.skyDome.mesh.position.copy(this.camera.position);
-    this.effects.update(dt);
+    if (!frozenSingleFrame) {
+      this.skyElapsedSec += dt || 0.016;
+      if (this.skyDome.material.uniforms.uTime) {
+        this.skyDome.material.uniforms.uTime.value = this.skyElapsedSec;
+      }
+      this.effects.update(dt);
+    }
     const useComposer = Boolean(
       this.composer && (this.bloomPass?.enabled || this.radialBlurPass?.enabled),
     );
@@ -3910,8 +4176,11 @@ export class RacingEngine {
       this.renderer.render(this.scene, this.camera);
     }
     this.lastRenderCpuMs = performance.now() - tRenderStart;
+    if (frozenSingleFrame) {
+      this.writeProfileSnapshot();
+    }
 
-    if (this.isSoftwareGl) {
+    if (this.isActualSoftwareGl) {
       this.afterDraw(this.tick);
     } else {
       this.frameId = requestAnimationFrame(this.tick);
@@ -4142,20 +4411,23 @@ export class RacingEngine {
         const isRear = wm.idx >= 2;
         const wx = v.x + sinH * wm.zOff + rx * wm.side * halfT;
         const wz = v.z + cosH * wm.zOff + rz * wm.side * halfT;
+        const wheelY = Number.isFinite(v.wheelGroundY[wm.idx]) ? v.wheelGroundY[wm.idx] : v.y;
+        const wSurf = v.wheelSurfaces[wm.idx] ?? v.surface;
+        const wheelOffroad = wSurf === 'gravel' || wSurf === 'grass';
 
         const ribbonActive =
-          v.surface === 'asphalt' &&
+          wSurf === 'asphalt' &&
           v.speedMs > 4 &&
-          (skidding || (isRear && (driftActive || hardBrake)));
+          (skidding || (isRear && (driftActive || hardBrake)) || (!isRear && v.absActive && hardBrake));
         const skidStrength = Math.max(
           v.tireSlipIntensity,
           driftActive ? Math.min(1, Math.abs(v.driftAngleDeg) / 28) : 0,
-          hardBrake ? 0.65 : 0,
+          hardBrake ? (isRear ? 0.72 : 0.62) : 0,
         );
         this.effects.stampSkidRibbon(
           `${v.id}-${wm.idx}`,
           wx,
-          v.y,
+          wheelY,
           wz,
           travelAngle,
           isRear ? 0.30 : 0.25,
@@ -4166,23 +4438,49 @@ export class RacingEngine {
         if (emitSmokeNow && v.speedMs > 5) {
           const strongDriftOrSpin =
             isRear && (Math.abs(v.driftAngleDeg) > 10 || v.tireSlipIntensity > 0.45);
-          if (strongDriftOrSpin || (offroad && isRear && v.speedMs > 10)) {
+          const frontBrakeSmoke =
+            !isRear && (v.absActive || skidding) && v.brakeApplied > 0.65 && v.speedKmh > 45;
+          if (strongDriftOrSpin || frontBrakeSmoke || (wheelOffroad && v.speedMs > 9)) {
             const dustColor =
-              v.surface === 'gravel'
+              wSurf === 'gravel'
                 ? 0x6f675b
-                : v.surface === 'grass'
+                : wSurf === 'grass'
                   ? 0x5d5b4e
                   : 0xd8dde6;
             this.effects.emitSmoke(
               wx,
-              v.y + 0.20,
+              wheelY + 0.18,
               wz,
               -v.vx * 0.14 + (Math.random() - 0.5) * 0.9,
-              0.48 + Math.random() * 0.38,
+              0.46 + Math.random() * 0.38,
               -v.vz * 0.14 + (Math.random() - 0.5) * 0.9,
               dustColor,
             );
           }
+        }
+      }
+
+      // Subtle exhaust heat shimmer for player combustion cars at high RPM & throttle
+      if (
+        emitSmokeNow &&
+        v.isPlayer &&
+        v.spec.modelKey !== 'porsche' &&
+        v.rpm > v.spec.redlineRpm * 0.65 &&
+        v.throttleApplied > 0.45
+      ) {
+        const exhausts = CAR_CONFIGS[v.spec.modelKey].exhaustOffsets;
+        if (exhausts.length > 0) {
+          const [ex, ey, ez] = exhausts[Math.floor(Math.random() * exhausts.length)];
+          const sx = v.x + sinH * ez + rx * (-ex);
+          const sz = v.z + cosH * ez + rz * (-ex);
+          this.effects.emitHeatShimmer(
+            sx,
+            v.y + ey,
+            sz,
+            v.vx * 0.25 + (Math.random() - 0.5) * 0.35,
+            0.35,
+            v.vz * 0.25 + (Math.random() - 0.5) * 0.35,
+          );
         }
       }
 
@@ -4357,18 +4655,26 @@ export class RacingEngine {
             player.surface === 'gravel' ? Math.min(1, player.speedMs / 25) : 0,
           )
         : 0;
+    const anyGravel = player.surface === 'gravel' || player.wheelSurfaces.includes('gravel');
+    const anyGrass = player.surface === 'grass' || player.wheelSurfaces.includes('grass');
+    const anyCurb = player.surface === 'curb' || player.wheelSurfaces.includes('curb');
     this.audio.updateContinuous(
       player.rpm,
       player.spec.maxRpm,
       player.throttleApplied,
       tireSlipAudio,
-      player.surface === 'gravel' || player.surface === 'grass',
+      anyGravel,
       player.speedKmh,
-      player.surface === 'curb',
+      anyCurb,
       player.spec.bodyStyle,
       player.spec.modelKey,
       player.slipstreamFactor,
       this.cameraMode,
+      anyGrass,
+      player.shiftTorqueCutTimer > 0,
+      player.downshiftBlipTimer > 0,
+      player.absActive,
+      player.brakeApplied,
     );
 
     // 7. Emit throttled HUD telemetry (~24 Hz; forced immediately on lap/race events)
