@@ -49,10 +49,10 @@ export const PLAYER_PAINTS: readonly PlayerPaintPreset[] = [
     swatch: '#c80e1c',
     paintHex: 0xc80e1c,
     metalness: 0.24,
-    roughness: 0.20,
+    roughness: 0.18,
     clearcoat: 1.0,
-    clearcoatRoughness: 0.10,
-    envMapIntensity: 0.94,
+    clearcoatRoughness: 0.05,
+    envMapIntensity: 1.12,
     lumRef: 168,
   },
   {
@@ -61,10 +61,10 @@ export const PLAYER_PAINTS: readonly PlayerPaintPreset[] = [
     swatch: '#eab308',
     paintHex: 0xebb40c,
     metalness: 0.20,
-    roughness: 0.21,
+    roughness: 0.19,
     clearcoat: 1.0,
-    clearcoatRoughness: 0.10,
-    envMapIntensity: 0.90,
+    clearcoatRoughness: 0.055,
+    envMapIntensity: 1.04,
     lumRef: 168,
   },
   {
@@ -73,10 +73,10 @@ export const PLAYER_PAINTS: readonly PlayerPaintPreset[] = [
     swatch: '#f97316',
     paintHex: 0xf46812,
     metalness: 0.28,
-    roughness: 0.19,
+    roughness: 0.17,
     clearcoat: 1.0,
-    clearcoatRoughness: 0.10,
-    envMapIntensity: 0.96,
+    clearcoatRoughness: 0.05,
+    envMapIntensity: 1.10,
     lumRef: 168,
   },
   {
@@ -85,10 +85,10 @@ export const PLAYER_PAINTS: readonly PlayerPaintPreset[] = [
     swatch: '#65d41b',
     paintHex: 0x62cf18,
     metalness: 0.26,
-    roughness: 0.19,
+    roughness: 0.17,
     clearcoat: 1.0,
-    clearcoatRoughness: 0.10,
-    envMapIntensity: 0.96,
+    clearcoatRoughness: 0.05,
+    envMapIntensity: 1.10,
     lumRef: 168,
   },
   {
@@ -97,10 +97,10 @@ export const PLAYER_PAINTS: readonly PlayerPaintPreset[] = [
     swatch: '#0f5c3a',
     paintHex: 0x0f5c3a,
     metalness: 0.30,
-    roughness: 0.19,
+    roughness: 0.17,
     clearcoat: 1.0,
-    clearcoatRoughness: 0.10,
-    envMapIntensity: 0.96,
+    clearcoatRoughness: 0.048,
+    envMapIntensity: 1.14,
     lumRef: 166,
   },
   {
@@ -109,10 +109,10 @@ export const PLAYER_PAINTS: readonly PlayerPaintPreset[] = [
     swatch: '#0d9488',
     paintHex: 0x0d9488,
     metalness: 0.36,
-    roughness: 0.18,
+    roughness: 0.16,
     clearcoat: 1.0,
-    clearcoatRoughness: 0.10,
-    envMapIntensity: 1.00,
+    clearcoatRoughness: 0.048,
+    envMapIntensity: 1.15,
     lumRef: 166,
   },
   {
@@ -121,10 +121,10 @@ export const PLAYER_PAINTS: readonly PlayerPaintPreset[] = [
     swatch: '#0ea5e9',
     paintHex: 0x0ea5e9,
     metalness: 0.32,
-    roughness: 0.18,
+    roughness: 0.16,
     clearcoat: 1.0,
-    clearcoatRoughness: 0.10,
-    envMapIntensity: 0.98,
+    clearcoatRoughness: 0.05,
+    envMapIntensity: 1.12,
     lumRef: 166,
   },
   {
@@ -133,10 +133,10 @@ export const PLAYER_PAINTS: readonly PlayerPaintPreset[] = [
     swatch: '#1456c4',
     paintHex: 0x1556c6,
     metalness: 0.34,
-    roughness: 0.19,
+    roughness: 0.17,
     clearcoat: 1.0,
-    clearcoatRoughness: 0.10,
-    envMapIntensity: 0.98,
+    clearcoatRoughness: 0.048,
+    envMapIntensity: 1.15,
     lumRef: 166,
   },
   {
@@ -145,10 +145,10 @@ export const PLAYER_PAINTS: readonly PlayerPaintPreset[] = [
     swatch: '#6d28d9',
     paintHex: 0x6b28d4,
     metalness: 0.38,
-    roughness: 0.17,
+    roughness: 0.15,
     clearcoat: 1.0,
-    clearcoatRoughness: 0.09,
-    envMapIntensity: 1.02,
+    clearcoatRoughness: 0.042,
+    envMapIntensity: 1.18,
     lumRef: 166,
   },
   {
@@ -157,10 +157,10 @@ export const PLAYER_PAINTS: readonly PlayerPaintPreset[] = [
     swatch: '#be185d',
     paintHex: 0xbc185c,
     metalness: 0.30,
-    roughness: 0.19,
+    roughness: 0.17,
     clearcoat: 1.0,
-    clearcoatRoughness: 0.10,
-    envMapIntensity: 0.96,
+    clearcoatRoughness: 0.05,
+    envMapIntensity: 1.12,
     lumRef: 168,
   },
   {
@@ -169,10 +169,10 @@ export const PLAYER_PAINTS: readonly PlayerPaintPreset[] = [
     swatch: '#ca8a04',
     paintHex: 0xc9921c,
     metalness: 0.48,
-    roughness: 0.21,
+    roughness: 0.19,
     clearcoat: 1.0,
-    clearcoatRoughness: 0.10,
-    envMapIntensity: 1.02,
+    clearcoatRoughness: 0.05,
+    envMapIntensity: 1.16,
     lumRef: 168,
   },
   {
@@ -181,10 +181,10 @@ export const PLAYER_PAINTS: readonly PlayerPaintPreset[] = [
     swatch: '#f2f5fa',
     paintHex: 0xf2f5fa,
     metalness: 0.16,
-    roughness: 0.22,
+    roughness: 0.20,
     clearcoat: 1.0,
-    clearcoatRoughness: 0.11,
-    envMapIntensity: 0.90,
+    clearcoatRoughness: 0.06,
+    envMapIntensity: 0.98,
     lumRef: 158,
   },
   {
@@ -193,10 +193,10 @@ export const PLAYER_PAINTS: readonly PlayerPaintPreset[] = [
     swatch: '#5b6472',
     paintHex: 0x5c6574,
     metalness: 0.42,
-    roughness: 0.20,
+    roughness: 0.18,
     clearcoat: 1.0,
-    clearcoatRoughness: 0.10,
-    envMapIntensity: 0.98,
+    clearcoatRoughness: 0.048,
+    envMapIntensity: 1.16,
     lumRef: 166,
   },
   {
@@ -205,10 +205,10 @@ export const PLAYER_PAINTS: readonly PlayerPaintPreset[] = [
     swatch: '#1c202a',
     paintHex: 0x202530,
     metalness: 0.36,
-    roughness: 0.17,
+    roughness: 0.15,
     clearcoat: 1.0,
-    clearcoatRoughness: 0.09,
-    envMapIntensity: 1.02,
+    clearcoatRoughness: 0.04,
+    envMapIntensity: 1.18,
     lumRef: 168,
   },
   {
@@ -216,14 +216,18 @@ export const PLAYER_PAINTS: readonly PlayerPaintPreset[] = [
     label: 'Original',
     swatch: '#94a3b8',
     paintHex: null,
-    metalness: 0.22,
-    roughness: 0.24,
+    metalness: 0.24,
+    roughness: 0.20,
     clearcoat: 1.0,
-    clearcoatRoughness: 0.11,
-    envMapIntensity: 0.88,
+    clearcoatRoughness: 0.055,
+    envMapIntensity: 1.08,
     lumRef: 168,
   },
 ];
+
+// AgX-stable deep crimson brake/tail spectrum (zero green channel prevents salmon-orange clipping under AgX)
+const GT7_BRAKE_ALBEDO_HEX = 0x3b0004;
+const GT7_BRAKE_EMISSIVE_HEX = 0xd80006;
 
 export interface LiveryRecolorOptions {
   hex: number;
@@ -311,6 +315,7 @@ export interface CarModelConfig {
   /** Optional explicit material lists (exact case-insensitive match). */
   hiddenMaterials?: string[];
   paintMaterials?: string[];
+  carbonMaterials?: string[];
   glassMaterials?: string[];
   tireMaterials?: string[];
   metalMaterials?: string[];
@@ -371,10 +376,11 @@ export interface CarModelConfig {
 }
 
 const SUPRA_AERO_TRIM_OVERRIDE: MaterialOverride = {
-  metalness: 0.12,
-  roughness: 0.48,
-  clearcoat: 0.15,
-  envMapIntensity: 0.60,
+  metalness: 0.14,
+  roughness: 0.34,
+  clearcoat: 0.60,
+  clearcoatRoughness: 0.18,
+  envMapIntensity: 0.90,
 };
 
 export const CAR_CONFIGS: Record<CarModelKey, CarModelConfig> = {
@@ -389,14 +395,16 @@ export const CAR_CONFIGS: Record<CarModelKey, CarModelConfig> = {
     livePaintMaterials: ['mat_220'],
     recolorOpts: { lumMin: 74, lumMax: 222, satMax: 0.24 },
     paintFinishScale: {
-      clearcoatScale: 0.52,
-      clearcoatRoughnessMin: 0.24,
-      envMapScale: 0.56,
-      roughnessMin: 0.26,
+      clearcoatScale: 1.0,
+      clearcoatRoughnessMin: 0.045,
+      envMapScale: 1.0,
+      roughnessMin: 0.17,
+      specularIntensity: 0.92,
     },
     hiddenMaterials: ['mat_36', 'mat_57'],
     // ONLY mat_220 is actual painted body/wing livery (VISTA AF Corse #54)
     paintMaterials: ['mat_220'],
+    carbonMaterials: ['mat_218', 'mat_219', 'mat_227', 'mat_236'],
     glassMaterials: ['Window'],
     tireMaterials: ['mat_235'],
     metalMaterials: ['mat_75', 'mat_232'],
@@ -417,15 +425,15 @@ export const CAR_CONFIGS: Record<CarModelKey, CarModelConfig> = {
         clearcoat: 0.0,
         envMapIntensity: 0.45,
       },
-      // Shadow & HDR brake light override for crisp realistic ground contact & bloom (>1.25)
+      // Shadow & HDR brake light override for AgX-stable deep crimson bloom
       mat_50: {
-        color: 0xff2228,
-        emissive: 0xff1620,
-        emissiveIntensity: 1.55,
+        color: GT7_BRAKE_ALBEDO_HEX,
+        emissive: GT7_BRAKE_EMISSIVE_HEX,
+        emissiveIntensity: 1.65,
         metalness: 0.0,
-        roughness: 0.14,
+        roughness: 0.12,
         clearcoat: 1.0,
-        clearcoatRoughness: 0.04,
+        clearcoatRoughness: 0.03,
       },
       // Headlight LEDs (glTF marks alpha=BLEND with opacity=0.998 — force opaque solid)
       AR3DMat_PBR_Light_Cool_White: {
@@ -519,11 +527,11 @@ export const CAR_CONFIGS: Record<CarModelKey, CarModelConfig> = {
     livePaintMaterials: ['carpaint_base', 'carpaint'],
     recolorOpts: { lumMin: 72, lumMax: 218, satMax: 0.22 },
     paintFinishScale: {
-      clearcoatScale: 0.34,
-      clearcoatRoughnessMin: 0.18,
-      envMapScale: 0.36,
-      roughnessMin: 0.30,
-      specularIntensity: 0.26,
+      clearcoatScale: 0.94,
+      clearcoatRoughnessMin: 0.055,
+      envMapScale: 0.92,
+      roughnessMin: 0.19,
+      specularIntensity: 0.86,
     },
     paintMaterials: ['carpaint_base', 'carpaint', 'yellow', 'blue'],
     glassMaterials: ['windowglass', 'clearglass', 'darkglass'],
@@ -535,38 +543,38 @@ export const CAR_CONFIGS: Record<CarModelKey, CarModelConfig> = {
       carpaint_base: {
         color: 0xffffff,
         metalness: 0.24,
-        roughness: 0.30,
-        clearcoat: 0.34,
-        clearcoatRoughness: 0.18,
-        envMapIntensity: 0.36,
+        roughness: 0.19,
+        clearcoat: 1.0,
+        clearcoatRoughness: 0.055,
+        envMapIntensity: 1.04,
       },
       carpaint: {
         color: 0xf0b600,
         metalness: 0.24,
-        roughness: 0.30,
-        clearcoat: 0.34,
-        clearcoatRoughness: 0.18,
-        envMapIntensity: 0.36,
+        roughness: 0.19,
+        clearcoat: 1.0,
+        clearcoatRoughness: 0.055,
+        envMapIntensity: 1.04,
       },
       yellow: {
         metalness: 0.25,
-        roughness: 0.30,
-        clearcoat: 0.34,
-        clearcoatRoughness: 0.18,
-        envMapIntensity: 0.36,
+        roughness: 0.19,
+        clearcoat: 1.0,
+        clearcoatRoughness: 0.055,
+        envMapIntensity: 1.04,
       },
       blue: {
         metalness: 0.25,
-        roughness: 0.30,
-        clearcoat: 0.34,
-        clearcoatRoughness: 0.18,
-        envMapIntensity: 0.36,
+        roughness: 0.19,
+        clearcoat: 1.0,
+        clearcoatRoughness: 0.055,
+        envMapIntensity: 1.04,
       },
       chrome: {
-        metalness: 0.88,
-        roughness: 0.24,
+        metalness: 0.92,
+        roughness: 0.16,
         clearcoat: 0.0,
-        envMapIntensity: 0.65,
+        envMapIntensity: 1.45,
       },
       black: {
         color: 0x181818,
@@ -582,13 +590,13 @@ export const CAR_CONFIGS: Record<CarModelKey, CarModelConfig> = {
         envMapIntensity: 0.35,
       },
       redglass: {
-        color: 0xcc1018,
-        emissive: 0xff1620,
-        emissiveIntensity: 1.45,
+        color: GT7_BRAKE_ALBEDO_HEX,
+        emissive: GT7_BRAKE_EMISSIVE_HEX,
+        emissiveIntensity: 1.55,
         metalness: 0.0,
-        roughness: 0.14,
+        roughness: 0.12,
         clearcoat: 1.0,
-        clearcoatRoughness: 0.04,
+        clearcoatRoughness: 0.03,
         transparent: false,
         opacity: 1.0,
         depthWrite: true,
@@ -644,11 +652,11 @@ export const CAR_CONFIGS: Record<CarModelKey, CarModelConfig> = {
     livePaintMaterials: ['01_-_Default'],
     recolorOpts: { lumMin: 78, lumMax: 218, satMax: 0.22 },
     paintFinishScale: {
-      clearcoatScale: 0.36,
-      clearcoatRoughnessMin: 0.18,
-      envMapScale: 0.38,
-      roughnessMin: 0.29,
-      specularIntensity: 0.30,
+      clearcoatScale: 0.94,
+      clearcoatRoughnessMin: 0.055,
+      envMapScale: 0.92,
+      roughnessMin: 0.19,
+      specularIntensity: 0.86,
     },
     tireMaterials: ['19_-_Default'],
     glassMaterials: ['windows_int', '06_-_Default'],
@@ -658,19 +666,19 @@ export const CAR_CONFIGS: Record<CarModelKey, CarModelConfig> = {
     materialOverrides: {
       '01_-_Default': {
         color: 0xffffff,
-        metalness: 0.16,
-        roughness: 0.29,
-        clearcoat: 0.36,
-        clearcoatRoughness: 0.18,
-        envMapIntensity: 0.38,
+        metalness: 0.18,
+        roughness: 0.19,
+        clearcoat: 1.0,
+        clearcoatRoughness: 0.055,
+        envMapIntensity: 1.02,
       },
       '03_-_Default': {
         color: 0x242832,
-        metalness: 0.14,
-        roughness: 0.36,
-        clearcoat: 0.35,
+        metalness: 0.16,
+        roughness: 0.32,
+        clearcoat: 0.64,
         clearcoatRoughness: 0.18,
-        envMapIntensity: 0.70,
+        envMapIntensity: 0.92,
       },
       '04_-_Default': SUPRA_AERO_TRIM_OVERRIDE,
       '05_-_Default': SUPRA_AERO_TRIM_OVERRIDE,
@@ -741,15 +749,16 @@ export const CAR_CONFIGS: Record<CarModelKey, CarModelConfig> = {
     livePaintMaterials: ['EXT_BODY', 'Ex_B_normal'],
     // Tailored liquid-metallic hypercar finish (glossier than Ferrari's racing wrap, without harsh white clipping)
     paintFinishScale: {
-      clearcoatScale: 0.48,
-      clearcoatRoughnessMin: 0.24,
-      envMapScale: 0.54,
-      roughnessMin: 0.28,
-      specularIntensity: 0.50,
+      clearcoatScale: 1.0,
+      clearcoatRoughnessMin: 0.045,
+      envMapScale: 1.0,
+      roughnessMin: 0.17,
+      specularIntensity: 0.92,
       stripRoughnessMap: true,
     },
     hiddenMaterials: ['INT_GLASS'],
     paintMaterials: ['EXT_BODY', 'Ex_B_normal'],
+    carbonMaterials: ['EXT_CARBON', 'EXT_OTHER_CARBON'],
     glassMaterials: ['EXT_GLASS', 'NAV_GLASS', 'EXT_WHEEL_GLASS'],
     tireMaterials: ['EXT_Tyre'],
     metalMaterials: ['RIM_BLACK', 'EXT_RIM_GREY', 'material', 'brake_5', 'brake_4', 'caliper_metal_cu', 'INT_CHROME', 'MIRROR'],
@@ -764,28 +773,30 @@ export const CAR_CONFIGS: Record<CarModelKey, CarModelConfig> = {
       EXT_BODY: {
         color: 0x0f6ee6,
         metalness: 0.34,
-        roughness: 0.28,
-        clearcoat: 0.48,
-        clearcoatRoughness: 0.24,
-        envMapIntensity: 0.54,
+        roughness: 0.17,
+        clearcoat: 1.0,
+        clearcoatRoughness: 0.045,
+        envMapIntensity: 1.14,
       },
       Ex_B_normal: {
         color: 0x0f6ee6,
         metalness: 0.34,
-        roughness: 0.28,
-        clearcoat: 0.48,
-        clearcoatRoughness: 0.24,
-        envMapIntensity: 0.54,
+        roughness: 0.17,
+        clearcoat: 1.0,
+        clearcoatRoughness: 0.045,
+        envMapIntensity: 1.14,
       },
       EXT_CARBON: {
-        clearcoat: 0.14,
-        roughness: 0.46,
-        envMapIntensity: 0.52,
+        clearcoat: 0.64,
+        clearcoatRoughness: 0.18,
+        roughness: 0.34,
+        envMapIntensity: 0.92,
       },
       EXT_OTHER_CARBON: {
-        clearcoat: 0.14,
-        roughness: 0.46,
-        envMapIntensity: 0.52,
+        clearcoat: 0.64,
+        clearcoatRoughness: 0.18,
+        roughness: 0.34,
+        envMapIntensity: 0.92,
       },
     },
     skipShadowMaterials: ['INT_PLASTIC', 'INT_BROWN_ALCNT', 'INT_CARBON', 'INT_PLASTIC_GLOSS', 'INT_SATIN', 'SEAT_PORSCHE', 'STEER_WHITE_ALCNT'],
@@ -846,14 +857,15 @@ export const CAR_CONFIGS: Record<CarModelKey, CarModelConfig> = {
     defaultPaintId: 'silver',
     livePaintMaterials: ['EXT_Carpaint_Inst'],
     paintFinishScale: {
-      clearcoatScale: 0.52,
-      clearcoatRoughnessMin: 0.23,
-      envMapScale: 0.56,
-      roughnessMin: 0.25,
-      specularIntensity: 0.58,
+      clearcoatScale: 1.0,
+      clearcoatRoughnessMin: 0.048,
+      envMapScale: 1.0,
+      roughnessMin: 0.18,
+      specularIntensity: 0.90,
     },
     hiddenMaterials: ['EXT_RIM_BLUR', 'EXT_RIM_BLUR_0', 'EXT_RIM_BLUR_1', 'EXT_RIM_BLUR_2'],
     paintMaterials: ['EXT_Carpaint_Inst'],
+    carbonMaterials: ['CHASSIS_KEVLAR'],
     glassMaterials: [
       'EXT_Windows', 'EXT_Windows_0', 'INT_Windows', 'INT_Windshield', 'INT_Glass',
       'EXT_Glass_Emissive_Front', 'EXT_Glass_Emissive_Rear',
@@ -868,34 +880,34 @@ export const CAR_CONFIGS: Record<CarModelKey, CarModelConfig> = {
     materialOverrides: {
       EXT_Carpaint_Inst: {
         color: 0xffffff,
-        metalness: 0.22,
-        roughness: 0.25,
-        clearcoat: 0.52,
-        clearcoatRoughness: 0.23,
-        envMapIntensity: 0.56,
+        metalness: 0.24,
+        roughness: 0.18,
+        clearcoat: 1.0,
+        clearcoatRoughness: 0.048,
+        envMapIntensity: 1.10,
       },
       EXT_Emissive_Light_Rear: {
-        color: 0xff2228,
-        emissive: 0xff1620,
-        emissiveIntensity: 1.55,
+        color: GT7_BRAKE_ALBEDO_HEX,
+        emissive: GT7_BRAKE_EMISSIVE_HEX,
+        emissiveIntensity: 1.65,
         metalness: 0.0,
-        roughness: 0.14,
+        roughness: 0.12,
         clearcoat: 1.0,
-        clearcoatRoughness: 0.04,
+        clearcoatRoughness: 0.03,
       },
       EXT_Emissive_Light_Rear_0: {
-        color: 0xff2228,
-        emissive: 0xff1620,
-        emissiveIntensity: 1.55,
+        color: GT7_BRAKE_ALBEDO_HEX,
+        emissive: GT7_BRAKE_EMISSIVE_HEX,
+        emissiveIntensity: 1.65,
         metalness: 0.0,
-        roughness: 0.14,
+        roughness: 0.12,
         clearcoat: 1.0,
-        clearcoatRoughness: 0.04,
+        clearcoatRoughness: 0.03,
       },
-      EXT_RIM: { transparent: false, opacity: 1.0, depthWrite: true, metalness: 0.85, roughness: 0.24 },
-      EXT_RIM_1: { transparent: false, opacity: 1.0, depthWrite: true, metalness: 0.85, roughness: 0.24 },
-      EXT_RIM_3: { transparent: false, opacity: 1.0, depthWrite: true, metalness: 0.85, roughness: 0.24 },
-      EXT_RIM_5: { transparent: false, opacity: 1.0, depthWrite: true, metalness: 0.85, roughness: 0.24 },
+      EXT_RIM: { transparent: false, opacity: 1.0, depthWrite: true, metalness: 0.88, roughness: 0.18, envMapIntensity: 1.45 },
+      EXT_RIM_1: { transparent: false, opacity: 1.0, depthWrite: true, metalness: 0.88, roughness: 0.18, envMapIntensity: 1.45 },
+      EXT_RIM_3: { transparent: false, opacity: 1.0, depthWrite: true, metalness: 0.88, roughness: 0.18, envMapIntensity: 1.45 },
+      EXT_RIM_5: { transparent: false, opacity: 1.0, depthWrite: true, metalness: 0.88, roughness: 0.18, envMapIntensity: 1.45 },
     },
     skipShadowMaterials: ['INT_Occlusion_Inst', 'INT_ELECTRONICS_3', 'INT_Carbon_1', 'INT_Steer', 'INT_BORRACHAS'],
     wheelNodePatterns: {
@@ -956,14 +968,15 @@ export const CAR_CONFIGS: Record<CarModelKey, CarModelConfig> = {
     defaultPaintId: 'silver',
     livePaintMaterials: ['EXT_Carpaint_Inst'],
     paintFinishScale: {
-      clearcoatScale: 0.52,
-      clearcoatRoughnessMin: 0.23,
-      envMapScale: 0.56,
-      roughnessMin: 0.25,
-      specularIntensity: 0.58,
+      clearcoatScale: 1.0,
+      clearcoatRoughnessMin: 0.048,
+      envMapScale: 1.0,
+      roughnessMin: 0.18,
+      specularIntensity: 0.90,
     },
     hiddenMaterials: ['EXT_RIM_BLUR'],
     paintMaterials: ['EXT_Carpaint_Inst'],
+    carbonMaterials: ['Realistic_Carbon_Fiber'],
     glassMaterials: ['EXT_GLASS', 'INT_GLASS', 'EXT_LIGHTS_GLASS_FRONT', 'EXT_LIGHTS_GLASS_REAR'],
     tireMaterials: ['MI_Tyre_Flex_Dry_L'],
     metalMaterials: ['EXT_RIM', 'EXT_Disc', 'EXT_Caliper', 'ESCAPAMENTO_CHROME', 'ESCAPAMENTO_GOLD', 'INT_METALS'],
@@ -973,19 +986,19 @@ export const CAR_CONFIGS: Record<CarModelKey, CarModelConfig> = {
       EXT_Carpaint_Inst: {
         color: 0xffffff,
         metalness: 0.24,
-        roughness: 0.25,
-        clearcoat: 0.52,
-        clearcoatRoughness: 0.23,
-        envMapIntensity: 0.56,
+        roughness: 0.18,
+        clearcoat: 1.0,
+        clearcoatRoughness: 0.048,
+        envMapIntensity: 1.10,
       },
       EXT_Emissive_Light_Rear: {
-        color: 0xff2228,
-        emissive: 0xff1620,
-        emissiveIntensity: 1.55,
+        color: GT7_BRAKE_ALBEDO_HEX,
+        emissive: GT7_BRAKE_EMISSIVE_HEX,
+        emissiveIntensity: 1.65,
         metalness: 0.0,
-        roughness: 0.14,
+        roughness: 0.12,
         clearcoat: 1.0,
-        clearcoatRoughness: 0.04,
+        clearcoatRoughness: 0.03,
       },
       EXT_Emissive_Light_Front: {
         transparent: false,
@@ -1053,11 +1066,11 @@ export const CAR_CONFIGS: Record<CarModelKey, CarModelConfig> = {
     defaultPaintId: 'silver',
     livePaintMaterials: ['mat_607'],
     paintFinishScale: {
-      clearcoatScale: 0.52,
-      clearcoatRoughnessMin: 0.23,
-      envMapScale: 0.56,
-      roughnessMin: 0.25,
-      specularIntensity: 0.58,
+      clearcoatScale: 1.0,
+      clearcoatRoughnessMin: 0.048,
+      envMapScale: 1.0,
+      roughnessMin: 0.18,
+      specularIntensity: 0.90,
     },
     paintMaterials: ['mat_607'],
     glassMaterials: ['Window', 'Glass_Yellow'],
@@ -1068,40 +1081,40 @@ export const CAR_CONFIGS: Record<CarModelKey, CarModelConfig> = {
     materialOverrides: {
       mat_607: {
         color: 0xffffff,
-        metalness: 0.22,
-        roughness: 0.25,
-        clearcoat: 0.52,
-        clearcoatRoughness: 0.23,
-        envMapIntensity: 0.56,
+        metalness: 0.24,
+        roughness: 0.18,
+        clearcoat: 1.0,
+        clearcoatRoughness: 0.048,
+        envMapIntensity: 1.10,
       },
       Window: {
-        color: 0x0a1118,
+        color: 0x14202c,
         transparent: true,
         opacity: 0.44,
         depthWrite: false,
-        metalness: 0.08,
-        roughness: 0.04,
+        metalness: 0.14,
+        roughness: 0.03,
         clearcoat: 1.0,
-        clearcoatRoughness: 0.02,
-        envMapIntensity: 1.7,
+        clearcoatRoughness: 0.025,
+        envMapIntensity: 1.70,
       },
       Glass_Yellow: {
         color: 0xffa700,
         transparent: true,
         opacity: 0.58,
         depthWrite: false,
-        roughness: 0.06,
+        roughness: 0.05,
         clearcoat: 1.0,
-        envMapIntensity: 1.3,
+        envMapIntensity: 1.45,
       },
       mat_306: {
-        color: 0xff2228,
-        emissive: 0xff1620,
-        emissiveIntensity: 1.55,
+        color: GT7_BRAKE_ALBEDO_HEX,
+        emissive: GT7_BRAKE_EMISSIVE_HEX,
+        emissiveIntensity: 1.65,
         metalness: 0.0,
-        roughness: 0.14,
+        roughness: 0.12,
         clearcoat: 1.0,
-        clearcoatRoughness: 0.04,
+        clearcoatRoughness: 0.03,
       },
       mat_568: {
         metalness: 0.0,
@@ -1152,14 +1165,15 @@ export const CAR_CONFIGS: Record<CarModelKey, CarModelConfig> = {
     defaultPaintId: 'silver',
     livePaintMaterials: ['Material.001', 'Body', 'Body.001'],
     paintFinishScale: {
-      clearcoatScale: 0.52,
-      clearcoatRoughnessMin: 0.23,
-      envMapScale: 0.56,
-      roughnessMin: 0.25,
-      specularIntensity: 0.58,
+      clearcoatScale: 1.0,
+      clearcoatRoughnessMin: 0.048,
+      envMapScale: 1.0,
+      roughnessMin: 0.18,
+      specularIntensity: 0.90,
     },
     hiddenMaterials: ['EXT_Rim_Blur', 'EXT_Rim_Blur_2'],
     paintMaterials: ['Material.001', 'Body', 'Body.001'],
+    carbonMaterials: ['carbon'],
     glassMaterials: ['glass', 'Glass', 'TRANSPARENTE', 'DISPLAY_TRANSPARENTE'],
     tireMaterials: ['EXT_Tyre'],
     metalMaterials: ['RIMS', 'Wheels', 'brake_disk', 'caliper', 'sw_metal'],
@@ -1169,35 +1183,35 @@ export const CAR_CONFIGS: Record<CarModelKey, CarModelConfig> = {
       'Material.001': {
         color: 0xffffff,
         metalness: 0.24,
-        roughness: 0.25,
-        clearcoat: 0.52,
-        clearcoatRoughness: 0.23,
-        envMapIntensity: 0.56,
+        roughness: 0.18,
+        clearcoat: 1.0,
+        clearcoatRoughness: 0.048,
+        envMapIntensity: 1.10,
       },
       Body: {
         color: 0xffffff,
         metalness: 0.24,
-        roughness: 0.25,
-        clearcoat: 0.52,
-        clearcoatRoughness: 0.23,
-        envMapIntensity: 0.56,
+        roughness: 0.18,
+        clearcoat: 1.0,
+        clearcoatRoughness: 0.048,
+        envMapIntensity: 1.10,
       },
       'Body.001': {
         color: 0xffffff,
         metalness: 0.24,
-        roughness: 0.25,
-        clearcoat: 0.52,
-        clearcoatRoughness: 0.23,
-        envMapIntensity: 0.56,
+        roughness: 0.18,
+        clearcoat: 1.0,
+        clearcoatRoughness: 0.048,
+        envMapIntensity: 1.10,
       },
       rearlights: {
-        color: 0xff2228,
-        emissive: 0xff1620,
-        emissiveIntensity: 1.55,
+        color: GT7_BRAKE_ALBEDO_HEX,
+        emissive: GT7_BRAKE_EMISSIVE_HEX,
+        emissiveIntensity: 1.65,
         metalness: 0.0,
-        roughness: 0.14,
+        roughness: 0.12,
         clearcoat: 1.0,
-        clearcoatRoughness: 0.04,
+        clearcoatRoughness: 0.03,
       },
       lighting_grill: {
         emissive: 0xdbeafe,
@@ -1258,14 +1272,15 @@ export const CAR_CONFIGS: Record<CarModelKey, CarModelConfig> = {
     defaultPaintId: 'silver',
     livePaintMaterials: ['BODY'],
     paintFinishScale: {
-      clearcoatScale: 0.32,
-      clearcoatRoughnessMin: 0.24,
-      envMapScale: 0.36,
-      roughnessMin: 0.30,
-      specularIntensity: 0.24,
+      clearcoatScale: 0.94,
+      clearcoatRoughnessMin: 0.055,
+      envMapScale: 0.92,
+      roughnessMin: 0.19,
+      specularIntensity: 0.86,
       stripRoughnessMap: true,
     },
     paintMaterials: ['BODY'],
+    carbonMaterials: ['CHASSIS'],
     glassMaterials: ['GLASS'],
     tireMaterials: ['TIRE'],
     metalMaterials: ['WHEELFRONT', 'WHEELREAR'],
@@ -1274,10 +1289,10 @@ export const CAR_CONFIGS: Record<CarModelKey, CarModelConfig> = {
       BODY: {
         color: 0xffffff,
         metalness: 0.24,
-        roughness: 0.30,
-        clearcoat: 0.32,
-        clearcoatRoughness: 0.24,
-        envMapIntensity: 0.36,
+        roughness: 0.19,
+        clearcoat: 1.0,
+        clearcoatRoughness: 0.055,
+        envMapIntensity: 1.04,
       },
       TIRE: {
         metalness: 0.0,
@@ -1286,23 +1301,23 @@ export const CAR_CONFIGS: Record<CarModelKey, CarModelConfig> = {
         envMapIntensity: 0.40,
       },
       WHEELFRONT: {
-        metalness: 0.86,
-        roughness: 0.24,
+        metalness: 0.88,
+        roughness: 0.18,
         clearcoat: 0.0,
-        envMapIntensity: 1.25,
+        envMapIntensity: 1.45,
       },
       WHEELREAR: {
-        metalness: 0.86,
-        roughness: 0.24,
+        metalness: 0.88,
+        roughness: 0.18,
         clearcoat: 0.0,
-        envMapIntensity: 1.25,
+        envMapIntensity: 1.45,
       },
       CHASSIS: {
-        metalness: 0.16,
-        roughness: 0.46,
-        clearcoat: 0.14,
-        clearcoatRoughness: 0.28,
-        envMapIntensity: 0.48,
+        metalness: 0.14,
+        roughness: 0.34,
+        clearcoat: 0.60,
+        clearcoatRoughness: 0.18,
+        envMapIntensity: 0.90,
       },
     },
     skipShadowMaterials: ['INTERIOR', 'COCKPIT'],
@@ -1359,13 +1374,14 @@ export const CAR_CONFIGS: Record<CarModelKey, CarModelConfig> = {
     defaultPaintId: 'silver',
     livePaintMaterials: ['EXT_Carpaint_Inst'],
     paintFinishScale: {
-      clearcoatScale: 0.36,
-      clearcoatRoughnessMin: 0.24,
-      envMapScale: 0.40,
-      roughnessMin: 0.28,
-      specularIntensity: 0.34,
+      clearcoatScale: 1.0,
+      clearcoatRoughnessMin: 0.05,
+      envMapScale: 0.96,
+      roughnessMin: 0.18,
+      specularIntensity: 0.88,
     },
     paintMaterials: ['EXT_Carpaint_Inst'],
+    carbonMaterials: ['carbon'],
     glassMaterials: [
       'EXT_Windows', 'INT_Windows', 'INT_Windshield', 'INT_Glass',
       'TRANSPARENTE', 'EXT_Glass_Emissive_Front', 'EXT_Glass_Emissive_Rear',
@@ -1382,28 +1398,28 @@ export const CAR_CONFIGS: Record<CarModelKey, CarModelConfig> = {
       EXT_Carpaint_Inst: {
         color: 0xffffff,
         metalness: 0.24,
-        roughness: 0.28,
-        clearcoat: 0.36,
-        clearcoatRoughness: 0.24,
-        envMapIntensity: 0.40,
+        roughness: 0.18,
+        clearcoat: 1.0,
+        clearcoatRoughness: 0.05,
+        envMapIntensity: 1.08,
       },
       'refractrear.002': {
-        color: 0xff2228,
-        emissive: 0xff1620,
-        emissiveIntensity: 1.55,
+        color: GT7_BRAKE_ALBEDO_HEX,
+        emissive: GT7_BRAKE_EMISSIVE_HEX,
+        emissiveIntensity: 1.65,
         metalness: 0.0,
-        roughness: 0.14,
+        roughness: 0.12,
         clearcoat: 1.0,
-        clearcoatRoughness: 0.04,
+        clearcoatRoughness: 0.03,
       },
       EXT_Emissive_Light_Rear: {
-        color: 0xff2228,
-        emissive: 0xff1620,
-        emissiveIntensity: 1.55,
+        color: GT7_BRAKE_ALBEDO_HEX,
+        emissive: GT7_BRAKE_EMISSIVE_HEX,
+        emissiveIntensity: 1.65,
         metalness: 0.0,
-        roughness: 0.14,
+        roughness: 0.12,
         clearcoat: 1.0,
-        clearcoatRoughness: 0.04,
+        clearcoatRoughness: 0.03,
       },
       'refractrear.001': {
         color: 0xd6ff00,
@@ -1435,10 +1451,10 @@ export const CAR_CONFIGS: Record<CarModelKey, CarModelConfig> = {
       },
       carbon: {
         metalness: 0.14,
-        roughness: 0.44,
-        clearcoat: 0.16,
-        clearcoatRoughness: 0.28,
-        envMapIntensity: 0.48,
+        roughness: 0.34,
+        clearcoat: 0.62,
+        clearcoatRoughness: 0.18,
+        envMapIntensity: 0.92,
       },
     },
     skipShadowMaterials: ['EXT_Emissive_Light_Front', 'INT_Occlusion_Inst', 'EXT_RIM', 'INT_ELECTRONICS', 'refractrear', 'carbon'],
@@ -1496,13 +1512,14 @@ export const CAR_CONFIGS: Record<CarModelKey, CarModelConfig> = {
     defaultPaintId: 'silver',
     livePaintMaterials: ['redbull_paint.007'],
     paintFinishScale: {
-      clearcoatScale: 0.42,
-      clearcoatRoughnessMin: 0.26,
-      envMapScale: 0.52,
-      roughnessMin: 0.28,
-      specularIntensity: 0.50,
+      clearcoatScale: 0.92,
+      clearcoatRoughnessMin: 0.06,
+      envMapScale: 0.94,
+      roughnessMin: 0.20,
+      specularIntensity: 0.84,
     },
     paintMaterials: ['redbull_paint.007', 'redbull_color.005'],
+    carbonMaterials: ['redbull_carbon1.007', 'redbull_carbon2.007', 'redbull_carbon3.007'],
     // Note: glass.005 is the side mirror lens, NOT a windshield — keep empty so cockpit never hides mirrors
     glassMaterials: [],
     tireMaterials: ['sidewall.007'],
@@ -1514,31 +1531,31 @@ export const CAR_CONFIGS: Record<CarModelKey, CarModelConfig> = {
       'redbull_paint.007': {
         color: 0xffffff,
         metalness: 0.34,
-        roughness: 0.28,
-        clearcoat: 0.42,
-        clearcoatRoughness: 0.26,
-        envMapIntensity: 0.52,
+        roughness: 0.20,
+        clearcoat: 0.92,
+        clearcoatRoughness: 0.06,
+        envMapIntensity: 1.04,
       },
       'redbull_carbon1.007': {
         metalness: 0.14,
-        roughness: 0.44,
-        clearcoat: 0.22,
-        clearcoatRoughness: 0.28,
-        envMapIntensity: 0.65,
+        roughness: 0.34,
+        clearcoat: 0.64,
+        clearcoatRoughness: 0.18,
+        envMapIntensity: 0.92,
       },
       'redbull_carbon2.007': {
         metalness: 0.14,
-        roughness: 0.44,
-        clearcoat: 0.22,
-        clearcoatRoughness: 0.28,
-        envMapIntensity: 0.65,
+        roughness: 0.34,
+        clearcoat: 0.64,
+        clearcoatRoughness: 0.18,
+        envMapIntensity: 0.92,
       },
       'redbull_carbon3.007': {
         metalness: 0.14,
-        roughness: 0.44,
-        clearcoat: 0.22,
-        clearcoatRoughness: 0.28,
-        envMapIntensity: 0.65,
+        roughness: 0.34,
+        clearcoat: 0.64,
+        clearcoatRoughness: 0.18,
+        envMapIntensity: 0.92,
       },
       'sidewall.007': {
         metalness: 0.0,
@@ -1547,19 +1564,19 @@ export const CAR_CONFIGS: Record<CarModelKey, CarModelConfig> = {
         envMapIntensity: 0.38,
       },
       'redbull_wheel_hub.007': {
-        metalness: 0.35,
-        roughness: 0.38,
-        clearcoat: 0.12,
-        envMapIntensity: 0.80,
+        metalness: 0.45,
+        roughness: 0.28,
+        clearcoat: 0.0,
+        envMapIntensity: 1.15,
       },
       'rear_light_2.007': {
-        color: 0xff2228,
-        emissive: 0xff1620,
+        color: GT7_BRAKE_ALBEDO_HEX,
+        emissive: GT7_BRAKE_EMISSIVE_HEX,
         emissiveIntensity: 1.65,
         metalness: 0.0,
-        roughness: 0.14,
+        roughness: 0.12,
         clearcoat: 1.0,
-        clearcoatRoughness: 0.04,
+        clearcoatRoughness: 0.03,
       },
       'gp21_LCD.003': {
         emissive: 0xffffff,
@@ -1651,15 +1668,16 @@ export const CAR_CONFIGS: Record<CarModelKey, CarModelConfig> = {
     defaultPaintId: 'nero',
     livePaintMaterials: ['EXT_BODY', 'Ex_B_normal'],
     paintFinishScale: {
-      clearcoatScale: 0.54,
-      clearcoatRoughnessMin: 0.22,
-      envMapScale: 0.56,
-      roughnessMin: 0.24,
-      specularIntensity: 0.58,
+      clearcoatScale: 1.0,
+      clearcoatRoughnessMin: 0.042,
+      envMapScale: 1.02,
+      roughnessMin: 0.16,
+      specularIntensity: 0.92,
       stripRoughnessMap: true,
     },
     hiddenMaterials: ['INT_GLASS'],
     paintMaterials: ['EXT_BODY', 'Ex_B_normal'],
+    carbonMaterials: ['EXT_CARBON', 'EXT_OTHER_CARBON'],
     glassMaterials: ['EXT_GLASS', 'NAV_GLASS', 'EXT_WHEEL_GLASS'],
     tireMaterials: ['EXT_Tyre'],
     metalMaterials: ['RIM_BLACK', 'EXT_RIM_GREY', 'material', 'brake_5', 'brake_4', 'caliper_metal_cu', 'INT_CHROME', 'MIRROR'],
@@ -1674,34 +1692,34 @@ export const CAR_CONFIGS: Record<CarModelKey, CarModelConfig> = {
       EXT_BODY: {
         color: 0x161b24,
         metalness: 0.38,
-        roughness: 0.24,
-        clearcoat: 0.54,
-        clearcoatRoughness: 0.22,
-        envMapIntensity: 0.56,
+        roughness: 0.16,
+        clearcoat: 1.0,
+        clearcoatRoughness: 0.042,
+        envMapIntensity: 1.18,
       },
       Ex_B_normal: {
         color: 0x161b24,
         metalness: 0.38,
-        roughness: 0.24,
-        clearcoat: 0.54,
-        clearcoatRoughness: 0.22,
-        envMapIntensity: 0.56,
+        roughness: 0.16,
+        clearcoat: 1.0,
+        clearcoatRoughness: 0.042,
+        envMapIntensity: 1.18,
       },
       EXT_CARBON: {
         color: 0x181c24,
-        metalness: 0.18,
-        roughness: 0.38,
-        clearcoat: 0.4,
+        metalness: 0.16,
+        roughness: 0.34,
+        clearcoat: 0.66,
         clearcoatRoughness: 0.18,
-        envMapIntensity: 0.75,
+        envMapIntensity: 0.94,
       },
       EXT_OTHER_CARBON: {
         color: 0x181c24,
-        metalness: 0.18,
-        roughness: 0.38,
-        clearcoat: 0.4,
+        metalness: 0.16,
+        roughness: 0.34,
+        clearcoat: 0.66,
         clearcoatRoughness: 0.18,
-        envMapIntensity: 0.75,
+        envMapIntensity: 0.94,
       },
       caliper_metal_cu: {
         color: 0x00e5ff,
@@ -1712,33 +1730,33 @@ export const CAR_CONFIGS: Record<CarModelKey, CarModelConfig> = {
       },
       RIM_BLACK: {
         color: 0x161b24,
-        metalness: 0.88,
-        roughness: 0.22,
-        envMapIntensity: 1.15,
+        metalness: 0.90,
+        roughness: 0.18,
+        envMapIntensity: 1.45,
       },
       EXT_RIM_GREY: {
         color: 0x161b24,
-        metalness: 0.88,
-        roughness: 0.22,
-        envMapIntensity: 1.15,
+        metalness: 0.90,
+        roughness: 0.18,
+        envMapIntensity: 1.45,
       },
       REAR_LED: {
-        color: 0xff2228,
-        emissive: 0xff1620,
-        emissiveIntensity: 1.85,
+        color: GT7_BRAKE_ALBEDO_HEX,
+        emissive: GT7_BRAKE_EMISSIVE_HEX,
+        emissiveIntensity: 1.75,
         metalness: 0.0,
-        roughness: 0.14,
+        roughness: 0.12,
         clearcoat: 1.0,
-        clearcoatRoughness: 0.04,
+        clearcoatRoughness: 0.03,
       },
       T_B_L: {
-        color: 0xff2228,
-        emissive: 0xff1620,
-        emissiveIntensity: 1.85,
+        color: GT7_BRAKE_ALBEDO_HEX,
+        emissive: GT7_BRAKE_EMISSIVE_HEX,
+        emissiveIntensity: 1.75,
         metalness: 0.0,
-        roughness: 0.14,
+        roughness: 0.12,
         clearcoat: 1.0,
-        clearcoatRoughness: 0.04,
+        clearcoatRoughness: 0.03,
       },
     },
     skipShadowMaterials: ['INT_PLASTIC', 'INT_BROWN_ALCNT', 'INT_CARBON', 'INT_PLASTIC_GLOSS', 'INT_SATIN', 'SEAT_PORSCHE', 'STEER_WHITE_ALCNT'],
@@ -2408,10 +2426,22 @@ export async function loadCarModelRig(
         const matIsMetal = inList(matName, config.metalMaterials);
         const matIsInterior = inList(matName, config.interiorMaterials);
         const matIsPaint = inList(matName, config.paintMaterials);
+        const matIsCarbon =
+          !matIsInterior &&
+          !matIsPaint &&
+          !matIsGlass &&
+          !matIsTire &&
+          !matIsMetal &&
+          !isBrake &&
+          !isFrontMainHl &&
+          !isFrontAuxHl &&
+          (inList(matName, config.carbonMaterials) ||
+            (/(?:^|[_.\-\s])(?:carbon|kevlar|cf)(?:$|[_.\-\s0-9])/i.test(matName) && !/^int_/i.test(matName)));
 
         const needsPhysical =
           Boolean(override && typeof override.clearcoat === 'number' && override.clearcoat > 0) ||
           matIsPaint ||
+          matIsCarbon ||
           matIsGlass ||
           isBrake;
 
@@ -2439,16 +2469,17 @@ export async function loadCarModelRig(
 
           // Category defaults (never apply clearcoat globally!)
           if (isBrake) {
-            targetMat.roughness = 0.14;
+            targetMat.roughness = 0.12;
             targetMat.metalness = 0.0;
             if (targetMat instanceof THREE.MeshPhysicalMaterial) {
               targetMat.clearcoat = 1.0;
-              targetMat.clearcoatRoughness = 0.04;
+              targetMat.clearcoatRoughness = 0.03;
             }
-            if (targetMat.emissive.r + targetMat.emissive.g + targetMat.emissive.b < 0.05) {
-              targetMat.emissive.setHex(0xff1620);
+            if (!targetMat.map) {
+              targetMat.color.setHex(GT7_BRAKE_ALBEDO_HEX);
             }
-            const baseE = Math.max(1.38, targetMat.emissiveIntensity || 1.38);
+            targetMat.emissive.setHex(GT7_BRAKE_EMISSIVE_HEX);
+            const baseE = Math.max(1.45, targetMat.emissiveIntensity || 1.45);
             targetMat.emissiveIntensity = baseE;
             targetMat.userData.baseEmissive = baseE;
             targetMat.transparent = false;
@@ -2477,20 +2508,21 @@ export async function loadCarModelRig(
             targetMat.depthWrite = true;
             frontAuxMats.push(targetMat);
           } else if (matIsGlass && !shouldHide) {
-            targetMat.roughness = 0.05;
-            targetMat.metalness = 0.10;
+            targetMat.roughness = 0.03;
+            targetMat.metalness = 0.14;
             if (targetMat instanceof THREE.MeshPhysicalMaterial) {
-              targetMat.ior = 1.5;
+              targetMat.ior = 1.54;
               targetMat.reflectivity = 1.0;
+              targetMat.specularIntensity = 1.0;
               targetMat.clearcoat = 1.0;
-              targetMat.clearcoatRoughness = 0.06;
+              targetMat.clearcoatRoughness = 0.03;
             }
-            targetMat.envMapIntensity = 1.20;
+            targetMat.envMapIntensity = 1.65;
             if (!targetMat.map) {
-              targetMat.color.setHex(0x0a1118);
+              targetMat.color.setHex(0x14202c);
             }
             targetMat.transparent = true;
-            targetMat.opacity = Math.min(0.72, Math.max(0.38, rawOpacity > 0.05 ? rawOpacity : 0.50));
+            targetMat.opacity = Math.min(0.68, Math.max(0.36, rawOpacity > 0.05 ? rawOpacity : 0.48));
             targetMat.depthWrite = false;
           } else if (matIsTire) {
             targetMat.roughness = 0.84;
@@ -2503,12 +2535,22 @@ export async function loadCarModelRig(
               targetMat.color.multiplyScalar(0.38);
             }
           } else if (matIsMetal) {
-            targetMat.metalness = Math.max(0.78, Math.min(0.95, targetMat.metalness > 0.2 ? targetMat.metalness : 0.85));
-            targetMat.roughness = Math.max(0.16, Math.min(0.36, targetMat.roughness > 0 ? targetMat.roughness : 0.24));
+            targetMat.metalness = Math.max(0.84, Math.min(0.96, targetMat.metalness > 0.2 ? targetMat.metalness : 0.88));
+            targetMat.roughness = Math.max(0.12, Math.min(0.30, targetMat.roughness > 0 ? targetMat.roughness : 0.20));
             if (targetMat instanceof THREE.MeshPhysicalMaterial) {
               targetMat.clearcoat = 0.0;
             }
-            targetMat.envMapIntensity = 1.12;
+            targetMat.envMapIntensity = 1.45;
+          } else if (matIsCarbon) {
+            // Satin-matte exposed motorsport carbon (diffuser, rear wing, splitter, aero ducts)
+            targetMat.metalness = Math.max(0.08, Math.min(0.22, targetMat.metalness > 0 ? targetMat.metalness : 0.14));
+            targetMat.roughness = Math.max(0.28, Math.min(0.42, targetMat.roughness > 0 ? targetMat.roughness : 0.34));
+            if (targetMat instanceof THREE.MeshPhysicalMaterial) {
+              targetMat.clearcoat = 0.62;
+              targetMat.clearcoatRoughness = 0.18;
+              targetMat.specularIntensity = 0.78;
+            }
+            targetMat.envMapIntensity = 0.92;
           } else if (matIsInterior) {
             if (targetMat instanceof THREE.MeshPhysicalMaterial) {
               targetMat.clearcoat = 0.0;
@@ -2517,16 +2559,17 @@ export async function loadCarModelRig(
           } else if (matIsPaint) {
             if (targetMat instanceof THREE.MeshPhysicalMaterial) {
               targetMat.clearcoat = 1.0;
-              targetMat.clearcoatRoughness = 0.11;
+              targetMat.clearcoatRoughness = 0.05;
+              targetMat.specularIntensity = 0.90;
               const flakeNormal = getSharedMetallicFlakeNormalMap();
               if (flakeNormal && !targetMat.normalMap) {
                 targetMat.normalMap = flakeNormal;
-                targetMat.normalScale.set(0.04, 0.04);
+                targetMat.normalScale.set(0.055, 0.055);
               }
             }
-            targetMat.envMapIntensity = 0.95;
+            targetMat.envMapIntensity = 1.12;
           } else if (!matIsAlphaDecal && targetMat instanceof THREE.MeshPhysicalMaterial) {
-            // Strip stray glTF clearcoat from non-paint/non-glass trim unless override sets it
+            // Strip stray glTF clearcoat from non-paint/non-glass/non-carbon trim unless override sets it
             targetMat.clearcoat = 0.0;
           }
 
@@ -3314,8 +3357,10 @@ export async function loadCarModelRig(
     }
   }
 
-  // 5. Dense Sculpted Underbody AO + Soft Penumbra + 4 Tire Contact Footprints
-  const shadowGeo = new THREE.PlaneGeometry(2.04, 4.26);
+  // 5. Vehicle-Dimension-Scaled Underbody AO + Soft Penumbra + 4 Tire Contact Footprints
+  const scaledCarW = Math.max(1.72, Math.min(2.38, size.x * scale));
+  const scaledCarL = Math.max(3.95, Math.min(5.25, size.z * scale));
+  const shadowGeo = new THREE.PlaneGeometry(scaledCarW * 1.12, scaledCarL * 1.06);
   shadowGeo.rotateX(-Math.PI / 2);
   const shadowMat = new THREE.MeshBasicMaterial({
     map: contactShadowMap,
@@ -3385,10 +3430,10 @@ export async function loadCarModelRig(
       const finalClearcoat = preset.clearcoat * (pf?.clearcoatScale ?? 1.0);
       const finalClearcoatRoughness = Math.max(
         preset.clearcoatRoughness,
-        pf?.clearcoatRoughnessMin ?? 0.15,
+        pf?.clearcoatRoughnessMin ?? 0.05,
       );
       const finalEnvMapIntensity = preset.envMapIntensity * (pf?.envMapScale ?? 1.0);
-      const finalSpecularIntensity = pf?.specularIntensity ?? 0.72;
+      const finalSpecularIntensity = pf?.specularIntensity ?? 0.90;
       let strippedMaps = false;
       if (pf?.stripRoughnessMap && (entry.mat.roughnessMap || entry.mat.metalnessMap)) {
         entry.mat.roughnessMap = null;
@@ -3688,11 +3733,11 @@ export async function loadCarModelRig(
     tlGroup.name = `taillight_optics_${hlSpec.style}`;
 
     const tailLedMat = new THREE.MeshStandardMaterial({
-      color: 0xff2228,
-      emissive: 0xff1a1a,
-      emissiveIntensity: 1.4,
-      roughness: 0.14,
-      metalness: 0.08,
+      color: GT7_BRAKE_ALBEDO_HEX,
+      emissive: GT7_BRAKE_EMISSIVE_HEX,
+      emissiveIntensity: 1.5,
+      roughness: 0.12,
+      metalness: 0.05,
     });
     const tailHousingMat = new THREE.MeshStandardMaterial({
       color: 0x0c0f14,
@@ -3780,11 +3825,11 @@ export async function loadCarModelRig(
   extraMats.push(shadowProxyMat);
 
   const setHeadlights = (mode: TimeOfDayMode, _isPlayer: boolean): void => {
-    // Rich crimson taillights & rain-light baseline at night (brake pedal boosts further to 4.8)
-    const tailBase = mode === 'night' ? 2.6 : mode === 'golden' ? 1.8 : 1.4;
+    // AgX-stable deep crimson taillights & rain-light baseline at night (brake pedal boosts further)
+    const tailBase = mode === 'night' ? 2.15 : mode === 'golden' ? 1.65 : 1.35;
     for (let i = 0; i < brakeLightMats.length; i++) {
       const bm = brakeLightMats[i];
-      bm.emissive.setHex(0xff1a1a);
+      bm.emissive.setHex(GT7_BRAKE_EMISSIVE_HEX);
       bm.userData.baseEmissive = tailBase;
       bm.emissiveIntensity = tailBase;
     }

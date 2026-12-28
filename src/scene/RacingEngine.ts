@@ -645,7 +645,7 @@ export class RacingEngine {
     this.sunLight.shadow.camera.bottom = -d;
     this.sunLight.shadow.bias = -0.0003;
     this.sunLight.shadow.normalBias = 0.03;
-    this.sunLight.shadow.intensity = 0.68;
+    this.sunLight.shadow.intensity = 0.86;
     this.scene.add(this.sunLight);
     this.scene.add(this.sunLight.target);
 
@@ -659,9 +659,9 @@ export class RacingEngine {
     // 2 widened SpotLights keep full road coverage with lower per-pixel ALU cost & zero cabin light leak
     this.playerHeadlights = new THREE.Group();
     for (const side of [-0.66, 0.66]) {
-      const spot = new THREE.SpotLight(0xeef5ff, 0, 220, Math.PI * 0.36, 0.88, 0.32);
+      const spot = new THREE.SpotLight(0xeef5ff, 0, 240, Math.PI * 0.24, 0.96, 0.82);
       spot.position.set(side, 0.84, 2.34);
-      spot.target.position.set(side * 2.8, -0.30, 62);
+      spot.target.position.set(side * 2.2, -0.18, 92);
       spot.castShadow = false;
       this.playerHeadlights.add(spot, spot.target);
       this.headlightSpots.push(spot);
@@ -675,9 +675,9 @@ export class RacingEngine {
 
     // Twin rear-facing crimson SpotLights behind the left & right taillights (zero center trunk/plate hotspot)
     for (const side of [-0.62, 0.62]) {
-      const tailSpot = new THREE.SpotLight(0xff1a1a, 0, 9.5, Math.PI * 0.36, 0.92, 1.6);
+      const tailSpot = new THREE.SpotLight(0xff1018, 0, 12.5, Math.PI * 0.42, 0.94, 1.35);
       tailSpot.position.set(side, 0.62, -2.14);
-      tailSpot.target.position.set(side * 1.25, -0.35, -9.0);
+      tailSpot.target.position.set(side * 1.25, -0.35, -10.5);
       tailSpot.castShadow = false;
       tailSpot.userData.enabled = true;
       this.playerHeadlights.add(tailSpot, tailSpot.target);
@@ -705,7 +705,7 @@ export class RacingEngine {
 
     // Permanent pool of 3 shadowless venue/floodlight PointLights (keeps NUM_POINT_LIGHTS low & constant)
     for (let i = 0; i < 3; i++) {
-      const pl = new THREE.PointLight(0xdce9ff, 0, 95, 1.45);
+      const pl = new THREE.PointLight(0xdce9ff, 0, 56, 2.0);
       pl.castShadow = false;
       pl.visible = true;
       this.scene.add(pl);
@@ -1773,7 +1773,7 @@ export class RacingEngine {
     if (this.isGlbCircuitMode()) {
       const world = this.getActiveGlbCircuitWorld();
       const anchors = world && world.isReady() ? world.getNightLightAnchors() : null;
-      const poolInt = this.timeOfDay === 'night' ? 24 : this.timeOfDay === 'golden' ? 26 : 0;
+      const poolInt = this.timeOfDay === 'night' ? 11.5 : this.timeOfDay === 'golden' ? 9.0 : 0;
       if (!anchors || anchors.length === 0 || poolInt <= 0 || lightCount === 0) {
         for (let i = 0; i < lightCount; i++) {
           this.venueNightLights[i].intensity = 0;
@@ -1810,8 +1810,8 @@ export class RacingEngine {
         if (idx >= 0) {
           const a = anchors[idx];
           pl.color.setHex(0xdce9ff);
-          pl.distance = 95;
-          pl.decay = 1.45;
+          pl.distance = 56;
+          pl.decay = 2.0;
           pl.position.set(a[0], a[1], a[2]);
           pl.intensity = poolInt;
         } else {
@@ -1911,7 +1911,7 @@ export class RacingEngine {
           cachedAiRig ??
           buildProceduralCar(aiSpec, this.textures.contactShadowMap, !this.isSoftwareGl);
         if (rig.contactShadowMat) {
-          rig.contactShadowMat.opacity = 0.50 * this.gameSettings.contactShadowIntensity;
+          rig.contactShadowMat.opacity = 0.78 * this.gameSettings.contactShadowIntensity;
         }
         syncCarRigToPhysics(rig, aiState);
         this.syncPoseSnapshot(aiState, true);
@@ -1952,7 +1952,7 @@ export class RacingEngine {
       cachedPlayerRig ??
       buildProceduralCar(playerSpec, this.textures.contactShadowMap, !this.isSoftwareGl);
     if (playerRig.contactShadowMat) {
-      playerRig.contactShadowMat.opacity = 0.50 * this.gameSettings.contactShadowIntensity;
+      playerRig.contactShadowMat.opacity = 0.78 * this.gameSettings.contactShadowIntensity;
     }
     if (!cachedPlayerRig && this.preloadDone) {
       void this.ensureCarModelLoaded(playerSpec.modelKey);
@@ -2208,7 +2208,7 @@ export class RacingEngine {
     }
 
     // 2. Contact shadow opacity across all active & cached rigs
-    const shOp = 0.50 * next.contactShadowIntensity;
+    const shOp = 0.78 * next.contactShadowIntensity;
     this.carRigs.forEach((rig) => {
       if (rig.contactShadowMat) rig.contactShadowMat.opacity = shOp;
     });
@@ -2408,7 +2408,7 @@ export class RacingEngine {
       cachedRig ??
       buildProceduralCar(nextSpec, this.textures.contactShadowMap, !this.isSoftwareGl);
     if (nextRig.contactShadowMat) {
-      nextRig.contactShadowMat.opacity = 0.50 * this.gameSettings.contactShadowIntensity;
+      nextRig.contactShadowMat.opacity = 0.78 * this.gameSettings.contactShadowIntensity;
     }
 
     this.swapLiveCarRig(player.id, nextRig);
@@ -2798,13 +2798,13 @@ export class RacingEngine {
         const spot = this.headlightSpots[k];
         if (spot) {
           spot.position.set(ox, Math.max(0.84, oy + 0.24), oz + 0.28);
-          spot.target.position.set(ox * 2.8, -0.30, oz + 62);
+          spot.target.position.set(ox * 2.2, -0.18, oz + 92);
         }
       }
     }
 
     const nightBeamMult =
-      this.timeOfDay === 'night' && this.phase !== 'title' ? 3.8 : 1.0;
+      this.timeOfDay === 'night' && this.phase !== 'title' ? 2.15 : 1.0;
     for (let i = 0; i < this.headlightSpots.length; i++) {
       const scale = this.headlightSpotScales[i] ?? 1.0;
       const spot = this.headlightSpots[i];
@@ -2932,9 +2932,9 @@ export class RacingEngine {
     if (this.phase === 'title') {
       tailIntensity = 0;
     } else if (this.timeOfDay === 'night') {
-      tailIntensity = braking ? 3.8 : 1.7;
+      tailIntensity = braking ? 6.8 : 3.4;
     } else if (this.timeOfDay === 'golden') {
-      tailIntensity = braking ? 1.5 : 0.45;
+      tailIntensity = braking ? 2.4 : 0.85;
     }
     for (const tl of this.tailSpillLights) {
       tl.intensity = tl.userData.enabled === false ? 0 : tailIntensity;

@@ -530,28 +530,33 @@ export function createProceduralTextures(maxAnisotropy: number): ProceduralTextu
 
   // Grounded ambient-occlusion underbody silhouette + 4 compact tire-contact pads
   shCtx.save();
-  shCtx.filter = 'blur(18px)';
-  fillRoundRect(96, 62, 320, 388, 86, 'rgba(0, 0, 0, 0.28)');
-  shCtx.filter = 'blur(12px)';
-  fillRoundRect(114, 84, 284, 344, 68, 'rgba(0, 0, 0, 0.64)');
+  // Soft outer penumbra (fades smoothly to 0 well inside canvas borders)
+  shCtx.filter = 'blur(22px)';
+  fillRoundRect(94, 58, 324, 396, 92, 'rgba(0, 0, 0, 0.30)');
+  // Dense underbody core (side-skirts, floor pan, splitter & diffuser cavity)
+  shCtx.filter = 'blur(11px)';
+  fillRoundRect(114, 78, 284, 356, 66, 'rgba(0, 0, 0, 0.72)');
+  // Tight center underfloor occlusion
+  shCtx.filter = 'blur(7px)';
+  fillRoundRect(142, 108, 228, 296, 48, 'rgba(0, 0, 0, 0.42)');
   shCtx.filter = 'none';
   shCtx.restore();
 
-  // 4 compact tire contact pads (FL, FR, RL, RR)
+  // 4 precise tire contact footprints (FL, FR, RL, RR) with sharp rubber-to-asphalt core
   const pads: ReadonlyArray<[number, number, number]> = [
-    [104, 134, 48],
-    [408, 134, 48],
-    [104, 378, 52],
-    [408, 378, 52],
+    [108, 128, 46],
+    [404, 128, 46],
+    [108, 384, 50],
+    [404, 384, 50],
   ];
   for (const [px, py, rad] of pads) {
     shCtx.save();
     shCtx.translate(px, py);
-    shCtx.scale(0.86, 1.44);
-    const tg = shCtx.createRadialGradient(0, 0, 4, 0, 0, rad);
-    tg.addColorStop(0.0, 'rgba(0, 0, 0, 0.84)');
-    tg.addColorStop(0.45, 'rgba(0, 0, 0, 0.62)');
-    tg.addColorStop(0.78, 'rgba(0, 0, 0, 0.22)');
+    shCtx.scale(0.84, 1.48);
+    const tg = shCtx.createRadialGradient(0, 0, 3, 0, 0, rad);
+    tg.addColorStop(0.0, 'rgba(0, 0, 0, 0.92)');
+    tg.addColorStop(0.42, 'rgba(0, 0, 0, 0.68)');
+    tg.addColorStop(0.75, 'rgba(0, 0, 0, 0.24)');
     tg.addColorStop(1.0, 'rgba(0, 0, 0, 0.0)');
     shCtx.fillStyle = tg;
     shCtx.beginPath();

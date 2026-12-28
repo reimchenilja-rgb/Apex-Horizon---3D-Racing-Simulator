@@ -49,11 +49,11 @@ export const TIME_OF_DAY_PRESETS: Record<TimeOfDayMode, TimeOfDayPreset> = {
     rimIntensity: 0.10,
     backgroundColor: 0x8fb8e6,
     fogColor: 0xa6c4e2,
-    fogDensity: 0.00072,
-    exposure: 0.94,
-    envIntensity: 0.52,
-    bloomStrength: 0.06,
-    bloomThreshold: 1.55,
+    fogDensity: 0.00062,
+    exposure: 0.99,
+    envIntensity: 0.62,
+    bloomStrength: 0.08,
+    bloomThreshold: 1.42,
     headlightIntensity: 0.04,
     goldenFactor: 0.0,
     overcastFactor: 0.0,
@@ -73,11 +73,11 @@ export const TIME_OF_DAY_PRESETS: Record<TimeOfDayMode, TimeOfDayPreset> = {
     rimIntensity: 0.14,
     backgroundColor: 0xc97f58,
     fogColor: 0xc98a68,
-    fogDensity: 0.00080,
-    exposure: 0.90,
-    envIntensity: 0.50,
-    bloomStrength: 0.07,
-    bloomThreshold: 1.60,
+    fogDensity: 0.00074,
+    exposure: 0.96,
+    envIntensity: 0.64,
+    bloomStrength: 0.11,
+    bloomThreshold: 1.32,
     headlightIntensity: 1.55,
     goldenFactor: 1.0,
     overcastFactor: 0.0,
@@ -97,11 +97,11 @@ export const TIME_OF_DAY_PRESETS: Record<TimeOfDayMode, TimeOfDayPreset> = {
     rimIntensity: 0.24,
     backgroundColor: 0x9aa8b8,
     fogColor: 0x9aa8b8,
-    fogDensity: 0.00084,
-    exposure: 1.05,
-    envIntensity: 1.28,
-    bloomStrength: 0.14,
-    bloomThreshold: 1.25,
+    fogDensity: 0.00078,
+    exposure: 1.04,
+    envIntensity: 1.32,
+    bloomStrength: 0.10,
+    bloomThreshold: 1.30,
     headlightIntensity: 1.4,
     goldenFactor: 0.0,
     overcastFactor: 1.0,
@@ -118,14 +118,14 @@ export const TIME_OF_DAY_PRESETS: Record<TimeOfDayMode, TimeOfDayPreset> = {
     hemiGround: 0x080c14,
     hemiIntensity: 0.22,
     rimColor: 0x6f95d4,
-    rimIntensity: 0.46,
+    rimIntensity: 0.52,
     backgroundColor: 0x050a14,
     fogColor: 0x101c30,
-    fogDensity: 0.00078,
-    exposure: 0.98,
-    envIntensity: 0.34,
-    bloomStrength: 0.18,
-    bloomThreshold: 2.05,
+    fogDensity: 0.00068,
+    exposure: 1.02,
+    envIntensity: 0.44,
+    bloomStrength: 0.24,
+    bloomThreshold: 1.62,
     headlightIntensity: 4.6,
     goldenFactor: 0.0,
     overcastFactor: 0.0,
@@ -405,21 +405,33 @@ export function bakeSkyEnvironment(
   const extraDisposables: Array<{ dispose: () => void }> = [];
 
   if (mode === 'afternoon') {
+    // Crisp solar & bright horizon specular ribbon for GT7 clearcoat highlights
+    const sunBandGeo = new THREE.PlaneGeometry(11, 2.4);
+    const sunBandMat = new THREE.MeshBasicMaterial({
+      color: new THREE.Color(2.25, 1.98, 1.58),
+      side: THREE.DoubleSide,
+    });
+    const sunBand = new THREE.Mesh(sunBandGeo, sunBandMat);
+    sunBand.position.copy(preset.sunDir).multiplyScalar(14.5);
+    sunBand.lookAt(0, 0, 0);
+    envScene.add(sunBand);
+
     // Dark asphalt/ground bounce below horizon so curved lower bodywork reflects realistic road contrast instead of pale sky
     const groundGeo = new THREE.CircleGeometry(18, 24);
     groundGeo.rotateX(-Math.PI / 2);
     const groundMat = new THREE.MeshBasicMaterial({
-      color: 0x1c2026,
+      color: 0x181c22,
       side: THREE.DoubleSide,
     });
     const groundDisc = new THREE.Mesh(groundGeo, groundMat);
     groundDisc.position.set(0, -6, 0);
     envScene.add(groundDisc);
-    extraDisposables.push(groundGeo, groundMat);
+    extraDisposables.push(sunBandGeo, sunBandMat, groundGeo, groundMat);
   } else if (mode === 'golden') {
-    const bounceGeo = new THREE.PlaneGeometry(14, 3.5);
+    // Warm sunset solar-horizon ribbon
+    const bounceGeo = new THREE.PlaneGeometry(15, 2.6);
     const bounceMat = new THREE.MeshBasicMaterial({
-      color: new THREE.Color(0.95, 0.50, 0.24),
+      color: new THREE.Color(1.95, 0.96, 0.44),
       side: THREE.DoubleSide,
     });
     const card = new THREE.Mesh(bounceGeo, bounceMat);
@@ -427,17 +439,28 @@ export function bakeSkyEnvironment(
     card.lookAt(0, 0, 0);
     envScene.add(card);
 
+    // Cool twilight counter-horizon band on the opposite side for classic GT7 warm/cool bodywork contrast
+    const coolBandGeo = new THREE.PlaneGeometry(14, 2.2);
+    const coolBandMat = new THREE.MeshBasicMaterial({
+      color: new THREE.Color(0.58, 0.76, 1.12),
+      side: THREE.DoubleSide,
+    });
+    const coolCard = new THREE.Mesh(coolBandGeo, coolBandMat);
+    coolCard.position.set(-preset.sunDir.x * 14, 3.2, -preset.sunDir.z * 14);
+    coolCard.lookAt(0, 0, 0);
+    envScene.add(coolCard);
+
     // Dark warm-asphalt ground bounce below horizon so lower bodywork reflects realistic road contrast
     const groundGeo = new THREE.CircleGeometry(18, 24);
     groundGeo.rotateX(-Math.PI / 2);
     const groundMat = new THREE.MeshBasicMaterial({
-      color: 0x1e1a18,
+      color: 0x181412,
       side: THREE.DoubleSide,
     });
     const groundDisc = new THREE.Mesh(groundGeo, groundMat);
     groundDisc.position.set(0, -6, 0);
     envScene.add(groundDisc);
-    extraDisposables.push(bounceGeo, bounceMat, groundGeo, groundMat);
+    extraDisposables.push(bounceGeo, bounceMat, coolBandGeo, coolBandMat, groundGeo, groundMat);
   } else if (mode === 'overcast') {
     // Broad soft overhead skybox bounce for liquid-silver GT7 overcast clearcoat reflections
     const softGeo = new THREE.PlaneGeometry(24, 16);
@@ -451,14 +474,25 @@ export function bakeSkyEnvironment(
     envScene.add(topCard);
     extraDisposables.push(softGeo, softMat);
   } else if (mode === 'night') {
-    // Crisp overhead trackside floodlight strips toned so clearcoat bodywork & glass glint without HDR bloom blobs
-    const stripGeo = new THREE.PlaneGeometry(8.5, 0.85);
+    // Deep dark tarmac ground disc below horizon for high-contrast night clearcoat reflections
+    const groundGeo = new THREE.CircleGeometry(18, 24);
+    groundGeo.rotateX(-Math.PI / 2);
+    const groundMat = new THREE.MeshBasicMaterial({
+      color: 0x06090f,
+      side: THREE.DoubleSide,
+    });
+    const groundDisc = new THREE.Mesh(groundGeo, groundMat);
+    groundDisc.position.set(0, -6, 0);
+    envScene.add(groundDisc);
+
+    // Crisp overhead trackside floodlight strips for high-contrast GT7 night bodywork & glass glints
+    const stripGeo = new THREE.PlaneGeometry(9.0, 0.65);
     const warmStripMat = new THREE.MeshBasicMaterial({
-      color: new THREE.Color(1.32, 1.18, 0.96),
+      color: new THREE.Color(1.95, 1.72, 1.38),
       side: THREE.DoubleSide,
     });
     const coolStripMat = new THREE.MeshBasicMaterial({
-      color: new THREE.Color(0.95, 1.18, 1.52),
+      color: new THREE.Color(1.35, 1.68, 2.25),
       side: THREE.DoubleSide,
     });
     const placements: Array<{ pos: [number, number, number]; mat: THREE.MeshBasicMaterial }> = [
@@ -473,12 +507,12 @@ export function bakeSkyEnvironment(
       m.lookAt(0, 0, 0);
       envScene.add(m);
     }
-    extraDisposables.push(stripGeo, warmStripMat, coolStripMat);
+    extraDisposables.push(groundGeo, groundMat, stripGeo, warmStripMat, coolStripMat);
   }
 
   const pmrem = new THREE.PMREMGenerator(renderer);
   pmrem.compileEquirectangularShader();
-  const sigma = mode === 'afternoon' || mode === 'golden' ? 0.040 : 0.0;
+  const sigma = mode === 'afternoon' || mode === 'golden' ? 0.010 : 0.0;
   const target = pmrem.fromScene(envScene, sigma);
 
   pmrem.dispose();
@@ -578,14 +612,15 @@ export function bakeStudioEnvironment(
     disposables.push(geo, mat);
   };
 
-  // Balanced studio softbox panels (bloom is disabled in title menu so paint reads crisp without glare)
-  addPanel(12, 4.4, [0, 9.8, 1.4], 1.45, 1.42, 1.38);
-  addPanel(9.5, 2.0, [-9.0, 4.4, -3.5], 0.92, 1.04, 1.22);
-  addPanel(9.5, 2.0, [9.0, 4.0, 3.6], 1.08, 0.96, 0.86);
+  // High-contrast GT7 studio softbox panels + front horizon strip (bloom is disabled in title menu)
+  addPanel(12, 4.4, [0, 9.8, 1.4], 2.55, 2.50, 2.42);
+  addPanel(9.5, 2.0, [-9.0, 4.4, -3.5], 1.65, 1.82, 2.12);
+  addPanel(9.5, 2.0, [9.0, 4.0, 3.6], 1.95, 1.74, 1.54);
+  addPanel(14.0, 1.15, [0, 2.2, 11.5], 1.35, 1.40, 1.48);
 
   const pmrem = new THREE.PMREMGenerator(renderer);
   pmrem.compileEquirectangularShader();
-  const target = pmrem.fromScene(envScene, 0.04);
+  const target = pmrem.fromScene(envScene, 0.012);
   pmrem.dispose();
   disposables.forEach((d) => d.dispose());
   return target;

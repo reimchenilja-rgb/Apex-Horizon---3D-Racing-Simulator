@@ -623,7 +623,11 @@ roughnessFactor = clamp(roughnessFactor + (asphFine.g - 0.5) * 0.36 - (1.0 - asp
         '#include <normal_fragment_maps>',
         `#include <normal_fragment_maps>
 vec2 asphN = asphFine.ba * 2.0 - 1.0;
-normal = normalize(normal + (viewMatrix * vec4(asphN.x, 0.0, asphN.y, 0.0)).xyz * 0.42);`,
+normal = normalize(normal + (viewMatrix * vec4(asphN.x, 0.0, asphN.y, 0.0)).xyz * 0.42);
+float asphNdotV = clamp(abs(dot(normal, normalize(vViewPosition))), 0.0, 1.0);
+float asphGraze = pow(1.0 - asphNdotV, 3.0);
+roughnessFactor = clamp(roughnessFactor - asphGraze * (0.24 + 0.12 * asphTar), 0.24, 0.94);
+metalnessFactor = clamp(metalnessFactor + asphGraze * 0.07 * (0.55 + 0.45 * asphTar), 0.0, 0.28);`,
       );
   };
   mat.needsUpdate = true;
@@ -671,13 +675,58 @@ diffuseColor.rgb *= curbWeath;`,
       .replace(
         '#include <roughnessmap_fragment>',
         `#include <roughnessmap_fragment>
-roughnessFactor = clamp(roughnessFactor + (curbFine.g - 0.5) * 0.28 + (curbScuff - 0.5) * 0.10, 0.45, 0.96);`,
+roughnessFactor = clamp(roughnessFactor + (curbFine.g - 0.5) * 0.28 + (curbScuff - 0.5) * 0.10, 0.42, 0.96);`,
       )
       .replace(
         '#include <normal_fragment_maps>',
         `#include <normal_fragment_maps>
 vec2 curbN = curbFine.ba * 2.0 - 1.0;
-normal = normalize(normal + (viewMatrix * vec4(curbN.x, 0.0, curbN.y, 0.0)).xyz * 0.18);`,
+normal = normalize(normal + (viewMatrix * vec4(curbN.x, 0.0, curbN.y, 0.0)).xyz * 0.18);
+float curbNdotV = clamp(abs(dot(normal, normalize(vViewPosition))), 0.0, 1.0);
+float curbGraze = pow(1.0 - curbNdotV, 3.0);
+roughnessFactor = clamp(roughnessFactor - curbGraze * 0.18, 0.34, 0.96);`,
+      );
+  };
+  mat.needsUpdate = true;
+}
+
+/**
+ * Prevents crushed pure-black texels on dark architectural cladding (e.g. Silverstone Hilton lower facade)
+ * from collapsing to #000000 while keeping bright/red upper bands untouched across all times of day.
+ */
+function attachArchitecturalCladdingLift(
+  mat: THREE.MeshStandardMaterial,
+  noiseTex: THREE.DataTexture,
+): void {
+  mat.customProgramCacheKey = () => 'glb-cladding-lift';
+  mat.onBeforeCompile = (shader) => {
+    shader.uniforms.uCladNoise = { value: noiseTex };
+
+    shader.vertexShader = shader.vertexShader
+      .replace(
+        '#include <common>',
+        `#include <common>
+varying vec3 vCladWorldPos;`,
+      )
+      .replace(
+        '#include <worldpos_vertex>',
+        `#include <worldpos_vertex>
+vCladWorldPos = (modelMatrix * vec4(transformed, 1.0)).xyz;`,
+      );
+
+    shader.fragmentShader = shader.fragmentShader
+      .replace(
+        '#include <common>',
+        `#include <common>
+uniform sampler2D uCladNoise;
+varying vec3 vCladWorldPos;`,
+      )
+      .replace(
+        '#include <color_fragment>',
+        `#include <color_fragment>
+float cladVar = texture2D(uCladNoise, vec2((vCladWorldPos.x + vCladWorldPos.z) * 0.07, vCladWorldPos.y * 0.18)).r;
+vec3 cladFloor = vec3(0.056, 0.062, 0.072) * mix(0.88, 1.14, cladVar);
+diffuseColor.rgb = max(diffuseColor.rgb, cladFloor);`,
       );
   };
   mat.needsUpdate = true;
@@ -1247,25 +1296,28 @@ export function createGlbCircuitWorld(
   function applyTimeOfDay(mode: TimeOfDayMode): void {
     currentMode = mode;
     const rough =
-      mode === 'night' ? 0.55 : mode === 'overcast' ? 0.68 : mode === 'golden' ? 0.72 : 0.76;
+      mode === 'night' ? 0.52 : mode === 'overcast' ? 0.66 : mode === 'golden' ? 0.68 : 0.74;
     const envInt =
-      mode === 'night' ? 1.15 : mode === 'overcast' ? 0.98 : mode === 'golden' ? 0.85 : 0.72;
-    const metal = mode === 'night' ? 0.14 : mode === 'overcast' ? 0.06 : 0.04;
+      mode === 'night' ? 1.24 : mode === 'overcast' ? 1.02 : mode === 'golden' ? 0.94 : 0.80;
+    const metal = mode === 'night' ? 0.14 : mode === 'overcast' ? 0.06 : mode === 'golden' ? 0.06 : 0.04;
     for (const m of roadMats) {
       if (!m.roughnessMap) m.roughness = rough;
       m.metalness = metal;
       m.envMapIntensity = envInt;
     }
     const grooveRough =
-      mode === 'night' ? 0.42 : mode === 'golden' ? 0.46 : mode === 'overcast' ? 0.50 : 0.54;
+      mode === 'night' ? 0.28 : mode === 'golden' ? 0.32 : mode === 'overcast' ? 0.38 : 0.42;
+    const grooveMetal =
+      mode === 'night' ? 0.16 : mode === 'golden' ? 0.12 : mode === 'overcast' ? 0.08 : 0.07;
     const grooveEnv =
-      mode === 'night' ? 1.15 : mode === 'golden' ? 1.05 : mode === 'overcast' ? 0.98 : 0.90;
+      mode === 'night' ? 1.48 : mode === 'golden' ? 1.32 : mode === 'overcast' ? 1.12 : 1.06;
     for (const gm of rubberGrooveMats) {
       if (!gm.roughnessMap) gm.roughness = grooveRough;
+      gm.metalness = grooveMetal;
       gm.envMapIntensity = grooveEnv;
     }
     const railEnv =
-      mode === 'night' ? 0.65 : mode === 'golden' ? 0.90 : mode === 'overcast' ? 0.82 : 0.78;
+      mode === 'night' ? 0.72 : mode === 'golden' ? 1.02 : mode === 'overcast' ? 0.88 : 0.86;
     for (const rm of guardrailMats) {
       rm.envMapIntensity = railEnv;
     }
@@ -1297,27 +1349,28 @@ export function createGlbCircuitWorld(
         gm.mat.color.copy(gm.origColor);
       }
     }
-    // Subtle warm interior glow in pit buildings / race control windows
-    // Spa, Silverstone & Imola use large untextured window panes, so keep sunset glow softer to preserve sky reflections
+    // Subtle warm interior glow in pit buildings / race control windows (Imola #T-003 parity across all circuits)
     const winEm =
       mode === 'night'
         ? circuitId === 'imola'
           ? 0.42
-          : circuitId === 'spa'
-            ? 0.36
-            : circuitId === 'silverstone'
-              ? 0.34
-              : 0.50
+          : circuitId === 'silverstone'
+            ? 0.40
+            : circuitId === 'hungaroring'
+              ? 0.38
+              : 0.34
         : mode === 'golden'
           ? circuitId === 'imola'
             ? 0.12
-            : circuitId === 'spa'
-              ? 0.05
+            : circuitId === 'hungaroring'
+              ? 0.12
               : circuitId === 'silverstone'
-                ? 0.04
-                : 0.16
-          : mode === 'overcast' && circuitId === 'imola'
-            ? 0.06
+                ? 0.11
+                : 0.10
+          : mode === 'overcast'
+            ? circuitId === 'imola'
+              ? 0.06
+              : 0.05
             : 0.0;
     for (const wm of buildingWindowMats) {
       wm.emissive.setHex(0xffcf87);
@@ -1837,18 +1890,28 @@ export function createGlbCircuitWorld(
             const isHungaroringCrackDecal =
               circuitId === 'hungaroring' && mName === 'drs_floor_a_01.001_12';
             const isHungaroringArmco =
-              circuitId === 'hungaroring' && mName === 'drs_floor_a_01.001_8';
-            const isSpaArmco = circuitId === 'spa' && /^grails\.005$/i.test(mName);
+              circuitId === 'hungaroring' && /^drs_floor_a_01\.001_(8|9|85)$/.test(mName);
+            const isSpaArmco = circuitId === 'spa' && /^(grails|metals1)\.005$/i.test(mName);
+            const isSpaPitMetal =
+              circuitId === 'spa' && /^(box1_map|box1_multimap|box-door)\.005$/i.test(mName);
             const isSilverstoneSteel =
               circuitId === 'silverstone' &&
               /^(barriers1\.(001|003)|metals1\.(001|003))$/i.test(mName);
+            const isSilverstoneWingMetal =
+              circuitId === 'silverstone' && /^(box1_multimap|tile1|tile1B)\.001$/i.test(mName);
+            const isSilverstoneHotelFacade =
+              circuitId === 'silverstone' && /^Hotel\.001$/i.test(mName);
+            const isSilverstoneTransparentFix =
+              circuitId === 'silverstone' && /^Transparent\.001$/i.test(mName);
             const isImolaArmco =
               circuitId === 'imola' && /^(grail\.002|galvanized\.001)$/i.test(mName);
             const isImolaPylonMetal =
               circuitId === 'imola' && /^imola_pylon_metal$/i.test(mName);
             const isHungaroringGlass =
               circuitId === 'hungaroring' &&
-              (mName === 'drs_floor_a_01.001' || mName === 'drs_floor_a_01.001_29');
+              (mName === 'drs_floor_a_01.001' ||
+                mName === 'drs_floor_a_01.001_29' ||
+                mName === 'drs_floor_a_01.001_91');
             const isSpaGlass =
               circuitId === 'spa' && /^(Glass|Glass-blend|glasswall)\.005$/i.test(mName);
             const isSilverstoneGlass =
@@ -1912,6 +1975,9 @@ export function createGlbCircuitWorld(
                   } else {
                     m.opacity = 0.92;
                   }
+                } else if (circuitId === 'silverstone') {
+                  m.opacity = 0.78;
+                  m.color.setRGB(0.84, 0.85, 0.87);
                 } else {
                   m.opacity = 0.72;
                 }
@@ -1921,46 +1987,91 @@ export function createGlbCircuitWorld(
               }
               if (isSecondaryAsphalt) {
                 m.color.setRGB(0.55, 0.55, 0.57);
+              } else if (circuitId === 'silverstone' && /^asphalt\.001$/i.test(mName)) {
+                // Ground chalky light-grey Silverstone tarmac toward crisp GT7 British dark slate asphalt
+                m.color.setRGB(0.68, 0.70, 0.73);
+              } else if (circuitId === 'silverstone' && /^asph_pitlane\.001$/i.test(mName)) {
+                m.color.setRGB(0.64, 0.65, 0.67);
               }
               if (isPrimaryAsphalt) {
                 attachWorldSpaceAsphaltDetail(m, asphaltDetailTex);
               } else if (role === 'curb') {
-                m.envMapIntensity = 0.78;
+                m.envMapIntensity = 0.85;
                 attachWorldSpaceCurbDetail(m, asphaltDetailTex);
               }
               if (isGrooveDecal && !isHungaroringCrackDecal) {
-                m.envMapIntensity = 0.90;
+                m.envMapIntensity = 1.06;
                 rubberGrooveMats.push(m);
               } else if ((role === 'asphalt' || isPrimaryAsphalt) && !isGrooveDecal) {
                 roadMats.push(m);
               }
               outMat = m;
-            } else if ((/(guard|armco|metalrail|rail_met)/i.test(mName) || isHungaroringArmco || isSpaArmco || isSilverstoneSteel || isImolaArmco || isImolaPylonMetal) && !isCutoutScenery) {
-              // Keep metallic Armco guardrails & steel trusses as lightweight MeshStandardMaterial for authentic sunlit sheen
+            } else if (isSilverstoneHotelFacade) {
+              // Keep Hilton lower/upper facade as PBR architectural cladding and lift crushed pure-black bands
+              m.color.setHex(0xd8dce2);
+              m.metalness = 0.18;
+              m.roughness = 0.44;
+              m.envMapIntensity = 0.88;
+              attachArchitecturalCladdingLift(m, asphaltDetailTex);
+              guardrailMats.push(m);
+              outMat = m;
+            } else if (isSilverstoneWingMetal) {
+              // Give Silverstone Wing corrugated & zinc/ceramic cladding crisp PBR metallic-satin contrast
+              const isBrushedZinc = /^tile1B\.001$/i.test(mName);
+              const isCorrugated = /^box1_multimap\.001$/i.test(mName);
+              m.color.setHex(isBrushedZinc ? 0xaab4c0 : isCorrugated ? 0xc2c8d0 : 0xbcc4ce);
+              m.metalness = isBrushedZinc ? 0.48 : isCorrugated ? 0.42 : 0.24;
+              m.roughness = isBrushedZinc ? 0.32 : isCorrugated ? 0.36 : 0.44;
+              m.envMapIntensity = isBrushedZinc ? 0.92 : isCorrugated ? 0.88 : 0.82;
+              guardrailMats.push(m);
+              outMat = m;
+            } else if ((/(guard|armco|metalrail|rail_met)/i.test(mName) || isHungaroringArmco || isSpaArmco || isSpaPitMetal || isSilverstoneSteel || isImolaArmco || isImolaPylonMetal) && !isCutoutScenery) {
+              // Keep metallic Armco guardrails, pit cladding & steel trusses as lightweight MeshStandardMaterial
               const isTunedArmco = isHungaroringArmco || isSpaArmco || isImolaArmco;
               const isSilverstoneBarrier = isSilverstoneSteel && /^barriers1\./i.test(mName);
+              if (isSilverstoneBarrier) {
+                m.color.setHex(0xd0d4da);
+              } else if (isSpaPitMetal) {
+                m.color.setHex(0xd6dae0);
+              }
               m.metalness = isTunedArmco
                 ? 0.58
-                : isImolaPylonMetal
-                  ? 0.36
-                  : isSilverstoneSteel
-                    ? (isSilverstoneBarrier ? 0.38 : 0.56)
-                    : 0.55;
+                : isSpaPitMetal
+                  ? 0.34
+                  : isImolaPylonMetal
+                    ? 0.36
+                    : isSilverstoneSteel
+                      ? (isSilverstoneBarrier ? 0.36 : 0.56)
+                      : 0.55;
               m.roughness = isTunedArmco
-                ? 0.40
-                : isImolaPylonMetal
-                  ? 0.50
-                  : isSilverstoneSteel
-                    ? (isSilverstoneBarrier ? 0.48 : 0.42)
-                    : 0.44;
+                ? 0.38
+                : isSpaPitMetal
+                  ? 0.42
+                  : isImolaPylonMetal
+                    ? 0.50
+                    : isSilverstoneSteel
+                      ? (isSilverstoneBarrier ? 0.48 : 0.40)
+                      : 0.44;
               m.envMapIntensity = isTunedArmco
-                ? 0.78
-                : isImolaPylonMetal
-                  ? 0.72
-                  : isSilverstoneSteel
-                    ? (isSilverstoneBarrier ? 0.65 : 0.78)
-                    : 0.65;
+                ? 0.86
+                : isSpaPitMetal
+                  ? 0.82
+                  : isImolaPylonMetal
+                    ? 0.72
+                    : isSilverstoneSteel
+                      ? (isSilverstoneBarrier ? 0.70 : 0.84)
+                      : 0.68;
               guardrailMats.push(m);
+              outMat = m;
+            } else if (isSilverstoneTransparentFix) {
+              // Silverstone GLB exports Transparent.001 as opaque pure-black [0,0,0,1]; restore as dark architectural glass
+              m.color.setHex(0x222d3a);
+              m.metalness = 0.24;
+              m.roughness = 0.18;
+              m.envMapIntensity = 0.85;
+              m.transparent = true;
+              m.depthWrite = false;
+              m.opacity = 0.22;
               outMat = m;
             } else if (isHungaroringGlass || isSpaGlass || isSilverstoneGlass || isImolaGlass || isImolaPitGlass) {
               // Keep architectural glass as lightweight reflective MeshStandardMaterial
@@ -1974,15 +2085,16 @@ export function createGlbCircuitWorld(
                 m.opacity = 0.46;
                 m.side = THREE.DoubleSide;
               } else {
-                m.metalness = isSilverstoneGlass ? 0.30 : 0.28;
-                m.roughness = isSpaGlass || isSilverstoneGlass || isImolaGlass ? 0.18 : 0.22;
-                m.envMapIntensity = isSilverstoneGlass ? 0.92 : isSpaGlass || isImolaGlass ? 0.90 : 0.85;
+                m.metalness = isSilverstoneGlass ? 0.32 : 0.28;
+                m.roughness = isSpaGlass || isSilverstoneGlass || isImolaGlass ? 0.16 : 0.20;
+                m.envMapIntensity = isSilverstoneGlass ? 0.96 : isSpaGlass || isImolaGlass ? 0.92 : 0.88;
                 if (mName === 'drs_floor_a_01.001') {
                   // Eliminate z-fighting against coplanar concrete shell (drs_floor_a_01.001_47) on Millennium Tower
                   m.polygonOffset = true;
                   m.polygonOffsetFactor = -1.5;
                   m.polygonOffsetUnits = -2;
                 } else if (isSpaGlass && (mName === 'Glass.005' || mName === 'Glass-blend.005')) {
+                  m.color.setHex(0x1c2632);
                   m.transparent = true;
                   m.depthWrite = false;
                   m.opacity = mName === 'Glass.005' ? 0.62 : 0.50;
@@ -1993,7 +2105,7 @@ export function createGlbCircuitWorld(
                 } else if (isSilverstoneGlass) {
                   if (mName === 'Hotel.glasses.001' || mName === 'Hotel.balcony.glasses.001') {
                     // Replace near-pure-black GLB factor with realistic slate-blue architectural tint
-                    m.color.setHex(0x1b2432);
+                    m.color.setHex(0x1e2c3c);
                   }
                   if (mName === 'Hotel.balcony.glasses.001' || mName === 'NewBridge.glasses.001') {
                     m.transparent = true;
@@ -2015,20 +2127,49 @@ export function createGlbCircuitWorld(
                 circuitId === 'hungaroring' && mName === 'drs_floor_a_01.001_90';
               const isRedSignal = /^red_light(\.\d+)?$/i.test(mName);
               const isGreenSignal = /^green_light(\.\d+)?$/i.test(mName);
-              const isTimingDisplay = circuitId === 'imola' && /^imola_timing_display$/i.test(mName);
+              const isSilverstoneHotelLogo =
+                circuitId === 'silverstone' && /^HotelLogo\.001$/i.test(mName);
+              const isSilverstoneGantryBanner =
+                circuitId === 'silverstone' && /^bridge\.001$/i.test(mName);
+              const isSilverstoneConcreteTrim =
+                circuitId === 'silverstone' &&
+                /^(HotelConcrete|NewBridge\.concrete|NewBridge\.structure)\.001$/i.test(mName);
+              const isSilverstoneTruss =
+                circuitId === 'silverstone' && /^structures\.(001|003)$/i.test(mName);
+              const isHungaroringStartLights =
+                circuitId === 'hungaroring' && mName === 'drs_floor_a_01.001_65';
+              const isHungaroringTimingBoard =
+                circuitId === 'hungaroring' && mName === 'drs_floor_a_01.001_62';
+              const isTimingDisplay =
+                (circuitId === 'imola' && /^imola_timing_display$/i.test(mName)) ||
+                isHungaroringTimingBoard;
               const isImolaTowerOpaque =
                 circuitId === 'imola' && /^tower_(wall|spons)(\.\d+)?$/i.test(mName);
+              const useMapAsEmissiveMask =
+                isRedSignal ||
+                isGreenSignal ||
+                isSilverstoneHotelLogo ||
+                isSilverstoneGantryBanner ||
+                isHungaroringStartLights ||
+                isHungaroringTimingBoard;
+              const lambertColor = isDiss
+                ? new THREE.Color(0x2b3038)
+                : isSilverstoneConcreteTrim
+                  ? new THREE.Color(0xc4cad2)
+                  : isSilverstoneTruss
+                    ? new THREE.Color(0xc8ced6)
+                    : isSilverstoneGantryBanner
+                      ? new THREE.Color(0xbac4d6)
+                      : m.color
+                        ? m.color.clone()
+                        : new THREE.Color(0xffffff);
               const lambert = new THREE.MeshLambertMaterial({
                 name: m.name,
-                color: isDiss
-                  ? new THREE.Color(0x2b3038)
-                  : m.color
-                    ? m.color.clone()
-                    : new THREE.Color(0xffffff),
+                color: lambertColor,
                 map: m.map ?? null,
                 alphaMap: m.alphaMap ?? null,
                 emissive: m.emissive ? m.emissive.clone() : new THREE.Color(0x000000),
-                emissiveMap: m.emissiveMap ?? (isRedSignal || isGreenSignal ? (m.map ?? null) : null),
+                emissiveMap: m.emissiveMap ?? (useMapAsEmissiveMask ? (m.map ?? null) : null),
                 emissiveIntensity: m.emissiveIntensity ?? 1,
                 vertexColors: Boolean(m.vertexColors),
                 transparent: useAlphaCutout ? false : Boolean(m.transparent),
@@ -2073,6 +2214,33 @@ export function createGlbCircuitWorld(
                     overcast: 0.75,
                     golden: 1.15,
                     night: 1.95,
+                  });
+                } else if (isSilverstoneHotelLogo) {
+                  signalLightMats.push({
+                    mat: lambert,
+                    colorHex: 0xffe8c2,
+                    day: 0.06,
+                    overcast: 0.16,
+                    golden: 0.55,
+                    night: 1.05,
+                  });
+                } else if (isSilverstoneGantryBanner) {
+                  signalLightMats.push({
+                    mat: lambert,
+                    colorHex: 0xc2d8ff,
+                    day: 0.04,
+                    overcast: 0.14,
+                    golden: 0.32,
+                    night: 0.62,
+                  });
+                } else if (isHungaroringStartLights) {
+                  signalLightMats.push({
+                    mat: lambert,
+                    colorHex: 0xffd8b0,
+                    day: 0.18,
+                    overcast: 0.32,
+                    golden: 0.62,
+                    night: 1.12,
                   });
                 } else if (isTimingDisplay) {
                   displayMats.push(lambert);
