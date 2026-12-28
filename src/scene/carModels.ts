@@ -8,6 +8,7 @@ import { getSharedMetallicFlakeNormalMap } from './textures';
 import { attachWheelBlurDisc, WheelBlurRig } from './wheelBlur';
 import type { TimeOfDayMode } from './skyShader';
 import type { CarModelKey } from '../sim/carSpecs';
+import type { SoundProfileId } from './audioProfiles';
 
 export type { CarModelKey };
 export type CarSlotKey = CarModelKey;
@@ -308,6 +309,8 @@ export interface CarHeadlightSpec {
 
 export interface CarModelConfig {
   label: string;
+  /** Audio synthesis & sample profile identifier defined in `audioProfiles.ts`. */
+  soundProfile: SoundProfileId;
   path: string;
   targetLength: number;
   rotationY: number;
@@ -386,6 +389,7 @@ const SUPRA_AERO_TRIM_OVERRIDE: MaterialOverride = {
 export const CAR_CONFIGS: Record<CarModelKey, CarModelConfig> = {
   ferrari: {
     label: 'Ferrari 296 GT3',
+    soundProfile: 'v6_biturbo_gt3',
     path: '/models/ferrari_296_gt3_realism.glb',
     targetLength: 4.28,
     // Sketchfab root Node 3 bakes +37.205° oblique yaw; exact correction aligns nose strictly to +Z
@@ -519,6 +523,7 @@ export const CAR_CONFIGS: Record<CarModelKey, CarModelConfig> = {
   },
   lamborghini: {
     label: 'Lamborghini Huracán Super Trofeo',
+    soundProfile: 'v10_na_gt3',
     path: '/models/lamborghini_huracan_trofeo__www.vecarz.com.glb',
     targetLength: 4.32,
     rotationY: 0,
@@ -644,6 +649,7 @@ export const CAR_CONFIGS: Record<CarModelKey, CarModelConfig> = {
   },
   supra: {
     label: 'Toyota GR Supra GT300',
+    soundProfile: 'v8_na_gt300',
     path: '/models/toyotagr_supra_gt300__www.vecarz.com.glb',
     targetLength: 4.24,
     rotationY: 0,
@@ -741,6 +747,7 @@ export const CAR_CONFIGS: Record<CarModelKey, CarModelConfig> = {
   },
   porsche: {
     label: 'Porsche Mission X Concept',
+    soundProfile: 'ev_hyper_single_gear',
     path: '/models/porsche_mission_x_realism.glb',
     targetLength: 4.30,
     rotationY: 0,
@@ -850,6 +857,7 @@ export const CAR_CONFIGS: Record<CarModelKey, CarModelConfig> = {
   },
   porsche992: {
     label: 'Porsche 911 GT3 R (992)',
+    soundProfile: 'flat6_na_gt3',
     path: '/models/porsche_992_gt3_r.glb',
     targetLength: 4.30,
     rotationY: 0,
@@ -961,6 +969,7 @@ export const CAR_CONFIGS: Record<CarModelKey, CarModelConfig> = {
   },
   mustang24: {
     label: "Ford Mustang GT3 '24",
+    soundProfile: 'v8_crossplane_gt3',
     path: '/models/ford_mustang_gt3_2024.glb',
     targetLength: 4.38,
     rotationY: 0,
@@ -1059,6 +1068,7 @@ export const CAR_CONFIGS: Record<CarModelKey, CarModelConfig> = {
   },
   mustang: {
     label: 'Ford Mustang GT3 Cup',
+    soundProfile: 'v8_crossplane_cup',
     path: '/models/ford_mustang_gt3.glb',
     targetLength: 4.38,
     rotationY: 0,
@@ -1158,6 +1168,7 @@ export const CAR_CONFIGS: Record<CarModelKey, CarModelConfig> = {
   },
   bmw: {
     label: 'BMW M Hybrid V8',
+    soundProfile: 'v8_biturbo_lmdh_hybrid',
     path: '/models/bmw_m_hybrid_v8.glb',
     targetLength: 4.54,
     rotationY: 0,
@@ -1265,6 +1276,7 @@ export const CAR_CONFIGS: Record<CarModelKey, CarModelConfig> = {
   },
   corvette: {
     label: 'Corvette C8.R GT3',
+    soundProfile: 'v8_flatplane_gt3',
     path: '/models/corvette_c8r_gt3.glb',
     targetLength: 4.34,
     rotationY: 0,
@@ -1367,6 +1379,7 @@ export const CAR_CONFIGS: Record<CarModelKey, CarModelConfig> = {
   },
   bmwm4: {
     label: 'BMW M4 GT3 EVO',
+    soundProfile: 'i6_biturbo_s58',
     path: '/models/bmw_m4_gt3_evo.glb',
     targetLength: 4.38,
     rotationY: 0,
@@ -1505,6 +1518,7 @@ export const CAR_CONFIGS: Record<CarModelKey, CarModelConfig> = {
   },
   rb22: {
     label: 'Red Bull RB22 (F1 2026)',
+    soundProfile: 'v6_f1_2026_hybrid',
     path: '/models/redbull_rb22.glb',
     targetLength: 4.90,
     rotationY: 0,
@@ -1661,6 +1675,7 @@ export const CAR_CONFIGS: Record<CarModelKey, CarModelConfig> = {
   },
   apex1000: {
     label: 'APEX X-1000 HYPER',
+    soundProfile: 'v12_hyper_hybrid',
     path: '/models/2023_porsche_mission_x_concept.glb',
     targetLength: 4.38,
     rotationY: 0,

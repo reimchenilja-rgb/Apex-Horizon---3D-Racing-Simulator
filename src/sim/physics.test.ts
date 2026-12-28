@@ -2384,3 +2384,121 @@ test('#T-001: Registered Imola props stop a 140 km/h car physically and honor co
   wallIndex.clear();
   assert.equal(wallIndex.getSegmentCount(), 0);
 });
+
+test('Supra GT300 engineLabel is 5.4L V8 GT300', () => {
+  const supra = CAR_SPECS.find((c) => c.modelKey === 'supra');
+  assert.ok(supra, 'Expected supra spec in CAR_SPECS');
+  assert.equal(supra.engineLabel, '5.4L V8 GT300');
+});
+
+test('VehicleState telemetry fields: defaults, revLimiterActive, shiftCutActive, wheelLockIntensity, wheelSpinIntensity, impactKind, wallScrapeIntensity', () => {
+  const tr = createGlbCircuitTrack('imola', GLB_CIRCUIT_CONTROL_POINTS.imola, { x: 203.7, z: -384.6 });
+  const spec = CAR_SPECS.find((c) => c.modelKey === 'supra')!;
+  const start = tr.samples[0];
+  const car = createVehicleState('tel-test', spec, start.x, start.y, start.z, Math.atan2(start.tx, start.tz), true);
+
+  // Defaults
+  assert.equal(car.revLimiterActive, false);
+  assert.equal(car.shiftCutActive, false);
+  assert.equal(car.wheelLockIntensity, 0);
+  assert.equal(car.wheelSpinIntensity, 0);
+  assert.equal(car.impactKind, 'none');
+  assert.equal(car.wallScrapeIntensity, 0);
+
+  // revLimiterActive near maxRpm (match wheel speed in gear 6 so RPM stays at redline)
+  const fwdXInit = Math.sin(car.heading);
+  const fwdZInit = Math.cos(car.heading);
+  car.vx = fwdXInit * 95;
+  car.vz = fwdZInit * 95;
+  car.speedMs = 95;
+  car.speedKmh = 95 * 3.6;
+  car.rpm = spec.maxRpm - 50;
+  car.gear = 6;
+  stepVehiclePhysics(
+    car,
+    { throttle: 1, brake: 0, steer: 0, handbrake: false },
+    tr,
+    { ...defaultAssists },
+    1 / 60,
+  );
+  assert.equal(car.revLimiterActive, true, 'Expected revLimiterActive when RPM >= maxRpm - 140');
+
+  // shiftCutActive when shiftCooldown > 0
+  car.shiftCooldown = 0.12;
+  stepVehiclePhysics(
+    car,
+    { throttle: 1, brake: 0, steer: 0, handbrake: false },
+    tr,
+    { ...defaultAssists },
+    1 / 60,
+  );
+  assert.equal(car.shiftCutActive, true, 'Expected shiftCutActive while shiftCooldown > 0');
+
+  // wheelLockIntensity under hard no-ABS braking
+  const fwdX = Math.sin(car.heading);
+  const fwdZ = Math.cos(car.heading);
+  car.vx = fwdX * 45;
+  car.vz = fwdZ * 45;
+  car.speedMs = 45;
+  car.speedKmh = 45 * 3.6;
+  let maxLock = 0;
+  for (let i = 0; i < 20; i++) {
+    stepVehiclePhysics(
+      car,
+      { throttle: 0, brake: 1, steer: 0, handbrake: false },
+      tr,
+      { ...defaultAssists, abs: false },
+      1 / 60,
+    );
+    if (car.wheelLockIntensity > maxLock) maxLock = car.wheelLockIntensity;
+  }
+  assert.ok(maxLock > 0 && maxLock <= 1, `Expected wheelLockIntensity in (0, 1], got ${maxLock}`);
+
+  // wheelSpinIntensity stays in [0, 1] under full throttle from low speed
+  car.vx = fwdX * 10;
+  car.vz = fwdZ * 10;
+  car.speedMs = 10;
+  car.speedKmh = 36;
+  car.gear = 1;
+  car.shiftCooldown = 0;
+  stepVehiclePhysics(
+    car,
+    { throttle: 1, brake: 0, steer: 0, handbrake: false },
+    tr,
+    { ...defaultAssists, tcs: false },
+    1 / 60,
+  );
+  assert.ok(car.wheelSpinIntensity >= 0 && car.wheelSpinIntensity <= 1, `Expected wheelSpinIntensity in [0, 1], got ${car.wheelSpinIntensity}`);
+
+  // Wall impact sets impactKind='wall' and wallScrapeIntensity > 0, then decays
+  const rx = start.rx;
+  const rz = start.rz;
+  car.x = start.x + rx * (tr.barrierHalfWidth + 1);
+  car.z = start.z + rz * (tr.barrierHalfWidth + 1);
+  car.vx = start.tx * 20 + rx * 6;
+  car.vz = start.tz * 20 + rz * 6;
+  stepVehiclePhysics(car, { throttle: 0, brake: 0, steer: 0, handbrake: false }, tr, defaultAssists, 1 / 60);
+  assert.equal(car.impactKind, 'wall');
+  assert.ok(car.wallScrapeIntensity >= 0 && car.wallScrapeIntensity <= 1, `Expected wallScrapeIntensity in [0, 1], got ${car.wallScrapeIntensity}`);
+
+  // Wall scrape intensity decays to 0 when off the wall
+  car.wallScrapeIntensity = 0.8;
+  car.x = start.x;
+  car.z = start.z;
+  stepVehiclePhysics(car, { throttle: 0, brake: 0, steer: 0, handbrake: false }, tr, defaultAssists, 1 / 60);
+  assert.equal(car.impactKind, 'none');
+  assert.ok(car.wallScrapeIntensity < 0.8 && car.wallScrapeIntensity >= 0, 'Expected wallScrapeIntensity to decay when off the wall');
+
+  // Car-to-car impact sets impactKind='car'
+  const other = createVehicleState('tel-other', spec, start.x, start.y, start.z + 1.5, 0, false);
+  car.x = start.x;
+  car.z = start.z;
+  car.heading = 0;
+  car.vx = 0;
+  car.vz = 15;
+  other.vx = 0;
+  other.vz = 0;
+  resolveCarToCarCollision(car, other);
+  assert.equal(car.impactKind, 'car');
+  assert.equal(other.impactKind, 'car');
+});

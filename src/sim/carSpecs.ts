@@ -174,7 +174,7 @@ export const CAR_SPECS: readonly CarSpec[] = [
     modelKey: 'supra',
     name: 'TOYOTA GR SUPRA GT300',
     subtitle: 'RWD GT300 · Agiler Grenzbereich',
-    engineLabel: 'I6 TURBO GT300',
+    engineLabel: '5.4L V8 GT300',
     classTag: 'GT300 · 845',
     drivetrain: 'RWD',
     bodyStyle: 'drift',

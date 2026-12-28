@@ -59,7 +59,13 @@ import { buildProceduralCar, CarRig, syncCarRigToPhysics } from './carMesh';
 import { CAR_CONFIGS, CarModelKey, loadCarModelRig, PlayerPaintId } from './carModels';
 import { buildTrackWorld, TrackWorldBundle } from './trackMesh';
 import { RacingEffectsPool } from './effects';
-import { RacingAudioEngine } from './audio';
+import {
+  AI_AUDIO_VOICE_COUNT,
+  AiAudioVehicleSample,
+  AudioFrameInput,
+  AudioImpactKind,
+  RacingAudioEngine,
+} from './audio';
 import {
   bakeSkyEnvironment,
   bakeStudioEnvironment,
@@ -485,6 +491,53 @@ export class RacingEngine {
   private lastRenderCpuMs = 0;
   private lastFrameMs = 0;
   private audioUnlockedByGesture = false;
+  private readonly aiAudioSlots: AiAudioVehicleSample[] = Array.from(
+    { length: AI_AUDIO_VOICE_COUNT },
+    () => ({
+      active: false,
+      x: 0,
+      z: 0,
+      vx: 0,
+      vz: 0,
+      rpm: 0,
+      maxRpm: 8000,
+      speedKmh: 0,
+      modelKey: 'ferrari' as CarModelKey,
+      soundProfile: undefined,
+    }),
+  );
+  private readonly aiAudioNearestIdx = new Int32Array(AI_AUDIO_VOICE_COUNT);
+  private readonly aiAudioNearestDistSq = new Float64Array(AI_AUDIO_VOICE_COUNT);
+  private readonly audioFrameInput: AudioFrameInput = {
+    rpm: 0,
+    maxRpm: 8000,
+    throttle: 0,
+    tireSlipIntensity: 0,
+    onGravel: false,
+    speedKmh: 0,
+    onCurb: false,
+    bodyStyle: 'supercar',
+    modelKey: 'ferrari',
+    soundProfile: CAR_CONFIGS.ferrari.soundProfile,
+    slipstreamFactor: 0,
+    cameraMode: 'chase',
+    dt: 0.016,
+    gear: 1,
+    surface: 'asphalt',
+    brakeApplied: 0,
+    shiftCutActive: false,
+    revLimiterActive: false,
+    wheelLockIntensity: 0,
+    wheelSpinIntensity: 0,
+    wallScrapeIntensity: 0,
+    listenerX: 0,
+    listenerZ: 0,
+    listenerVx: 0,
+    listenerVz: 0,
+    listenerHeading: 0,
+    aiVehicles: undefined,
+    aiVehicleCount: 0,
+  };
   private motionBlurEnabled: boolean = RADIAL_BLUR_CONFIG.enabledByDefault;
   private smoothedMotionBlur = 0;
   private readonly _prevCamForward = new THREE.Vector3(0, 0, 1);
@@ -790,6 +843,7 @@ export class RacingEngine {
     window.addEventListener('keyup', this.handleKeyUp);
     window.addEventListener('blur', this.handleWindowBlur);
     window.addEventListener('pointerdown', this.handleFirstUserGesture, { passive: true });
+    window.addEventListener('touchstart', this.handleFirstUserGesture, { passive: true });
     window.addEventListener('keydown', this.handleFirstUserGesture, { passive: true });
     document.addEventListener('visibilitychange', this.handleVisibilityChange);
 
@@ -3187,12 +3241,71 @@ export class RacingEngine {
   }
 
   private handleFirstUserGesture = (): void => {
-    if (this.audioUnlockedByGesture) return;
-    this.audioUnlockedByGesture = true;
+    if (this.audioUnlockedByGesture && (!this.audio.needsUnlock() || this.phase !== 'playing')) {
+      return;
+    }
     this.audio.unlock();
-    window.removeEventListener('pointerdown', this.handleFirstUserGesture);
-    window.removeEventListener('keydown', this.handleFirstUserGesture);
+    if (!this.audio.needsUnlock()) {
+      this.audioUnlockedByGesture = true;
+    }
   };
+
+  private populateAiProximityAudio(player: VehicleState): void {
+    const k = AI_AUDIO_VOICE_COUNT;
+    const idxArr = this.aiAudioNearestIdx;
+    const distArr = this.aiAudioNearestDistSq;
+    for (let s = 0; s < k; s++) {
+      idxArr[s] = -1;
+      distArr[s] = Infinity;
+    }
+
+    for (let i = 1; i < this.vehicles.length; i++) {
+      const v = this.vehicles[i];
+      const dx = v.x - player.x;
+      const dz = v.z - player.z;
+      const d2 = dx * dx + dz * dz;
+      if (d2 >= distArr[k - 1]) continue;
+      let pos = k - 1;
+      while (pos > 0 && d2 < distArr[pos - 1]) {
+        distArr[pos] = distArr[pos - 1];
+        idxArr[pos] = idxArr[pos - 1];
+        pos--;
+      }
+      distArr[pos] = d2;
+      idxArr[pos] = i;
+    }
+
+    let count = 0;
+    for (let s = 0; s < k; s++) {
+      const vIdx = idxArr[s];
+      const slot = this.aiAudioSlots[s];
+      if (vIdx < 0) {
+        slot.active = false;
+        continue;
+      }
+      const v = this.vehicles[vIdx];
+      slot.active = true;
+      slot.x = v.x;
+      slot.z = v.z;
+      slot.vx = v.vx;
+      slot.vz = v.vz;
+      slot.rpm = v.rpm;
+      slot.maxRpm = v.spec.maxRpm;
+      slot.speedKmh = v.speedKmh;
+      slot.modelKey = v.spec.modelKey;
+      slot.soundProfile = CAR_CONFIGS[v.spec.modelKey].soundProfile;
+      count++;
+    }
+
+    const afi = this.audioFrameInput;
+    afi.listenerX = player.x;
+    afi.listenerZ = player.z;
+    afi.listenerVx = player.vx;
+    afi.listenerVz = player.vz;
+    afi.listenerHeading = player.heading;
+    afi.aiVehicles = this.aiAudioSlots;
+    afi.aiVehicleCount = count;
+  }
 
   private resetCameraOrbit(instant = false): void {
     if (instant) {
@@ -3989,19 +4102,30 @@ export class RacingEngine {
         player.spec.idleRpm +
         playerCtrl.throttle * (player.spec.redlineRpm * 0.86 - player.spec.idleRpm);
       player.rpm += (targetRev - player.rpm) * (1 - Math.exp(-10 * dt));
-      this.audio.updateContinuous(
-        player.rpm,
-        player.spec.maxRpm,
-        player.throttleApplied,
-        0,
-        false,
-        0,
-        false,
-        player.spec.bodyStyle,
-        player.spec.modelKey,
-        0,
-        this.cameraMode,
-      );
+      const afi = this.audioFrameInput;
+      afi.dt = dt;
+      afi.rpm = player.rpm;
+      afi.maxRpm = player.spec.maxRpm;
+      afi.throttle = player.throttleApplied;
+      afi.tireSlipIntensity = 0;
+      afi.onGravel = false;
+      afi.speedKmh = 0;
+      afi.onCurb = false;
+      afi.bodyStyle = player.spec.bodyStyle;
+      afi.modelKey = player.spec.modelKey;
+      afi.soundProfile = CAR_CONFIGS[player.spec.modelKey].soundProfile;
+      afi.slipstreamFactor = 0;
+      afi.cameraMode = this.cameraMode;
+      afi.gear = player.gear;
+      afi.surface = player.surface;
+      afi.brakeApplied = playerCtrl.brake;
+      afi.shiftCutActive = false;
+      afi.revLimiterActive = false;
+      afi.wheelLockIntensity = 0;
+      afi.wheelSpinIntensity = 0;
+      afi.wallScrapeIntensity = 0;
+      this.populateAiProximityAudio(player);
+      this.audio.updateFrame(afi);
       if (this.startCountdownRemaining <= 0) {
         this.audio.playStartBeep(true);
         this.startGoFlashTimer = 0.9;
@@ -4022,12 +4146,14 @@ export class RacingEngine {
     for (const v of this.vehicles) {
       v.lastImpactIntensity = 0;
       v.lastImpactSpeedMs = 0;
+      v.impactKind = 'none';
       v.justShifted = false;
       v.backfirePulse = Math.max(0, v.backfirePulse - dt * 5);
     }
     this.damageDeformCooldown = Math.max(0, this.damageDeformCooldown - dt);
     let bestPlayerImpactSpeed = 0;
     let bestPlayerImpactIntensity = 0;
+    let bestPlayerImpactKind: AudioImpactKind = 'none';
     let bestImpactWX = player.x;
     let bestImpactWY = player.y + 0.55;
     let bestImpactWZ = player.z;
@@ -4048,6 +4174,11 @@ export class RacingEngine {
     let frameAbs = false;
     let frameTcs = false;
     let frameEsc = false;
+    let frameRevLimiter = false;
+    let frameShiftCut = false;
+    let frameWheelLock = 0;
+    let frameWheelSpin = 0;
+    let frameWallScrape = 0;
 
     while (
       this.physicsAccumulator >= FIXED_DT &&
@@ -4110,6 +4241,7 @@ export class RacingEngine {
             if (c.impactSpeedMs > bestPlayerImpactSpeed) {
               bestPlayerImpactSpeed = c.impactSpeedMs;
               bestPlayerImpactIntensity = Math.max(bestPlayerImpactIntensity, intensity);
+              bestPlayerImpactKind = 'car';
               bestImpactWX = c.worldX;
               bestImpactWY = c.worldY;
               bestImpactWZ = c.worldZ;
@@ -4143,6 +4275,11 @@ export class RacingEngine {
       if (player.absActive) frameAbs = true;
       if (player.tcsActive) frameTcs = true;
       if (player.escActive) frameEsc = true;
+      if (player.revLimiterActive) frameRevLimiter = true;
+      if (player.shiftCutActive) frameShiftCut = true;
+      if (player.wheelLockIntensity > frameWheelLock) frameWheelLock = player.wheelLockIntensity;
+      if (player.wheelSpinIntensity > frameWheelSpin) frameWheelSpin = player.wheelSpinIntensity;
+      if (player.wallScrapeIntensity > frameWallScrape) frameWallScrape = player.wallScrapeIntensity;
 
       this.physicsAccumulator -= FIXED_DT;
       substeps++;
@@ -4152,6 +4289,11 @@ export class RacingEngine {
       player.absActive = frameAbs;
       player.tcsActive = frameTcs;
       player.escActive = frameEsc;
+      player.revLimiterActive = frameRevLimiter;
+      player.shiftCutActive = frameShiftCut;
+      player.wheelLockIntensity = frameWheelLock;
+      player.wheelSpinIntensity = frameWheelSpin;
+      player.wallScrapeIntensity = frameWallScrape;
     }
 
     // Emit continuous fading ribbon skidmarks, subtle drift smoke & rear diffuser sparks
@@ -4255,6 +4397,7 @@ export class RacingEngine {
     if (player.lastImpactSpeedMs > bestPlayerImpactSpeed) {
       bestPlayerImpactSpeed = player.lastImpactSpeedMs;
       bestPlayerImpactIntensity = Math.max(bestPlayerImpactIntensity, player.lastImpactIntensity);
+      bestPlayerImpactKind = player.impactKind !== 'none' ? player.impactKind : 'wall';
       bestImpactWX = player.lastImpactWorldX;
       bestImpactWY = player.lastImpactWorldY;
       bestImpactWZ = player.lastImpactWorldZ;
@@ -4272,7 +4415,7 @@ export class RacingEngine {
       this.trauma = Math.min(1, this.trauma + hitInt * 0.72);
       this.crashShakeTimer = 0.28;
       this.crashShakeAmp = Math.min(0.24, hitInt * 0.22);
-      this.audio.playImpact(hitInt);
+      this.audio.playImpact(hitInt, bestPlayerImpactSpeed, bestPlayerImpactKind);
       if (this.gameSettings.particleQuality !== 'off') {
         this.effects.emitImpactSparks(
           bestImpactWX,
@@ -4318,7 +4461,13 @@ export class RacingEngine {
     if (player.justShifted) {
       const isDownshift = player.gear < this.prevPlayerGear && player.gear > 0;
       const rpmNorm = Math.max(0, Math.min(1, player.rpm / Math.max(1000, player.spec.maxRpm)));
-      this.audio.playShiftPop(isDownshift, rpmNorm, player.spec.modelKey, player.throttleApplied);
+      this.audio.playShiftPop(
+        isDownshift,
+        rpmNorm,
+        player.spec.modelKey,
+        player.throttleApplied,
+        CAR_CONFIGS[player.spec.modelKey].soundProfile,
+      );
     }
     this.prevPlayerGear = player.gear;
 
@@ -4389,7 +4538,7 @@ export class RacingEngine {
       this.audio.playLapChime(false);
     }
 
-    // 6. Continuous multi-layer audio coupled to real tire slip, drift angle & active camera
+    // 6. Continuous multi-layer 0-GC audio coupled to real tire slip, surface, shift/limiter & AI proximity
     const driftSlipFactor =
       player.surface === 'asphalt' || player.surface === 'curb'
         ? Math.min(1, Math.max(0, (Math.abs(player.driftAngleDeg) - 4) / 26))
@@ -4402,19 +4551,30 @@ export class RacingEngine {
             player.surface === 'gravel' ? Math.min(1, player.speedMs / 25) : 0,
           )
         : 0;
-    this.audio.updateContinuous(
-      player.rpm,
-      player.spec.maxRpm,
-      player.throttleApplied,
-      tireSlipAudio,
-      player.surface === 'gravel' || player.surface === 'grass',
-      player.speedKmh,
-      player.surface === 'curb',
-      player.spec.bodyStyle,
-      player.spec.modelKey,
-      player.slipstreamFactor,
-      this.cameraMode,
-    );
+    const afi = this.audioFrameInput;
+    afi.dt = dt;
+    afi.rpm = player.rpm;
+    afi.maxRpm = player.spec.maxRpm;
+    afi.throttle = player.throttleApplied;
+    afi.tireSlipIntensity = tireSlipAudio;
+    afi.onGravel = player.surface === 'gravel' || player.surface === 'grass';
+    afi.speedKmh = player.speedKmh;
+    afi.onCurb = player.surface === 'curb';
+    afi.bodyStyle = player.spec.bodyStyle;
+    afi.modelKey = player.spec.modelKey;
+    afi.soundProfile = CAR_CONFIGS[player.spec.modelKey].soundProfile;
+    afi.slipstreamFactor = player.slipstreamFactor;
+    afi.cameraMode = this.cameraMode;
+    afi.gear = player.gear;
+    afi.surface = player.surface;
+    afi.brakeApplied = player.brakeApplied;
+    afi.shiftCutActive = player.shiftCutActive;
+    afi.revLimiterActive = player.revLimiterActive;
+    afi.wheelLockIntensity = player.wheelLockIntensity;
+    afi.wheelSpinIntensity = player.wheelSpinIntensity;
+    afi.wallScrapeIntensity = player.wallScrapeIntensity;
+    this.populateAiProximityAudio(player);
+    this.audio.updateFrame(afi);
 
     // 7. Emit throttled HUD telemetry (~24 Hz; forced immediately on lap/race events)
     this.emitTelemetry(raceResult.raceJustFinished || raceResult.lapCompletedByPlayer);
@@ -4553,6 +4713,7 @@ export class RacingEngine {
     window.removeEventListener('keyup', this.handleKeyUp);
     window.removeEventListener('blur', this.handleWindowBlur);
     window.removeEventListener('pointerdown', this.handleFirstUserGesture);
+    window.removeEventListener('touchstart', this.handleFirstUserGesture);
     window.removeEventListener('keydown', this.handleFirstUserGesture);
     document.removeEventListener('visibilitychange', this.handleVisibilityChange);
 

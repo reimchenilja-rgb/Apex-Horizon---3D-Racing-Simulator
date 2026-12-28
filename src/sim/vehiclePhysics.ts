@@ -221,6 +221,10 @@ export interface VehicleState {
   absActive: boolean;
   tcsActive: boolean;
   escActive: boolean;
+  revLimiterActive: boolean;
+  shiftCutActive: boolean;
+  wheelLockIntensity: number; // 0..1 brake slip / lockup intensity
+  wheelSpinIntensity: number; // 0..1 drive slip / wheelspin intensity
   wrongWay: boolean;
   brakeTemp: number; // 0..1 rotor heat for visual glow
   reverseHoldTimer: number; // seconds brake held near standstill for auto-reverse hysteresis
@@ -238,6 +242,8 @@ export interface VehicleState {
   // Impact feedback & progressive vehicle damage (consumed by renderer/audio/HUD)
   lastImpactIntensity: number; // 0..1
   lastImpactSpeedMs: number;
+  impactKind: 'wall' | 'car' | 'none';
+  wallScrapeIntensity: number; // 0..1 sliding wall contact intensity
   lastImpactWorldX: number;
   lastImpactWorldY: number;
   lastImpactWorldZ: number;
@@ -370,6 +376,10 @@ export function createVehicleState(
     absActive: false,
     tcsActive: false,
     escActive: false,
+    revLimiterActive: false,
+    shiftCutActive: false,
+    wheelLockIntensity: 0,
+    wheelSpinIntensity: 0,
     wrongWay: false,
     brakeTemp: 0,
     reverseHoldTimer: 0,
@@ -385,6 +395,8 @@ export function createVehicleState(
     lastSafeT: 0,
     lastImpactIntensity: 0,
     lastImpactSpeedMs: 0,
+    impactKind: 'none',
+    wallScrapeIntensity: 0,
     lastImpactWorldX: x,
     lastImpactWorldY: y,
     lastImpactWorldZ: z,
@@ -556,6 +568,8 @@ export function resetVehicleDamage(v: VehicleState): void {
   v.damageCooldown = 0;
   v.lastImpactIntensity = 0;
   v.lastImpactSpeedMs = 0;
+  v.impactKind = 'none';
+  v.wallScrapeIntensity = 0;
 }
 
 export interface OpenWorldCornerHit {
@@ -598,6 +612,7 @@ export function stepVehiclePhysics(
   const dt = Math.min(Math.max(rawDt, 0), MAX_FRAME_DT);
   state.lastImpactIntensity = 0;
   state.lastImpactSpeedMs = 0;
+  state.impactKind = 'none';
   state.justShifted = false;
   state.backfirePulse = Math.max(0, state.backfirePulse - dt * 5);
 
@@ -608,6 +623,10 @@ export function stepVehiclePhysics(
   let frameAbs = false;
   let frameTcs = false;
   let frameEsc = false;
+  let frameRevLimiter = false;
+  let frameShiftCut = false;
+  let frameWheelLock = 0;
+  let frameWheelSpin = 0;
 
   while (remaining > 1e-6) {
     const h = Math.min(remaining, FIXED_DT);
@@ -615,12 +634,20 @@ export function stepVehiclePhysics(
     if (state.absActive) frameAbs = true;
     if (state.tcsActive) frameTcs = true;
     if (state.escActive) frameEsc = true;
+    if (state.revLimiterActive) frameRevLimiter = true;
+    if (state.shiftCutActive) frameShiftCut = true;
+    if (state.wheelLockIntensity > frameWheelLock) frameWheelLock = state.wheelLockIntensity;
+    if (state.wheelSpinIntensity > frameWheelSpin) frameWheelSpin = state.wheelSpinIntensity;
     remaining -= h;
   }
 
   state.absActive = frameAbs;
   state.tcsActive = frameTcs;
   state.escActive = frameEsc;
+  state.revLimiterActive = frameRevLimiter;
+  state.shiftCutActive = frameShiftCut;
+  state.wheelLockIntensity = frameWheelLock;
+  state.wheelSpinIntensity = frameWheelSpin;
   return proj;
 }
 
@@ -905,8 +932,12 @@ export function stepSubstep(
   const rrLoad = Math.max(400, rearAxleLoad * 0.5 + latTransfer * 0.52);
 
   // Engine drive force at contact patch + light engine braking when coasting off-throttle
-  const revLimiterCut = s.rpm >= spec.maxRpm - 140 ? HANDLING_CONFIG.drivetrain.revLimiterCut : 1.0;
-  const shiftCut = s.shiftCooldown > 0 ? HANDLING_CONFIG.drivetrain.upshiftTorqueCut : 1.0;
+  const isRevLimiterActive = s.rpm >= spec.maxRpm - 140;
+  const revLimiterCut = isRevLimiterActive ? HANDLING_CONFIG.drivetrain.revLimiterCut : 1.0;
+  const isShiftCutActive = s.shiftCooldown > 0;
+  const shiftCut = isShiftCutActive ? HANDLING_CONFIG.drivetrain.upshiftTorqueCut : 1.0;
+  s.revLimiterActive = isRevLimiterActive;
+  s.shiftCutActive = isShiftCutActive;
   const torqueDamageMult = 1 - 0.15 * damageOver50;
   const engineTorque =
     spec.peakTorqueNm * evaluateTorqueCurve(spec, s.rpm) * throttle * revLimiterCut * shiftCut * torqueDamageMult;
@@ -972,6 +1003,8 @@ export function stepSubstep(
   let frontSlipTelemetry = 0;
   let rearSlipTelemetry = 0;
   let anyWheelLockedOrSpinning = false;
+  let maxWheelLock = 0;
+  let maxWheelSpin = 0;
 
   for (let w = 0; w < 4; w++) {
     const isFront = w < 2;
@@ -1076,6 +1109,20 @@ export function stepSubstep(
         handbrakeSlide;
     if (wheelLocked || rearSpin) anyWheelLockedOrSpinning = true;
 
+    const lockTerm = wheelLocked
+      ? Math.min(1, speed / 8)
+      : brake > 0.15 && speed > 4
+        ? Math.min(1, Math.max(0, (longUse - 0.72) / 0.25))
+        : 0;
+    if (lockTerm > maxWheelLock) maxWheelLock = lockTerm;
+
+    const spinTerm = rearSpin
+      ? Math.min(1, 0.55 + Math.max(0, Math.abs(rawDriveW) / Math.max(1, peakGrip) - 1.02) * 0.9)
+      : throttle > 0.15 && speed > 2 && Math.abs(driveW) > 0
+        ? Math.min(1, Math.max(0, (longUse - 0.75) / 0.20))
+        : 0;
+    if (spinTerm > maxWheelSpin) maxWheelSpin = spinTerm;
+
     wt.loadN = load;
     wt.slipAngleRad = wt.effectiveSlipAngleRad;
     wt.slipRatio = longUse;
@@ -1097,6 +1144,9 @@ export function stepSubstep(
     const wDir = vLong >= -0.05 ? 1 : -1;
     wt.spinAngleRad += ((wDir * (wt.wheelSpeedKmh / 3.6)) / spec.wheelRadiusM) * dt;
   }
+
+  s.wheelLockIntensity = maxWheelLock;
+  s.wheelSpinIntensity = maxWheelSpin;
 
   // Rolling resistance + subtle slope gravity component along track tangent
   const rollingResist =
@@ -1302,6 +1352,7 @@ export function stepSubstep(
       }
       if (impactSpeed > s.lastImpactSpeedMs) {
         s.lastImpactSpeedMs = impactSpeed;
+        s.impactKind = 'wall';
         s.lastImpactWorldX = s.x + cx;
         s.lastImpactWorldY = s.y + 0.55;
         s.lastImpactWorldZ = s.z + cz;
@@ -1319,6 +1370,7 @@ export function stepSubstep(
     }
   }
   // 8 horizontal bumper-height raycasts against true 3D steep walls/guardrails/tire stacks (GLB maps)
+  let wallContactScrape = 0;
   if (openWorld?.raycastWall) {
     const diagLen = Math.hypot(0.85, 0.52);
     const diagFwd = 0.85 / diagLen;
@@ -1371,6 +1423,9 @@ export function stepSubstep(
         const tz = bestHit.nx;
         const vt = s.vx * tx + s.vz * tz;
         const newVt = vt * 0.92;
+        if (Math.abs(vt) > 1.5) {
+          wallContactScrape = Math.max(wallContactScrape, Math.min(1, Math.abs(vt) / 28));
+        }
         s.vx += (newVt - vt) * tx;
         s.vz += (newVt - vt) * tz;
 
@@ -1385,6 +1440,7 @@ export function stepSubstep(
         if (intensity > s.lastImpactIntensity) s.lastImpactIntensity = intensity;
         if (impactSpeed > s.lastImpactSpeedMs) {
           s.lastImpactSpeedMs = impactSpeed;
+          s.impactKind = 'wall';
           s.lastImpactWorldX = bestHit.hitX;
           s.lastImpactWorldY = s.y + 0.55;
           s.lastImpactWorldZ = bestHit.hitZ;
@@ -1458,6 +1514,9 @@ export function stepSubstep(
         const tz = nx;
         const vt = s.vx * tx + s.vz * tz;
         const newVt = vt * 0.90;
+        if (Math.abs(vt) > 1.5) {
+          wallContactScrape = Math.max(wallContactScrape, Math.min(1, Math.abs(vt) / 28));
+        }
         s.vx += (newVt - vt) * tx;
         s.vz += (newVt - vt) * tz;
         s.yawRate *= 0.78;
@@ -1469,6 +1528,7 @@ export function stepSubstep(
           const pSin = Math.sin(s.heading);
           const pCos = Math.cos(s.heading);
           s.lastImpactSpeedMs = impactSpeed;
+          s.impactKind = 'wall';
           s.lastImpactWorldX = s.x - nx * CAR_COLLISION_BOX.halfWidth;
           s.lastImpactWorldY = s.y + 0.55;
           s.lastImpactWorldZ = s.z - nz * CAR_COLLISION_BOX.halfWidth;
@@ -1483,6 +1543,12 @@ export function stepSubstep(
         }
       }
     }
+  }
+
+  if (wallContactScrape > 0) {
+    s.wallScrapeIntensity = Math.max(s.wallScrapeIntensity, wallContactScrape);
+  } else if (s.wallScrapeIntensity > 0) {
+    s.wallScrapeIntensity = Math.max(0, s.wallScrapeIntensity - dt * 6);
   }
 
   let postProj: TrackProjection;
@@ -1880,6 +1946,7 @@ export function resolveCarToCarCollision(
 
   if (impactSpeedMs > a.lastImpactSpeedMs) {
     a.lastImpactSpeedMs = impactSpeedMs;
+    a.impactKind = 'car';
     a.lastImpactWorldX = worldX;
     a.lastImpactWorldY = worldY;
     a.lastImpactWorldZ = worldZ;
@@ -1889,6 +1956,7 @@ export function resolveCarToCarCollision(
   }
   if (impactSpeedMs > b.lastImpactSpeedMs) {
     b.lastImpactSpeedMs = impactSpeedMs;
+    b.impactKind = 'car';
     b.lastImpactWorldX = worldX;
     b.lastImpactWorldY = worldY;
     b.lastImpactWorldZ = worldZ;
