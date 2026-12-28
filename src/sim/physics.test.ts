@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import * as THREE from 'three';
 import { CAR_SPECS, evaluateTorqueCurve } from './carSpecs';
 import { createGlbCircuitTrack, RaceTrack, RUNOFF_HALF_WIDTH, TRACK_HALF_WIDTH, TRACK_PRESETS } from './track';
 import { GLB_CIRCUIT_CONTROL_POINTS } from './glbCircuitLines';
@@ -13,7 +14,18 @@ import {
   WHEEL_BLUR_START_KMH,
 } from '../scene/wheelBlur';
 import { computeLayerPlaybackRate, computeRpmLayerWeights } from '../scene/audio';
-import { isCircuitComingSoon, isExcludedWallName } from '../scene/glbCircuitWorld';
+import {
+  createWallCollisionGrid,
+  isCircuitComingSoon,
+  isExcludedWallName,
+} from '../scene/glbCircuitWorld';
+import {
+  buildPropWorldWallSegments,
+  COLLIDABLE_IMOLA_PROP_KEYS,
+  computeGeometriesSlabFootprint,
+  IMOLA_PROP_SLAB_HI,
+  IMOLA_PROP_SLAB_LO,
+} from '../scene/imolaTracksideDetails';
 import { TIME_OF_DAY_PRESETS } from '../scene/skyShader';
 import {
   CAR_COLLISION_BOX,
@@ -1594,6 +1606,76 @@ test('6 horizontal bumper raycasts bounce player off real 3D wall at 280+ km/h w
   assert.ok(player.damage > 0, 'Expected real 3D wall impact to register bodywork damage');
 });
 
+test('Front- and rear-center bumper raycasts bounce off a 0.8 m wide central obstacle without tunneling', () => {
+  const tr = createGlbCircuitTrack('spa', GLB_CIRCUIT_CONTROL_POINTS.spa, { x: -91.82, z: -748.91 });
+  const makeCentralObstacleMock = (wallZ: number, nx: number, nz: number, observedOy: number[]) => ({
+    sampleGround: () => ({ surface: 'asphalt' as const, groundY: 0, slopeX: 0, slopeZ: 0 }),
+    resolveCornerCollision: () => null,
+    raycastWall: (ox: number, oy: number, oz: number, dx: number, dz: number, maxDist: number) => {
+      observedOy.push(oy);
+      if (oy < 0.35 || oy > 1.2) return null;
+      if (Math.abs(dz) <= 1e-6) return null;
+      const t = (wallZ - oz) / dz;
+      if (t < 0 || t > maxDist) return null;
+      const hitX = ox + dx * t;
+      if (hitX < -0.4 || hitX > 0.4) return null;
+      return { dist: t, hitX, hitZ: wallZ, nx, nz };
+    },
+    hasGroundAt: () => true,
+    getMinTrackY: () => -10,
+    getDistrictName: () => 'SPA',
+    enforceSplineBarrier: true,
+  });
+
+  // 1. Front impact at 144 km/h (40 m/s) straight into 0.8 m wide central obstacle at z = 6.0
+  const frontOy: number[] = [];
+  const frontMock = makeCentralObstacleMock(6.0, 0, -1, frontOy);
+  const player = createVehicleState('player-front', CAR_SPECS[0], 0, 0, 0, 0, true);
+  player.vz = 40;
+  player.speedMs = 40;
+  player.gear = 3;
+
+  let sawFrontBounce = false;
+  let sawVelocityReversal = false;
+  for (let step = 0; step < 40; step++) {
+    stepVehiclePhysics(player, { throttle: 1, brake: 0, steer: 0, handbrake: false }, tr, defaultAssists, 1 / 120, frontMock);
+    if (player.lastImpactIntensity > 0.25) {
+      sawFrontBounce = true;
+      if (player.vz < 0) sawVelocityReversal = true;
+    }
+    assert.ok(
+      player.z <= 6.0 - CAR_COLLISION_BOX.halfFront + 0.05,
+      `Front nose tunneled past 0.8 m central obstacle at z=6.0: got z=${player.z.toFixed(3)}`,
+    );
+  }
+  assert.ok(sawFrontBounce, 'Expected physical bounce off 0.8 m central obstacle via front-center raycast');
+  assert.ok(sawVelocityReversal, 'Expected forward velocity to reverse (vz < 0) on central impact');
+  assert.ok(player.damage > 0, 'Expected front-center obstacle impact to register bodywork damage');
+  assert.ok(frontOy.length > 0 && frontOy.every((oy) => oy === WALL_RAYCAST_HEIGHT_M), 'Expected all rays at WALL_RAYCAST_HEIGHT_M');
+
+  // 2. Rear impact reversing (-20 m/s) straight into 0.8 m wide central obstacle at z = -6.0
+  const rearOy: number[] = [];
+  const rearMock = makeCentralObstacleMock(-6.0, 0, 1, rearOy);
+  const reverser = createVehicleState('player-rear', CAR_SPECS[0], 0, 0, 0, 0, true);
+  reverser.vz = -20;
+  reverser.speedMs = 20;
+  reverser.gear = -1;
+  const manualAssists: DrivingAssists = { ...defaultAssists, transmission: 'manual' };
+
+  let sawRearBounce = false;
+  for (let step = 0; step < 40; step++) {
+    stepVehiclePhysics(reverser, { throttle: 0.5, brake: 0, steer: 0, handbrake: false }, tr, manualAssists, 1 / 120, rearMock);
+    if (reverser.lastImpactIntensity > 0.25) sawRearBounce = true;
+    assert.ok(
+      reverser.z >= -6.0 + CAR_COLLISION_BOX.halfRear - 0.05,
+      `Rear tail tunneled past 0.8 m central obstacle at z=-6.0: got z=${reverser.z.toFixed(3)}`,
+    );
+  }
+  assert.ok(sawRearBounce, 'Expected physical bounce off 0.8 m central obstacle via rear-center raycast');
+  assert.ok(reverser.damage > 0, 'Expected rear-center obstacle impact to register bodywork damage');
+  assert.ok(rearOy.length > 0 && rearOy.every((oy) => oy === WALL_RAYCAST_HEIGHT_M), 'Expected all rays at WALL_RAYCAST_HEIGHT_M');
+});
+
 test('Forward map-edge ground probe gently blocks void drop and minTrackY recovers fall', () => {
   const tr = createGlbCircuitTrack('spa', GLB_CIRCUIT_CONTROL_POINTS.spa, { x: -91.82, z: -748.91 });
   const player = createVehicleState('player', CAR_SPECS[0], 0, 0, 0, 0, true);
@@ -2014,4 +2096,291 @@ test('Zero-hitch runtime invariants: wheel blur transitions & all 4 time-of-day 
     assert.ok(TIME_OF_DAY_PRESETS[mode], `Missing TIME_OF_DAY_PRESETS.${mode}`);
     assert.ok(TIME_OF_DAY_PRESETS[mode].envIntensity > 0);
   }
+});
+
+test('#T-008: 3 pro AI rivals stay within track limits with zero barrier hits or hard resets on Silverstone, Imola, Hungaroring, and Spa', () => {
+  const circuits: ReadonlyArray<{
+    id: 'silverstone' | 'imola' | 'hungaroring' | 'spa';
+    anchor: { x: number; z: number };
+  }> = [
+    { id: 'silverstone', anchor: { x: -371.1, z: 219.0 } },
+    { id: 'imola', anchor: { x: 203.7, z: -384.6 } },
+    { id: 'hungaroring', anchor: { x: -222.0, z: 382.6 } },
+    { id: 'spa', anchor: { x: -91.82, z: -748.91 } },
+  ];
+
+  const profiles: readonly AiDriverProfile[] = [
+    { name: 'S. Rossi', personality: 'latebraker', paceFactor: 0.985, preferredLane: 1.9, aggression: 0.92, brakeBiasM: -4.5, imperfectionAmp: 0.028, seed: 2.7 },
+    { name: 'K. Takahashi', personality: 'smooth', paceFactor: 0.97, preferredLane: 0.1, aggression: 0.65, brakeBiasM: 2.5, imperfectionAmp: 0.012, seed: 4.3 },
+    { name: 'A. Weber', personality: 'apex', paceFactor: 1.0, preferredLane: -1.7, aggression: 0.78, brakeBiasM: -2.5, imperfectionAmp: 0.014, seed: 1.1 },
+  ];
+  const rivalSpecs = [CAR_SPECS[1], CAR_SPECS[2], CAR_SPECS[3]];
+  const totalSteps = 110 * 60;
+
+  for (const c of circuits) {
+    const tr = createGlbCircuitTrack(c.id, GLB_CIRCUIT_CONTROL_POINTS[c.id], c.anchor);
+    const openMock = {
+      sampleGround: (x: number, z: number) => ({
+        surface: 'asphalt' as const,
+        groundY: tr.project(x, z, 0).groundY,
+        slopeX: 0,
+        slopeZ: 0,
+      }),
+      resolveCornerCollision: () => null,
+      getDistrictName: () => c.id.toUpperCase(),
+      enforceSplineBarrier: true,
+    };
+
+    const cars = rivalSpecs.map((spec, i) => {
+      const slot = tr.getGridTransform(i);
+      const v = createVehicleState(`ai-${c.id}-${i}`, spec, slot.x, slot.y, slot.z, slot.headingRad, false);
+      v.trackT = slot.t;
+      return v;
+    });
+
+    let maxAbsLat = 0;
+    let barrierHitTicks = 0;
+    let hardResets = 0;
+
+    for (let step = 0; step < totalSteps; step++) {
+      for (let i = 0; i < cars.length; i++) {
+        const v = cars[i];
+        const prevTimer = v.aiHardResetTimer;
+        const prevX = v.x;
+        const prevZ = v.z;
+        const ctrl = computeAiControls(v, profiles[i], tr, cars, {
+          dt: 1 / 60,
+          difficulty: 'pro',
+          openWorld: openMock,
+        });
+        if (prevTimer >= 2.45 && v.aiHardResetTimer === 0 && Math.hypot(v.x - prevX, v.z - prevZ) > 0.5) {
+          hardResets++;
+        }
+        stepVehiclePhysics(v, ctrl, tr, defaultAssists, 1 / 60, openMock);
+        const absLat = Math.abs(v.lateralOffset);
+        if (absLat > maxAbsLat) maxAbsLat = absLat;
+        if (absLat >= tr.trackHalfWidth + 1.75) barrierHitTicks++;
+      }
+    }
+
+    assert.equal(hardResets, 0, `${c.id} expected 0 hard resets, got ${hardResets}`);
+    assert.equal(barrierHitTicks, 0, `${c.id} expected 0 barrier hits, got ${barrierHitTicks}`);
+    assert.ok(
+      maxAbsLat <= tr.trackHalfWidth + 0.5,
+      `${c.id} AI exceeded track limits: maxAbsLat=${maxAbsLat.toFixed(2)}m > ${(tr.trackHalfWidth + 0.5).toFixed(2)}m`,
+    );
+  }
+});
+
+test('#T-008: AI hard-reset uses openWorld ground height and synchronizes wheelGroundY[0..3] and chassis velocities', () => {
+  const tr = createGlbCircuitTrack('imola', GLB_CIRCUIT_CONTROL_POINTS.imola, { x: 203.7, z: -384.6 });
+  const sample = tr.sampleAt(0.25);
+  const expectedY = sample.y + 4.25;
+  const openMock = {
+    sampleGround: () => ({
+      surface: 'asphalt' as const,
+      groundY: expectedY,
+      slopeX: 0,
+      slopeZ: 0,
+    }),
+    resolveCornerCollision: () => null,
+    getDistrictName: () => 'IMOLA',
+    enforceSplineBarrier: true,
+  };
+
+  const ai = createVehicleState('ai-reset', CAR_SPECS[0], sample.x, sample.y, sample.z, Math.atan2(sample.tx, sample.tz), false);
+  ai.trackT = 0.25;
+  ai.speedKmh = 0;
+  ai.wheelGroundY = [-5, -5, -5, -5];
+  ai.roadPitchRad = 0.2;
+  ai.roadPitchVel = 1.5;
+  ai.roadRollRad = -0.1;
+  ai.roadRollVel = -1.2;
+  ai.bodyPitchRad = 0.05;
+  ai.bodyPitchVel = 0.8;
+  ai.bodyRollRad = -0.04;
+  ai.bodyRollVel = -0.7;
+
+  const profile: AiDriverProfile = {
+    name: 'Reset Test',
+    personality: 'apex',
+    paceFactor: 1.0,
+    preferredLane: 0,
+    aggression: 0.75,
+  };
+
+  // Advance past the 2.5s hard-reset threshold
+  for (let i = 0; i < 160; i++) {
+    computeAiControls(ai, profile, tr, [ai], { dt: 1 / 60, difficulty: 'pro', openWorld: openMock });
+  }
+
+  assert.equal(ai.y, expectedY, `Expected reset ai.y=${expectedY}, got ${ai.y}`);
+  assert.deepEqual(
+    ai.wheelGroundY,
+    [expectedY, expectedY, expectedY, expectedY],
+    'Expected wheelGroundY[0..3] synced to openWorld ground height on hard reset',
+  );
+  assert.equal(ai.roadPitchRad, 0);
+  assert.equal(ai.roadPitchVel, 0);
+  assert.equal(ai.roadRollRad, 0);
+  assert.equal(ai.roadRollVel, 0);
+  assert.equal(ai.bodyPitchRad, 0);
+  assert.equal(ai.bodyPitchVel, 0);
+  assert.equal(ai.bodyRollRad, 0);
+  assert.equal(ai.bodyRollVel, 0);
+});
+
+test('#T-001: Imola collidable prop allowlist excludes brake boards and vegetation', () => {
+  for (const key of ['ArmcoSection', 'TireStack', 'CatchFenceSection', 'MarshalPost']) {
+    assert.ok(COLLIDABLE_IMOLA_PROP_KEYS.has(key), `Expected ${key} to be collidable`);
+  }
+  for (const key of [
+    'BrakeBoard50',
+    'BrakeBoard100',
+    'BrakeBoard150',
+    'CypressTree',
+    'BroadleafTree',
+    'ScrubCluster',
+  ]) {
+    assert.equal(COLLIDABLE_IMOLA_PROP_KEYS.has(key), false, `Expected ${key} to be non-collidable`);
+  }
+});
+
+test('#T-001: Y-slab footprint clips tall vertical quads and ignores overhead overhang and low skirt', () => {
+  const geo = new THREE.BufferGeometry();
+  // 1) Vertical fence quad spanning y=0.02..3.24 (no vertices inside [0.42, 1.45])
+  // 2) Overhead canopy overhang at y=2.40..3.26 extending z to +0.80
+  // 3) Low ground skirt at y=-0.10..0.25 extending x to +2.50
+  const verts = new Float32Array([
+    // Vertical quad (2 triangles): x in [-2, 2], y in [0.02, 3.24], z = 0.04
+    -2, 0.02, 0.04, 2, 0.02, 0.04, 2, 3.24, 0.04,
+    -2, 0.02, 0.04, 2, 3.24, 0.04, -2, 3.24, 0.04,
+    // Overhead canopy: y in [2.40, 3.26], z in [0.04, 0.80]
+    -1, 2.40, 0.04, 1, 2.40, 0.80, 1, 3.26, 0.80,
+    // Low skirt: y in [-0.10, 0.25], x in [-2.50, 2.50]
+    -2.5, -0.10, -0.5, 2.5, -0.10, 0.5, 2.5, 0.25, 0.5,
+  ]);
+  geo.setAttribute('position', new THREE.BufferAttribute(verts, 3));
+
+  const fp = computeGeometriesSlabFootprint([geo]);
+  assert.ok(fp !== null, 'Expected non-null slab footprint for tall vertical quad');
+  assert.ok(Math.abs(fp.minX - -2) < 1e-4, `Expected minX=-2, got ${fp.minX}`);
+  assert.ok(Math.abs(fp.maxX - 2) < 1e-4, `Expected maxX=2, got ${fp.maxX}`);
+  assert.ok(Math.abs(fp.minZ - 0.04) < 1e-4, `Expected minZ=0.04, got ${fp.minZ}`);
+  assert.ok(Math.abs(fp.maxZ - 0.04) < 1e-4, `Expected maxZ=0.04, got ${fp.maxZ}`);
+  geo.dispose();
+});
+
+test('#T-001: buildPropWorldWallSegments matches Three.js Y-rotation transform and pads thin barriers', () => {
+  const thinFootprint = { minX: -2.0, maxX: 2.0, minZ: 0.04, maxZ: 0.04 };
+  const inst = { x: 15.5, y: 3.2, z: -22.0, rotY: 0.73, scaleX: 1.15, scaleY: 1.0, scaleZ: 1.05 };
+  const segs = buildPropWorldWallSegments(thinFootprint, inst);
+  assert.equal(segs.length, 4, 'Expected 4 closed perimeter wall segments');
+
+  // Verify slab elevation offsets
+  for (const s of segs) {
+    assert.ok(Math.abs(s.minY - (inst.y + IMOLA_PROP_SLAB_LO)) < 1e-6);
+    assert.ok(Math.abs(s.maxY - (inst.y + IMOLA_PROP_SLAB_HI)) < 1e-6);
+    const len = Math.hypot(s.bx - s.ax, s.bz - s.az);
+    assert.ok(len >= 0.239, `Expected padded segment length >= 0.24m, got ${len}`);
+  }
+
+  // Verify closed loop connectivity
+  for (let i = 0; i < 4; i++) {
+    const a = segs[i];
+    const b = segs[(i + 1) % 4];
+    assert.ok(Math.hypot(a.bx - b.ax, a.bz - b.az) < 1e-6, 'Perimeter segments must form a closed loop');
+  }
+
+  // Verify corner coordinates match THREE.Matrix4().makeRotationY(rotY)
+  const expectedMat = new THREE.Matrix4().makeRotationY(inst.rotY);
+  const lx0 = -2.0 * inst.scaleX;
+  const lx1 = 2.0 * inst.scaleX;
+  const midZ = 0.04 * inst.scaleZ;
+  const lz0 = midZ - 0.12;
+  const lz1 = midZ + 0.12;
+  const expectedCorners = [
+    new THREE.Vector3(lx0, 0, lz0),
+    new THREE.Vector3(lx1, 0, lz0),
+    new THREE.Vector3(lx1, 0, lz1),
+    new THREE.Vector3(lx0, 0, lz1),
+  ].map((v) => v.applyMatrix4(expectedMat).add(new THREE.Vector3(inst.x, 0, inst.z)));
+
+  for (let i = 0; i < 4; i++) {
+    assert.ok(Math.abs(segs[i].ax - expectedCorners[i].x) < 1e-5);
+    assert.ok(Math.abs(segs[i].az - expectedCorners[i].z) < 1e-5);
+  }
+});
+
+test('#T-001: Registered Imola props stop a 140 km/h car physically and honor corridor/dedup/clear guards', () => {
+  const wallIndex = createWallCollisionGrid();
+
+  // Blocked segment (corridor or asphalt/curb) must be rejected without mutating grid
+  const rejected = wallIndex.addSegment(-2, 10, 2, 10, 0.42, 1.45, () => true);
+  assert.equal(rejected, false, 'Expected blocked segment to be rejected');
+  assert.equal(wallIndex.getSegmentCount(), 0);
+
+  // Register representative TireStack, ArmcoSection, CatchFenceSection, and MarshalPost instances
+  const props: ReadonlyArray<{
+    fp: { minX: number; maxX: number; minZ: number; maxZ: number };
+    inst: { x: number; y: number; z: number; rotY: number; scaleX: number; scaleY: number; scaleZ: number };
+  }> = [
+    { fp: { minX: -1.3, maxX: 1.3, minZ: -0.53, maxZ: 0.475 }, inst: { x: 0, y: 0, z: 20, rotY: 0, scaleX: 1, scaleY: 1, scaleZ: 1 } },
+    { fp: { minX: -2.0, maxX: 2.0, minZ: -0.1, maxZ: 0.14 }, inst: { x: 20, y: 0, z: 20, rotY: 0.4, scaleX: 1, scaleY: 1, scaleZ: 1 } },
+    { fp: { minX: -2.0, maxX: 2.0, minZ: 0.04, maxZ: 0.04 }, inst: { x: 40, y: 0, z: 20, rotY: -0.5, scaleX: 1, scaleY: 1, scaleZ: 1 } },
+    { fp: { minX: -1.78, maxX: 1.78, minZ: -1.109, maxZ: 1.18 }, inst: { x: 60, y: 0, z: 20, rotY: 0.8, scaleX: 1, scaleY: 1, scaleZ: 1 } },
+  ];
+
+  let added = 0;
+  for (const p of props) {
+    for (const s of buildPropWorldWallSegments(p.fp, p.inst)) {
+      if (wallIndex.addSegment(s.ax, s.az, s.bx, s.bz, s.minY, s.maxY)) added++;
+    }
+  }
+  assert.equal(added, 16, 'Expected 4 closed segments per prop template (16 total)');
+  assert.equal(wallIndex.getSegmentCount(), 16);
+
+  // Duplicate registration must be deduplicated
+  const firstSeg = buildPropWorldWallSegments(props[0].fp, props[0].inst)[0];
+  assert.equal(wallIndex.addSegment(firstSeg.ax, firstSeg.az, firstSeg.bx, firstSeg.bz, firstSeg.minY, firstSeg.maxY), false);
+  assert.equal(wallIndex.getSegmentCount(), 16);
+
+  // Drive a car at ~140 km/h straight into the TireStack centered at (0, 0, 20)
+  const tr = createGlbCircuitTrack('imola', GLB_CIRCUIT_CONTROL_POINTS.imola, { x: 203.7, z: -384.6 });
+  const openWorld = {
+    sampleGround: () => ({ surface: 'asphalt' as const, groundY: 0, slopeX: 0, slopeZ: 0 }),
+    resolveCornerCollision: (x: number, z: number, carX?: number, carZ?: number, carY?: number) =>
+      wallIndex.resolveCorner(x, z, carX ?? x, carZ ?? z, carY ?? 0),
+    raycastWall: (ox: number, oy: number, oz: number, dx: number, dz: number, maxDist: number) =>
+      wallIndex.raycast(ox, oy, oz, dx, dz, maxDist),
+    hasGroundAt: () => true,
+    getMinTrackY: () => -10,
+    getDistrictName: () => 'TEST',
+    enforceSplineBarrier: true,
+  };
+
+  const car = createVehicleState('prop-hit-test', CAR_SPECS[0], 0, 0, 10, 0, true);
+  car.vz = 140 / 3.6;
+  car.speedMs = car.vz;
+  car.speedKmh = 140;
+  car.gear = 4;
+
+  let hitWall = false;
+  let maxZ = car.z;
+  for (let step = 0; step < 60; step++) {
+    stepVehiclePhysics(car, { throttle: 0.5, brake: 0, steer: 0, handbrake: false }, tr, defaultAssists, 1 / 60, openWorld);
+    if (car.lastImpactSpeedMs > 0) hitWall = true;
+    if (car.z > maxZ) maxZ = car.z;
+  }
+
+  assert.equal(hitWall, true, 'Expected car to physically collide with TireStack prop');
+  assert.ok(car.damage > 0, `Expected impact damage > 0, got ${car.damage}`);
+  assert.ok(maxZ < 20.0, `Car tunneled past TireStack at z=20 (maxZ=${maxZ.toFixed(2)})`);
+  assert.ok(car.speedKmh < 110, `Expected significant speed drop after impact, got ${car.speedKmh.toFixed(1)} km/h`);
+
+  // clearDedup and clear reset state cleanly
+  wallIndex.clearDedup();
+  assert.equal(wallIndex.getSegmentCount(), 16);
+  wallIndex.clear();
+  assert.equal(wallIndex.getSegmentCount(), 0);
 });

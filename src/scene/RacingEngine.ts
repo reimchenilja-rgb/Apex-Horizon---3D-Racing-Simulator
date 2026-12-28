@@ -373,6 +373,8 @@ export class RacingEngine {
   private readonly cockpitNightLight: THREE.PointLight;
   private readonly playerBackfireLight: THREE.PointLight;
   private readonly venueNightLights: THREE.PointLight[] = [];
+  private readonly venueNightLightPickedIdx: number[] = [-1, -1, -1];
+  private readonly venueNightLightPickedDistSq: number[] = [Infinity, Infinity, Infinity];
   private envRenderTarget: THREE.WebGLRenderTarget;
   private readonly envRenderTargets = new Map<TimeOfDayMode, THREE.WebGLRenderTarget>();
   private studioEnvTarget: THREE.WebGLRenderTarget;
@@ -390,6 +392,7 @@ export class RacingEngine {
   private compiledCircuitIds = new Set<GlbCircuitId>();
   private glbCircuitTracks: Partial<Record<GlbCircuitId, RaceTrack>> = {};
   private glbCircuitRacingLines: Partial<Record<GlbCircuitId, RacingLineBundle>> = {};
+  private lastEmittedTrack: RaceTrack | null = null;
   private gameSettings: GameSettings = { ...DEFAULT_GAME_SETTINGS };
   private racingLineEnabled = true;
   private isRecordingLine = false;
@@ -1050,6 +1053,7 @@ export class RacingEngine {
         this.camera.lookAt(seed.x + fx * 30, seed.y + 0.9, seed.z + fz * 30);
         this.skyDome.mesh.position.copy(this.camera.position);
         this.initObjectTextures(world.group);
+        this.renderer.compile(this.scene, this.camera);
         if (this.composer) this.composer.render();
         else this.renderer.render(this.scene, this.camera);
 
@@ -1424,6 +1428,12 @@ export class RacingEngine {
     return this.track;
   }
 
+  private notifyTrackChange(track: RaceTrack): void {
+    if (this.lastEmittedTrack === track) return;
+    this.lastEmittedTrack = track;
+    this.callbacks.onTrackChange?.(track);
+  }
+
   private emitLineRecordState(): void {
     const circuitId = this.isGlbCircuitMode(this.raceMode) ? this.raceMode : this.track.config.id;
     this.callbacks.onLineRecordStateChange?.({
@@ -1492,7 +1502,7 @@ export class RacingEngine {
         v.trackT = proj.t;
         v.lateralOffset = proj.lateralOffset;
       }
-      this.callbacks.onTrackChange?.(nextTrack);
+      this.notifyTrackChange(nextTrack);
     } else {
       const customCfg = { ...this.track.config, controlPoints: points };
       this.track = new RaceTrack(360, customCfg, { x: points[0].x, z: points[0].z }, undefined, undefined, {
@@ -1509,7 +1519,7 @@ export class RacingEngine {
         v.trackT = proj.t;
         v.lateralOffset = proj.lateralOffset;
       }
-      this.callbacks.onTrackChange?.(this.track);
+      this.notifyTrackChange(this.track);
     }
   }
 
@@ -1604,7 +1614,7 @@ export class RacingEngine {
       v.trackT = proj.t;
       v.lateralOffset = proj.lateralOffset;
     }
-    this.callbacks.onTrackChange?.(nextTrack);
+    this.notifyTrackChange(nextTrack);
     this.showLineNotice('Standard-Linie wiederhergestellt');
   }
 
@@ -1656,7 +1666,7 @@ export class RacingEngine {
             this.glbCircuitTracks[id] = activeTrack;
             this.rebuildGlbRacingLineMesh(id, activeTrack, world);
             if (this.raceMode === id) {
-              this.callbacks.onTrackChange?.(activeTrack);
+              this.notifyTrackChange(activeTrack);
             }
           }
           if (world && !this.disposed) {
@@ -1753,20 +1763,52 @@ export class RacingEngine {
   }
 
   private syncVenueNightLights(): void {
+    const lightCount = this.venueNightLights.length;
     if (this.phase === 'title') {
-      for (const pl of this.venueNightLights) {
-        pl.intensity = 0;
+      for (let i = 0; i < lightCount; i++) {
+        this.venueNightLights[i].intensity = 0;
       }
       return;
     }
     if (this.isGlbCircuitMode()) {
       const world = this.getActiveGlbCircuitWorld();
-      const anchors = world && world.isReady() ? world.getNightLightAnchors() : [];
+      const anchors = world && world.isReady() ? world.getNightLightAnchors() : null;
       const poolInt = this.timeOfDay === 'night' ? 24 : this.timeOfDay === 'golden' ? 26 : 0;
-      for (let i = 0; i < this.venueNightLights.length; i++) {
+      if (!anchors || anchors.length === 0 || poolInt <= 0 || lightCount === 0) {
+        for (let i = 0; i < lightCount; i++) {
+          this.venueNightLights[i].intensity = 0;
+        }
+        return;
+      }
+      const p = this.getPlayer();
+      const refX = p ? p.x : this.camera.position.x;
+      const refZ = p ? p.z : this.camera.position.z;
+      const pickedIdx = this.venueNightLightPickedIdx;
+      const pickedDistSq = this.venueNightLightPickedDistSq;
+      for (let k = 0; k < lightCount; k++) {
+        pickedIdx[k] = -1;
+        pickedDistSq[k] = Infinity;
+      }
+      for (let j = 0; j < anchors.length; j++) {
+        const a = anchors[j];
+        const dx = a[0] - refX;
+        const dz = a[2] - refZ;
+        const dSq = dx * dx + dz * dz;
+        if (dSq >= pickedDistSq[lightCount - 1]) continue;
+        let insertAt = lightCount - 1;
+        while (insertAt > 0 && dSq < pickedDistSq[insertAt - 1]) {
+          pickedDistSq[insertAt] = pickedDistSq[insertAt - 1];
+          pickedIdx[insertAt] = pickedIdx[insertAt - 1];
+          insertAt--;
+        }
+        pickedDistSq[insertAt] = dSq;
+        pickedIdx[insertAt] = j;
+      }
+      for (let i = 0; i < lightCount; i++) {
         const pl = this.venueNightLights[i];
-        const a = anchors[i];
-        if (a && poolInt > 0) {
+        const idx = pickedIdx[i];
+        if (idx >= 0) {
+          const a = anchors[idx];
           pl.color.setHex(0xdce9ff);
           pl.distance = 95;
           pl.decay = 1.45;
@@ -2090,7 +2132,7 @@ export class RacingEngine {
     } else {
       this.snapGameplayCamera();
     }
-    this.callbacks.onTrackChange?.(this.track);
+    this.notifyTrackChange(this.track);
   }
 
   private getEffectivePixelRatio(): number {
@@ -2458,6 +2500,7 @@ export class RacingEngine {
     this.savedLineCount = 0;
     this.storedBestLap = loadBestLapRecord(this.getBestLapTrackKey());
     this.emitLineRecordState();
+    this.notifyTrackChange(this.getActiveTrack());
     if (this.phase === 'title') {
       // Defer heavy GLB circuit download/parse until user confirms track or starts race
       return;
@@ -2486,6 +2529,7 @@ export class RacingEngine {
     document.body.dataset.state = 'playing';
     this.audio.setActive(true);
     this.rebuildGrid();
+    this.notifyTrackChange(this.getActiveTrack());
     this.applyEnvironmentAndBackground();
     this.callbacks.onPhaseChange('playing');
     this.snapGameplayCamera();
@@ -4043,6 +4087,7 @@ export class RacingEngine {
             dt: FIXED_DT,
             difficulty: isCoolDown ? 'easy' : this.aiDifficulty,
             gapToPlayerMeters: isCoolDown ? 0 : gapToPlayerMeters,
+            openWorld: openWorldCollider,
           });
           stepVehicleSubstep(
             v,
@@ -4382,6 +4427,14 @@ export class RacingEngine {
     }
     this.lastTelemetryEmitMs = nowMs;
 
+    if (
+      this.phase !== 'title' &&
+      this.isGlbCircuitMode() &&
+      (this.timeOfDay === 'night' || this.timeOfDay === 'golden')
+    ) {
+      this.syncVenueNightLights();
+    }
+
     const p = this.getPlayer();
     const pProg = this.session.racers.find((r) => r.isPlayer);
 
@@ -4410,9 +4463,10 @@ export class RacingEngine {
       if (b.finished) return 1;
       return b.totalProgress - a.totalProgress;
     });
+    const activeTrackLength = this.getActiveTrack().totalLength;
     for (const r of this.sortedRacersScratch) {
       const v = this.vehicles.find((veh) => veh.id === r.id);
-      const gapMeters = (r.totalProgress - playerProgVal) * this.track.totalLength;
+      const gapMeters = (r.totalProgress - playerProgVal) * activeTrackLength;
       this.standingsBuffer.push({
         name: r.name,
         isPlayer: r.isPlayer,
@@ -4530,9 +4584,18 @@ export class RacingEngine {
     this.dayHdri?.dispose();
     this.showroomFloorGeo.dispose();
     this.showroomFloorMat.dispose();
-    this.radialBlurPass?.dispose();
+    if (this.composer) {
+      for (const pass of this.composer.passes) {
+        const disposable = pass as { dispose?: () => void };
+        disposable.dispose?.();
+      }
+    } else {
+      this.bloomPass?.dispose();
+      this.radialBlurPass?.dispose();
+    }
     this.composer?.dispose();
     this.composerTarget?.dispose();
+    this.sunLight.shadow.map?.dispose();
     this.textures.dispose();
     this.effects.dispose();
     this.audio.dispose();

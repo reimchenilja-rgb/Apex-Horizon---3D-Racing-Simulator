@@ -277,6 +277,7 @@ export interface AiControlOptions {
   dt?: number;
   difficulty?: AiDifficulty;
   gapToPlayerMeters?: number; // + ahead of player, - behind player
+  openWorld?: OpenWorldCollider;
 }
 
 export interface AiDriverProfile {
@@ -1317,7 +1318,7 @@ export function stepSubstep(
       }
     }
   }
-  // 6 horizontal bumper-height raycasts against true 3D steep walls/guardrails/tire stacks (GLB maps)
+  // 8 horizontal bumper-height raycasts against true 3D steep walls/guardrails/tire stacks (GLB maps)
   if (openWorld?.raycastWall) {
     const diagLen = Math.hypot(0.85, 0.52);
     const diagFwd = 0.85 / diagLen;
@@ -1332,16 +1333,18 @@ export function stepSubstep(
       const oy = s.y + WALL_RAYCAST_HEIGHT_M;
       const rays: ReadonlyArray<[number, number, number, number, number, number]> = [
         // [ox, oz, dx, dz, maxDist, bodyReach]
+        [s.x, s.z, pfx, pfz, CAR_COLLISION_BOX.halfFront + 0.4, CAR_COLLISION_BOX.halfFront], // FC
         [s.x - prx * 0.55 + pfx * 1.15, s.z - prz * 0.55 + pfz * 1.15, pfx * diagFwd - prx * diagLat, pfz * diagFwd - prz * diagLat, 1.75, 1.25], // FL
         [s.x + prx * 0.55 + pfx * 1.15, s.z + prz * 0.55 + pfz * 1.15, pfx * diagFwd + prx * diagLat, pfz * diagFwd + prz * diagLat, 1.75, 1.25], // FR
         [s.x, s.z, -prx, -prz, 1.55, CAR_COLLISION_BOX.halfWidth + 0.08], // Left
         [s.x, s.z, prx, prz, 1.55, CAR_COLLISION_BOX.halfWidth + 0.08],   // Right
+        [s.x, s.z, -pfx, -pfz, CAR_COLLISION_BOX.halfRear + 0.4, CAR_COLLISION_BOX.halfRear], // RC
         [s.x - prx * 0.55 - pfx * 1.15, s.z - prz * 0.55 - pfz * 1.15, -pfx * diagFwd - prx * diagLat, -pfz * diagFwd - prz * diagLat, 1.75, 1.25], // RL
         [s.x + prx * 0.55 - pfx * 1.15, s.z + prz * 0.55 - pfz * 1.15, -pfx * diagFwd + prx * diagLat, -pfz * diagFwd + prz * diagLat, 1.75, 1.25], // RR
       ];
       let worstPen = 0;
       let bestHit: { hitX: number; hitZ: number; nx: number; nz: number } | null = null;
-      for (let ri = 0; ri < 6; ri++) {
+      for (let ri = 0; ri < rays.length; ri++) {
         const [rox, roz, rdx, rdz, maxD, reach] = rays[ri];
         const hit = openWorld.raycastWall(rox, oy, roz, rdx, rdz, maxD);
         if (hit && hit.dist < reach) {
@@ -1965,10 +1968,27 @@ export function computeAiControls(
         -track.trackHalfWidth * 0.45,
         Math.min(track.trackHalfWidth * 0.45, profile.preferredLane * 0.5),
       );
+      const resetX = currSample.x + currSample.rx * safeLane;
+      const resetZ = currSample.z + currSample.rz * safeLane;
+      const resetY = options?.openWorld
+        ? options.openWorld.sampleGround(resetX, resetZ, currSample.y).groundY
+        : currSample.y;
       const resetHeading = Math.atan2(currSample.tx, currSample.tz);
-      ai.x = currSample.x + currSample.rx * safeLane;
-      ai.z = currSample.z + currSample.rz * safeLane;
-      ai.y = currSample.y;
+      ai.x = resetX;
+      ai.z = resetZ;
+      ai.y = resetY;
+      ai.wheelGroundY[0] = resetY;
+      ai.wheelGroundY[1] = resetY;
+      ai.wheelGroundY[2] = resetY;
+      ai.wheelGroundY[3] = resetY;
+      ai.roadPitchRad = 0;
+      ai.roadPitchVel = 0;
+      ai.roadRollRad = 0;
+      ai.roadRollVel = 0;
+      ai.bodyPitchRad = 0;
+      ai.bodyPitchVel = 0;
+      ai.bodyRollRad = 0;
+      ai.bodyRollVel = 0;
       ai.heading = resetHeading;
       ai.vx = Math.sin(resetHeading) * 8.0;
       ai.vz = Math.cos(resetHeading) * 8.0;
@@ -2015,9 +2035,12 @@ export function computeAiControls(
   }
 
   // 2. Speed- & curvature-aware Pure Pursuit lookahead (12–35m on straights, tight tracking in hairpins)
-  const rawLookahead = Math.max(12, Math.min(35, 12.0 + ai.speedMs * 0.34));
-  const cornerTighten = 1 / (1 + Math.abs(currSample.curvature) * 55);
-  const lookaheadMeters = Math.max(12, rawLookahead * cornerTighten);
+  const brake15 = track.sampleAt((ai.trackT + 15 / track.totalLength) % 1);
+  const localCurv = Math.max(Math.abs(currSample.curvature), Math.abs(brake15.curvature));
+  const rawLookahead = Math.max(10, Math.min(35, 11.5 + ai.speedMs * 0.34));
+  const cornerTighten = 1 / (1 + localCurv * 65);
+  const minLookahead = localCurv > 0.022 ? 8.5 : 11.5;
+  const lookaheadMeters = Math.max(minLookahead, rawLookahead * cornerTighten);
   const lookT = (ai.trackT + lookaheadMeters / track.totalLength) % 1;
   const targetSample = track.sampleAt(lookT);
   const offTrack = ai.surface === 'gravel' || ai.surface === 'grass' || Math.abs(ai.lateralOffset) > track.trackHalfWidth;
@@ -2025,8 +2048,9 @@ export function computeAiControls(
   // Distinct driver lane offsets stay strictly inside +-65% of trackHalfWidth (never off asphalt, never single-file)
   const maxLaneOffset = track.trackHalfWidth * 0.65;
   const launchBlend = Math.min(1, ai.speedMs / 12);
-  const laneSpreadWeight = 1 - Math.min(0.85, Math.abs(targetSample.curvature) * 85);
-  const humanLineVar = Math.sin(ai.trackT * Math.PI * 8 + seed) * impAmp * 9;
+  const cornerCurvMax = Math.max(localCurv, Math.abs(targetSample.curvature));
+  const laneSpreadWeight = 1 - Math.min(0.92, cornerCurvMax * 95);
+  const humanLineVar = Math.sin(ai.trackT * Math.PI * 8 + seed) * impAmp * 9 * laneSpreadWeight;
   const baseLine =
     profile.personality === 'apex'
       ? targetSample.idealLaneOffset * 1.04 + profile.preferredLane * laneSpreadWeight * 0.85 + humanLineVar
@@ -2056,8 +2080,7 @@ export function computeAiControls(
     const sideRel = dx * rx + dz * rz; // + means other car is to AI's right
     const relLongSpeed = (other.vx - ai.vx) * fx + (other.vz - ai.vz) * fz;
 
-    const inTightHairpin =
-      Math.abs(currSample.curvature) > 0.0105 || Math.abs(targetSample.curvature) > 0.0105;
+    const inTightHairpin = cornerCurvMax > 0.0105;
     if (
       !inTightHairpin &&
       ahead >= 3 &&
@@ -2119,24 +2142,23 @@ export function computeAiControls(
   const maxLock = Math.max(0.045, computeMaxSteerAngle(ai.spec, ai.speedMs));
   const steer = Math.max(-1, Math.min(1, desiredWheelAngle / maxLock));
 
-  // 4. Explicit 24–90m curvature braking lookahead: vMax = sqrt(grip * radius)
-  const brake15 = track.sampleAt((ai.trackT + 15 / track.totalLength) % 1);
+  // 4. Explicit 12–86m curvature braking lookahead: vMax = sqrt(grip * radius)
   const gripDenom = ai.spec.drivetrain === 'AWD' ? 1.62 : 1.56;
   const gripScale = Math.max(0.76, Math.min(1.06, Math.sqrt(ai.spec.tireGripPeak / gripDenom)));
   const gripAccel = 11.8 * gripScale * gripScale;
   const humanBrakeVar = Math.sin(ai.trackT * Math.PI * 6 + seed) * impAmp;
   const driverDecel = Math.max(
-    11.0,
-    Math.min(14.2, 12.8 * gripScale * (1 - brakeBiasM * 0.01 + humanBrakeVar * 0.8)),
+    10.8,
+    Math.min(14.0, 12.6 * gripScale * (1 - brakeBiasM * 0.01 + humanBrakeVar * 0.8)),
   );
-  const brakeLookDistances = [24, 40, 56, 74, 90];
+  const brakeLookDistances = [12, 22, 34, 48, 66, 86];
 
   let vLimit = Math.min(currSample.recommendedSpeedMs, brake15.recommendedSpeedMs) * gripScale;
   for (const d of brakeLookDistances) {
     const sAhead = track.sampleAt((ai.trackT + d / track.totalLength) % 1);
     const radius = 1 / Math.max(Math.abs(sAhead.curvature), 1e-4);
-    const vCorner = Math.sqrt(gripAccel * radius);
-    const vBrake = Math.sqrt(vCorner * vCorner + 2 * driverDecel * Math.max(0, d - 12));
+    const vCorner = Math.min(Math.sqrt(gripAccel * radius), sAhead.recommendedSpeedMs * gripScale);
+    const vBrake = Math.sqrt(vCorner * vCorner + 2 * driverDecel * Math.max(0, d - 10));
     if (vBrake < vLimit) vLimit = vBrake;
   }
 
@@ -2153,9 +2175,10 @@ export function computeAiControls(
   }
 
   const surfaceSpeedMult = offTrack ? 0.58 : 1.0;
+  const absLat = Math.abs(ai.lateralOffset);
   const wideLineTrim =
-    Math.abs(ai.lateralOffset) > 4.5 && Math.abs(steer) > 0.80
-      ? Math.max(0.62, 1 - (Math.abs(ai.lateralOffset) - 4.5) * 0.08)
+    absLat > 4.2 && Math.abs(steer) > 0.68
+      ? Math.max(0.55, 1 - (absLat - 4.2) * 0.095)
       : 1.0;
   const paceCombined = Math.min(1.0, diffCfg.paceMult * packFactor);
   const targetSpeed = vLimit * profile.paceFactor * paceCombined * surfaceSpeedMult * wideLineTrim;
@@ -2169,13 +2192,13 @@ export function computeAiControls(
     if (Math.abs(ai.rearSlipAngleRad) > 0.14) {
       throttle *= 0.76;
     }
-    if (Math.abs(steer) > 0.92 && Math.abs(currSample.curvature) > 0.01) {
-      throttle *= 0.65;
+    if (Math.abs(steer) > 0.90 && localCurv > 0.01) {
+      throttle *= 0.62;
     }
   } else if (speedDiff < -0.5) {
-    brake = Math.min(1, -speedDiff * 0.36);
-    if (Math.abs(steer) > 0.55) {
-      brake *= 1 - 0.35 * Math.min(1, (Math.abs(steer) - 0.55) / 0.45);
+    brake = Math.min(1, -speedDiff * 0.40);
+    if (Math.abs(steer) > 0.55 && speedDiff > -3.5 && absLat < track.trackHalfWidth * 0.7) {
+      brake *= 1 - 0.30 * Math.min(1, (Math.abs(steer) - 0.55) / 0.45);
     }
   } else {
     throttle = 0.55;

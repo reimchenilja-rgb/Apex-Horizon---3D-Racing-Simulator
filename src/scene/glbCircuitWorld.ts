@@ -6,6 +6,33 @@ import type { SurfaceType } from '../sim/track';
 import { GLB_CIRCUIT_CONTROL_POINTS } from '../sim/glbCircuitLines';
 import { OpenWorldCornerHit, OpenWorldGroundSample, OpenWorldWallRayHit } from '../sim/vehiclePhysics';
 import type { TimeOfDayMode } from './skyShader';
+import {
+  collectMaterialTextures,
+  disposeObject3DResources,
+  loadImolaTracksideDetails,
+  type PropWallSegment,
+} from './imolaTracksideDetails';
+
+let sharedCircuitDraco: DRACOLoader | null = null;
+let activeCircuitDracoUsers = 0;
+
+function acquireCircuitDraco(): DRACOLoader {
+  if (!sharedCircuitDraco) {
+    sharedCircuitDraco = new DRACOLoader();
+    sharedCircuitDraco.setDecoderPath('/draco/');
+    sharedCircuitDraco.setWorkerLimit(2);
+  }
+  activeCircuitDracoUsers++;
+  return sharedCircuitDraco;
+}
+
+function releaseCircuitDraco(): void {
+  activeCircuitDracoUsers = Math.max(0, activeCircuitDracoUsers - 1);
+  if (activeCircuitDracoUsers === 0 && sharedCircuitDraco) {
+    sharedCircuitDraco.dispose();
+    sharedCircuitDraco = null;
+  }
+}
 
 export type GlbCircuitId = 'hungaroring' | 'spa' | 'silverstone' | 'imola' | 'zandvoort';
 
@@ -298,7 +325,7 @@ export const GLB_CIRCUIT_CONFIGS: Record<GlbCircuitId, GlbCircuitConfig> = {
     turnsLabel: '19',
     elevationLabel: '34 m',
     accentColor: '#10b981',
-    path: '/models/imola_2024.glb?v=1',
+    path: '/models/imola_2024_realism.glb?v=1',
     spawnSeed: { x: 203.7, y: -14.23, z: -384.6, heading: -1.633 },
     minimapAsphaltMat: 'asphalt.001',
     classifySurface: (matName) => {
@@ -309,13 +336,14 @@ export const GLB_CIRCUIT_CONFIGS: Record<GlbCircuitId, GlbCircuitConfig> = {
       return null;
     },
     isExcludedFromBarriers: (matName) =>
-      /^(trees_new2|it_pines|driver_suit|driver_face|Vehicles|Parasol|Digiflag_pole|f40|bronze|track_bridges|bridges_sponsor|bridges\.|StartBridge|glob_logos|red_light|green_light|lightmat|podium)/i.test(matName),
+      /^(trees_new2|it_pines|soveny\.001|grilles\.001|driver_suit|driver_face|Vehicles|Parasol|Digiflag_pole|f40|bronze|track_bridges|bridges_sponsor|bridges\.|StartBridge|glob_logos|red_light|green_light|lightmat|podium)/i.test(matName),
     getSectorName: (x, z) => {
-      if (z < -250 && x > -100 && x < 500) return 'START-ZIEL / TAMBURELLO';
-      if (x < -420) return 'TOSA / PIRATELLA';
-      if (x < 120 && z > -150) return 'ACQUE MINERALI';
-      if (x >= 120 && z > 80) return 'VARIANTE ALTA';
-      if (x >= 520) return 'RIVAZZA';
+      if (z < -200 && x > -640 && x < 500) return 'START-ZIEL / TAMBURELLO';
+      if (x < -600 && z >= -200 && z < 350) return 'VILLENEUVE';
+      if (z >= 350 && x < -260) return 'TOSA / PIRATELLA';
+      if (x < 100 && z >= -180 && z < 350) return 'ACQUE MINERALI';
+      if (x >= 100 && x < 500 && z >= -180 && z < 150) return 'VARIANTE ALTA';
+      if (x >= 500) return 'RIVAZZA';
       return 'IMOLA · 1:1';
     },
   },
@@ -549,9 +577,8 @@ function createAsphaltMicroDetailTexture(maxAnisotropy: number): THREE.DataTextu
 function attachWorldSpaceAsphaltDetail(
   mat: THREE.MeshStandardMaterial,
   detailTex: THREE.DataTexture,
-  cacheTag: string,
 ): void {
-  mat.customProgramCacheKey = () => `glb-asphalt-detail-${cacheTag}`;
+  mat.customProgramCacheKey = () => 'glb-asphalt-detail';
   mat.onBeforeCompile = (shader) => {
     shader.uniforms.uAsphDetail = { value: detailTex };
 
@@ -776,9 +803,8 @@ function createGrassMicroDetailTexture(maxAnisotropy: number): THREE.DataTexture
 function attachWorldSpaceGrassDetail(
   mat: THREE.MeshLambertMaterial,
   grassTex: THREE.DataTexture,
-  cacheTag: string,
 ): void {
-  mat.customProgramCacheKey = () => `glb-grass-detail-${cacheTag}`;
+  mat.customProgramCacheKey = () => 'glb-grass-detail';
   mat.onBeforeCompile = (shader) => {
     shader.uniforms.uGrassDetail = { value: grassTex };
 
@@ -868,6 +894,243 @@ const NIGHT_GRASS_TINT = new THREE.Color(0.52, 0.54, 0.56);
 const HUNGARORING_DAY_GRASS_TINT = new THREE.Color(0.95, 0.98, 0.93);
 const HUNGARORING_SUNSET_GRASS_TINT = new THREE.Color(1.00, 0.94, 0.86);
 
+export interface WallCollisionGrid {
+  addSegment(
+    pAx: number,
+    pAz: number,
+    pBx: number,
+    pBz: number,
+    slabLo: number,
+    slabHi: number,
+    isBlocked?: (sx: number, sz: number, nx: number, nz: number) => boolean,
+  ): boolean;
+  resolveCorner(
+    x: number,
+    z: number,
+    refCarX: number,
+    refCarZ: number,
+    refCarY: number,
+  ): OpenWorldCornerHit | null;
+  raycast(
+    ox: number,
+    oy: number,
+    oz: number,
+    dx: number,
+    dz: number,
+    maxDist: number,
+  ): OpenWorldWallRayHit | null;
+  getSegmentCount(): number;
+  clearDedup(): void;
+  clear(): void;
+}
+
+export function createWallCollisionGrid(): WallCollisionGrid {
+  const wallSegs: WallSeg[] = [];
+  const wallGrid = new Map<number, number[]>();
+  const wallDedup = new Set<string>();
+
+  return {
+    addSegment(pAx, pAz, pBx, pBz, slabLo, slabHi, isBlocked) {
+      if (
+        !Number.isFinite(pAx) ||
+        !Number.isFinite(pAz) ||
+        !Number.isFinite(pBx) ||
+        !Number.isFinite(pBz) ||
+        !Number.isFinite(slabLo) ||
+        !Number.isFinite(slabHi)
+      ) {
+        return false;
+      }
+
+      const dx = pBx - pAx;
+      const dz = pBz - pAz;
+      const segLen = Math.hypot(dx, dz);
+      if (segLen < 0.20 || segLen > 40) return false;
+
+      const nx = -dz / segLen;
+      const nz = dx / segLen;
+
+      if (isBlocked) {
+        const samples = Math.max(2, Math.ceil(segLen / 2.5));
+        for (let si = 0; si <= samples; si++) {
+          const f = si / samples;
+          if (isBlocked(pAx + dx * f, pAz + dz * f, nx, nz)) {
+            return false;
+          }
+        }
+      }
+
+      // Canonicalize endpoint order and deduplicate double-sided / stacked triangles
+      let qax = Math.round(pAx * 4);
+      let qaz = Math.round(pAz * 4);
+      let qbx = Math.round(pBx * 4);
+      let qbz = Math.round(pBz * 4);
+      if (qax > qbx || (qax === qbx && qaz > qbz)) {
+        const tx = qax;
+        const tz = qaz;
+        qax = qbx;
+        qaz = qbz;
+        qbx = tx;
+        qbz = tz;
+      }
+      const dKey = `${qax},${qaz},${qbx},${qbz},${Math.round(slabLo)}`;
+      if (wallDedup.has(dKey)) return false;
+      wallDedup.add(dKey);
+
+      const si = wallSegs.length;
+      wallSegs.push({
+        ax: pAx,
+        az: pAz,
+        bx: pBx,
+        bz: pBz,
+        nx,
+        nz,
+        minY: slabLo,
+        maxY: slabHi,
+      });
+
+      const gx0 = Math.floor((Math.min(pAx, pBx) - WALL_RADIUS) / WALL_CELL_SIZE);
+      const gx1 = Math.floor((Math.max(pAx, pBx) + WALL_RADIUS) / WALL_CELL_SIZE);
+      const gz0 = Math.floor((Math.min(pAz, pBz) - WALL_RADIUS) / WALL_CELL_SIZE);
+      const gz1 = Math.floor((Math.max(pAz, pBz) + WALL_RADIUS) / WALL_CELL_SIZE);
+      for (let gx = gx0; gx <= gx1; gx++) {
+        for (let gz = gz0; gz <= gz1; gz++) {
+          const k = cellKey(gx, gz);
+          let arr = wallGrid.get(k);
+          if (!arr) {
+            arr = [];
+            wallGrid.set(k, arr);
+          }
+          arr.push(si);
+        }
+      }
+      return true;
+    },
+
+    resolveCorner(x, z, refCarX, refCarZ, refCarY) {
+      if (wallSegs.length === 0) return null;
+      const gx = Math.floor(x / WALL_CELL_SIZE);
+      const gz = Math.floor(z / WALL_CELL_SIZE);
+      const bucket = wallGrid.get(cellKey(gx, gz));
+      if (!bucket) return null;
+
+      let bestHit: OpenWorldCornerHit | null = null;
+      let bestPen = 0;
+      const bandLo = refCarY + 0.45;
+      const bandHi = refCarY + 1.45;
+
+      for (let i = 0; i < bucket.length; i++) {
+        const seg = wallSegs[bucket[i]];
+        // Ignore overhead gantries/bridges and underground terrain walls
+        if (seg.minY > bandHi || seg.maxY < bandLo) continue;
+
+        const sdx = seg.bx - seg.ax;
+        const sdz = seg.bz - seg.az;
+        const lenSq = sdx * sdx + sdz * sdz;
+        if (lenSq < 1e-6) continue;
+        let t = ((x - seg.ax) * sdx + (z - seg.az) * sdz) / lenSq;
+        if (t < 0) t = 0;
+        else if (t > 1) t = 1;
+        const qx = seg.ax + sdx * t;
+        const qz = seg.az + sdz * t;
+        const dist = Math.hypot(x - qx, z - qz);
+        const crossedThrough = segmentsIntersect2D(
+          refCarX,
+          refCarZ,
+          x,
+          z,
+          seg.ax,
+          seg.az,
+          seg.bx,
+          seg.bz,
+        );
+
+        if (dist < WALL_RADIUS || crossedThrough) {
+          const pen = crossedThrough ? WALL_RADIUS + dist : WALL_RADIUS - dist;
+          if (pen > bestPen) {
+            // Orient normal strictly toward the side the car center came from (never pulls into a wall)
+            let nx = seg.nx;
+            let nz = seg.nz;
+            if ((refCarX - qx) * nx + (refCarZ - qz) * nz < 0) {
+              nx = -nx;
+              nz = -nz;
+            }
+            bestPen = pen;
+            bestHit = { pen, nx, nz };
+          }
+        }
+      }
+      return bestHit;
+    },
+
+    raycast(ox, oy, oz, dx, dz, maxDist) {
+      if (wallSegs.length === 0) return null;
+      const ex = ox + dx * maxDist;
+      const ez = oz + dz * maxDist;
+      const gx0 = Math.floor(Math.min(ox, ex) / WALL_CELL_SIZE);
+      const gx1 = Math.floor(Math.max(ox, ex) / WALL_CELL_SIZE);
+      const gz0 = Math.floor(Math.min(oz, ez) / WALL_CELL_SIZE);
+      const gz1 = Math.floor(Math.max(oz, ez) / WALL_CELL_SIZE);
+      const bandLo = oy - 0.20;
+      const bandHi = oy + 0.85;
+
+      let bestT = maxDist + 1;
+      let bestHitX = 0;
+      let bestHitZ = 0;
+      let bestNx = 0;
+      let bestNz = 0;
+
+      for (let gx = gx0; gx <= gx1; gx++) {
+        for (let gz = gz0; gz <= gz1; gz++) {
+          const bucket = wallGrid.get(cellKey(gx, gz));
+          if (!bucket) continue;
+          for (let i = 0; i < bucket.length; i++) {
+            const seg = wallSegs[bucket[i]];
+            if (seg.minY > bandHi || seg.maxY < bandLo) continue;
+
+            const sx = seg.bx - seg.ax;
+            const sz = seg.bz - seg.az;
+            const denom = dx * sz - dz * sx;
+            if (Math.abs(denom) < 1e-6) continue;
+            const qpx = seg.ax - ox;
+            const qpz = seg.az - oz;
+            const t = (qpx * sz - qpz * sx) / denom;
+            if (t < 0 || t > maxDist || t >= bestT) continue;
+            const u = (qpx * dz - qpz * dx) / denom;
+            if (u < 0 || u > 1) continue;
+
+            const hx = ox + dx * t;
+            const hz = oz + dz * t;
+            let nx = seg.nx;
+            let nz = seg.nz;
+            if ((ox - hx) * nx + (oz - hz) * nz < 0) {
+              nx = -nx;
+              nz = -nz;
+            }
+            bestT = t;
+            bestHitX = hx;
+            bestHitZ = hz;
+            bestNx = nx;
+            bestNz = nz;
+          }
+        }
+      }
+
+      return bestT <= maxDist
+        ? { dist: bestT, hitX: bestHitX, hitZ: bestHitZ, nx: bestNx, nz: bestNz }
+        : null;
+    },
+
+    getSegmentCount: () => wallSegs.length,
+    clearDedup: () => wallDedup.clear(),
+    clear: () => {
+      wallSegs.length = 0;
+      wallGrid.clear();
+      wallDedup.clear();
+    },
+  };
+}
+
 /**
  * Loads a real 1:1 GLB racing circuit (`hungaroring` or `spa`) with an O(1)
  * 20 m × 20 m 2D spatial triangle grid for sub-0.005 ms ground elevation sampling at 120 Hz.
@@ -885,6 +1148,7 @@ export function createGlbCircuitWorld(
   let disposed = false;
   let ready = false;
   let loadedRoot: THREE.Object3D | null = null;
+  let extraPropsHandle: { setTimeOfDay: (mode: TimeOfDayMode) => void; dispose: () => void } | null = null;
   let currentMode: TimeOfDayMode = 'afternoon';
   let spawnPoint: GlbCircuitSpawnPoint = { ...cfg.spawnSeed };
   let worldBounds = { minX: -1200, maxX: 1200, minZ: -1200, maxZ: 1200 };
@@ -897,14 +1161,21 @@ export function createGlbCircuitWorld(
   const grassMats: Array<{ mat: THREE.MeshLambertMaterial; origColor: THREE.Color }> = [];
   const buildingWindowMats: Array<THREE.MeshLambertMaterial | THREE.MeshStandardMaterial> = [];
   const floodlightMats: THREE.MeshLambertMaterial[] = [];
+  const signalLightMats: Array<{
+    mat: THREE.MeshLambertMaterial;
+    colorHex: number;
+    day: number;
+    overcast: number;
+    golden: number;
+    night: number;
+  }> = [];
+  const displayMats: THREE.MeshLambertMaterial[] = [];
   const nightLightAnchors: Array<[number, number, number]> = [];
   const asphaltDetailTex = createAsphaltMicroDetailTexture(maxAnisotropy);
   const grassDetailTex = createGrassMicroDetailTexture(maxAnisotropy);
   const tris: GroundTri[] = [];
   const grid = new Map<number, number[]>();
-  const wallSegs: WallSeg[] = [];
-  const wallGrid = new Map<number, number[]>();
-  const wallDedup = new Set<string>();
+  const wallIndex = createWallCollisionGrid();
   const corridorPts = GLB_CIRCUIT_CONTROL_POINTS[circuitId];
   const CORRIDOR_CELL = 16;
   const corridorGrid = new Map<number, number[]>();
@@ -1027,17 +1298,27 @@ export function createGlbCircuitWorld(
       }
     }
     // Subtle warm interior glow in pit buildings / race control windows
-    // Spa uses large untextured window panes (Glass.005), so keep sunset glow softer to preserve sky reflections
+    // Spa, Silverstone & Imola use large untextured window panes, so keep sunset glow softer to preserve sky reflections
     const winEm =
       mode === 'night'
-        ? circuitId === 'spa'
-          ? 0.36
-          : 0.50
+        ? circuitId === 'imola'
+          ? 0.42
+          : circuitId === 'spa'
+            ? 0.36
+            : circuitId === 'silverstone'
+              ? 0.34
+              : 0.50
         : mode === 'golden'
-          ? circuitId === 'spa'
-            ? 0.05
-            : 0.16
-          : 0.0;
+          ? circuitId === 'imola'
+            ? 0.12
+            : circuitId === 'spa'
+              ? 0.05
+              : circuitId === 'silverstone'
+                ? 0.04
+                : 0.16
+          : mode === 'overcast' && circuitId === 'imola'
+            ? 0.06
+            : 0.0;
     for (const wm of buildingWindowMats) {
       wm.emissive.setHex(0xffcf87);
       wm.emissiveIntensity = winEm;
@@ -1048,6 +1329,26 @@ export function createGlbCircuitWorld(
       fm.emissive.setHex(0xdcecff);
       fm.emissiveIntensity = flEm;
     }
+    // Preserve authentic FIA red/green gantry & pit signal LEDs (never overwritten with floodlight cool-white)
+    for (const sm of signalLightMats) {
+      sm.mat.emissive.setHex(sm.colorHex);
+      sm.mat.emissiveIntensity =
+        mode === 'night'
+          ? sm.night
+          : mode === 'golden'
+            ? sm.golden
+            : mode === 'overcast'
+              ? sm.overcast
+              : sm.day;
+    }
+    // Self-lit FIA timing boards calibrated below bloom threshold so LED digits remain crisp
+    const dispEm =
+      mode === 'night' ? 1.15 : mode === 'golden' ? 0.85 : mode === 'overcast' ? 0.60 : 0.45;
+    for (const dm of displayMats) {
+      dm.emissive.setHex(0xffffff);
+      dm.emissiveIntensity = dispEm;
+    }
+    extraPropsHandle?.setTimeOfDay(mode);
   }
 
   function registerGroundMesh(mesh: THREE.Mesh, surface: SurfaceType): void {
@@ -1308,62 +1609,46 @@ export function createGlbCircuitWorld(
 
       // Guaranteed clear racing corridor (>= 7.2 m width) & start grid (>= 9 m zone) across all 5 circuits
       // Sample evenly along the segment so long diagonal/bridge triangles cannot cut across the road interior
-      let hitsCorridor = false;
-      const samples = Math.max(2, Math.ceil(segLen / 2.5));
-      for (let si = 0; si <= samples; si++) {
-        const f = si / samples;
-        if (isInsideDrivableCorridor(pAx + (pBx - pAx) * f, pAz + (pBz - pAz) * f)) {
-          hitsCorridor = true;
-          break;
-        }
-      }
-      if (hitsCorridor) continue;
-
-      // Canonicalize endpoint order and deduplicate double-sided / stacked triangles
-      let qax = Math.round(pAx * 4);
-      let qaz = Math.round(pAz * 4);
-      let qbx = Math.round(pBx * 4);
-      let qbz = Math.round(pBz * 4);
-      if (qax > qbx || (qax === qbx && qaz > qbz)) {
-        const tx = qax;
-        const tz = qaz;
-        qax = qbx;
-        qaz = qbz;
-        qbx = tx;
-        qbz = tz;
-      }
-      const dKey = `${qax},${qaz},${qbx},${qbz},${Math.round(slabLo)}`;
-      if (wallDedup.has(dKey)) continue;
-      wallDedup.add(dKey);
-
-      const si = wallSegs.length;
-      wallSegs.push({
-        ax: pAx,
-        az: pAz,
-        bx: pBx,
-        bz: pBz,
-        nx: -(pBz - pAz) / segLen,
-        nz: (pBx - pAx) / segLen,
-        minY: slabLo,
-        maxY: slabHi,
-      });
-
-      const gx0 = Math.floor((Math.min(pAx, pBx) - WALL_RADIUS) / WALL_CELL_SIZE);
-      const gx1 = Math.floor((Math.max(pAx, pBx) + WALL_RADIUS) / WALL_CELL_SIZE);
-      const gz0 = Math.floor((Math.min(pAz, pBz) - WALL_RADIUS) / WALL_CELL_SIZE);
-      const gz1 = Math.floor((Math.max(pAz, pBz) + WALL_RADIUS) / WALL_CELL_SIZE);
-      for (let gx = gx0; gx <= gx1; gx++) {
-        for (let gz = gz0; gz <= gz1; gz++) {
-          const k = cellKey(gx, gz);
-          let arr = wallGrid.get(k);
-          if (!arr) {
-            arr = [];
-            wallGrid.set(k, arr);
-          }
-          arr.push(si);
-        }
-      }
+      wallIndex.addSegment(pAx, pAz, pBx, pBz, slabLo, slabHi, (sx, sz) =>
+        isInsideDrivableCorridor(sx, sz),
+      );
     }
+  }
+
+  function cleanupBuildCaches(): void {
+    wallIndex.clearDedup();
+    corridorGrid.clear();
+    startGridPts.length = 0;
+  }
+
+  function registerPropWallSegments(segments: readonly PropWallSegment[]): number {
+    if (disposed) return 0;
+    let added = 0;
+    for (let i = 0; i < segments.length; i++) {
+      const seg = segments[i];
+      const loRef = seg.minY - 3.5;
+      const hiRef = seg.maxY + 2.0;
+      const ok = wallIndex.addSegment(
+        seg.ax,
+        seg.az,
+        seg.bx,
+        seg.bz,
+        seg.minY,
+        seg.maxY,
+        (sx, sz, nx, nz) => {
+          if (isInsideDrivableCorridor(sx, sz)) return true;
+          const gC = queryGroundNear(sx, sz, loRef, hiRef);
+          if (gC && (gC.surface === 'asphalt' || gC.surface === 'curb')) return true;
+          const gP = queryGroundNear(sx + nx * WALL_RADIUS, sz + nz * WALL_RADIUS, loRef, hiRef);
+          if (gP && (gP.surface === 'asphalt' || gP.surface === 'curb')) return true;
+          const gN = queryGroundNear(sx - nx * WALL_RADIUS, sz - nz * WALL_RADIUS, loRef, hiRef);
+          if (gN && (gN.surface === 'asphalt' || gN.surface === 'curb')) return true;
+          return false;
+        },
+      );
+      if (ok) added++;
+    }
+    return added;
   }
 
   function queryGround(
@@ -1473,9 +1758,14 @@ export function createGlbCircuitWorld(
     return queryGround(x, z, refY ?? lastGroundY, false);
   }
 
-  // Load GLB
-  const draco = new DRACOLoader();
-  draco.setDecoderPath('/draco/');
+  // Load GLB with shared ref-counted DRACOLoader (deterministically disposed once loads settle)
+  const draco = acquireCircuitDraco();
+  let dracoReleased = false;
+  const releaseDracoOnce = (): void => {
+    if (dracoReleased) return;
+    dracoReleased = true;
+    releaseCircuitDraco();
+  };
   const loader = new GLTFLoader();
   loader.setDRACOLoader(draco);
   loader.setMeshoptDecoder(MeshoptDecoder);
@@ -1483,7 +1773,12 @@ export function createGlbCircuitWorld(
   loader.load(
     cfg.path,
     (gltf) => {
-      if (disposed) return;
+      if (disposed) {
+        disposeObject3DResources(gltf.scene);
+        cleanupBuildCaches();
+        releaseDracoOnce();
+        return;
+      }
       const root = gltf.scene;
       root.updateMatrixWorld(true);
 
@@ -1544,11 +1839,25 @@ export function createGlbCircuitWorld(
             const isHungaroringArmco =
               circuitId === 'hungaroring' && mName === 'drs_floor_a_01.001_8';
             const isSpaArmco = circuitId === 'spa' && /^grails\.005$/i.test(mName);
+            const isSilverstoneSteel =
+              circuitId === 'silverstone' &&
+              /^(barriers1\.(001|003)|metals1\.(001|003))$/i.test(mName);
+            const isImolaArmco =
+              circuitId === 'imola' && /^(grail\.002|galvanized\.001)$/i.test(mName);
+            const isImolaPylonMetal =
+              circuitId === 'imola' && /^imola_pylon_metal$/i.test(mName);
             const isHungaroringGlass =
               circuitId === 'hungaroring' &&
               (mName === 'drs_floor_a_01.001' || mName === 'drs_floor_a_01.001_29');
             const isSpaGlass =
               circuitId === 'spa' && /^(Glass|Glass-blend|glasswall)\.005$/i.test(mName);
+            const isSilverstoneGlass =
+              circuitId === 'silverstone' &&
+              /^(glass\.001|Hotel\.glasses\.001|Hotel\.balcony\.glasses\.001|NewBridge\.glasses\.001)$/i.test(mName);
+            const isImolaGlass =
+              circuitId === 'imola' && /^windows\.001$/i.test(mName);
+            const isImolaPitGlass =
+              circuitId === 'imola' && /^imola_pit_glass$/i.test(mName);
             const isLineMarking = /^line\.005$/i.test(mName);
             const isFoliageMat = /tree|bush|hedge|bbgrass|it_pines|drs_floor_a_01\.001_77|^Dado_LW_041_(68|47|5)$/i.test(mName);
             const isCutoutScenery =
@@ -1614,8 +1923,9 @@ export function createGlbCircuitWorld(
                 m.color.setRGB(0.55, 0.55, 0.57);
               }
               if (isPrimaryAsphalt) {
-                attachWorldSpaceAsphaltDetail(m, asphaltDetailTex, `${circuitId}-${mName}`);
+                attachWorldSpaceAsphaltDetail(m, asphaltDetailTex);
               } else if (role === 'curb') {
+                m.envMapIntensity = 0.78;
                 attachWorldSpaceCurbDetail(m, asphaltDetailTex);
               }
               if (isGrooveDecal && !isHungaroringCrackDecal) {
@@ -1625,28 +1935,72 @@ export function createGlbCircuitWorld(
                 roadMats.push(m);
               }
               outMat = m;
-            } else if ((/(guard|armco|metalrail|rail_met)/i.test(mName) || isHungaroringArmco || isSpaArmco) && !isCutoutScenery) {
-              // Keep metallic Armco guardrails as lightweight MeshStandardMaterial for authentic sunlit sheen
-              const isTunedArmco = isHungaroringArmco || isSpaArmco;
-              m.metalness = isTunedArmco ? 0.58 : 0.55;
-              m.roughness = isTunedArmco ? 0.40 : 0.44;
-              m.envMapIntensity = isTunedArmco ? 0.78 : 0.65;
+            } else if ((/(guard|armco|metalrail|rail_met)/i.test(mName) || isHungaroringArmco || isSpaArmco || isSilverstoneSteel || isImolaArmco || isImolaPylonMetal) && !isCutoutScenery) {
+              // Keep metallic Armco guardrails & steel trusses as lightweight MeshStandardMaterial for authentic sunlit sheen
+              const isTunedArmco = isHungaroringArmco || isSpaArmco || isImolaArmco;
+              const isSilverstoneBarrier = isSilverstoneSteel && /^barriers1\./i.test(mName);
+              m.metalness = isTunedArmco
+                ? 0.58
+                : isImolaPylonMetal
+                  ? 0.36
+                  : isSilverstoneSteel
+                    ? (isSilverstoneBarrier ? 0.38 : 0.56)
+                    : 0.55;
+              m.roughness = isTunedArmco
+                ? 0.40
+                : isImolaPylonMetal
+                  ? 0.50
+                  : isSilverstoneSteel
+                    ? (isSilverstoneBarrier ? 0.48 : 0.42)
+                    : 0.44;
+              m.envMapIntensity = isTunedArmco
+                ? 0.78
+                : isImolaPylonMetal
+                  ? 0.72
+                  : isSilverstoneSteel
+                    ? (isSilverstoneBarrier ? 0.65 : 0.78)
+                    : 0.65;
               guardrailMats.push(m);
               outMat = m;
-            } else if (isHungaroringGlass || isSpaGlass) {
+            } else if (isHungaroringGlass || isSpaGlass || isSilverstoneGlass || isImolaGlass || isImolaPitGlass) {
               // Keep architectural glass as lightweight reflective MeshStandardMaterial
-              m.metalness = 0.28;
-              m.roughness = isSpaGlass ? 0.18 : 0.22;
-              m.envMapIntensity = isSpaGlass ? 0.90 : 0.85;
-              if (mName === 'drs_floor_a_01.001') {
-                // Eliminate z-fighting against coplanar concrete shell (drs_floor_a_01.001_47) on Millennium Tower
-                m.polygonOffset = true;
-                m.polygonOffsetFactor = -1.5;
-                m.polygonOffsetUnits = -2;
-              } else if (isSpaGlass && (mName === 'Glass.005' || mName === 'Glass-blend.005')) {
+              if (isImolaPitGlass) {
+                m.color.setHex(0x1d2e38);
+                m.metalness = 0.28;
+                m.roughness = 0.16;
+                m.envMapIntensity = 0.95;
                 m.transparent = true;
                 m.depthWrite = false;
-                m.opacity = mName === 'Glass.005' ? 0.62 : 0.50;
+                m.opacity = 0.46;
+                m.side = THREE.DoubleSide;
+              } else {
+                m.metalness = isSilverstoneGlass ? 0.30 : 0.28;
+                m.roughness = isSpaGlass || isSilverstoneGlass || isImolaGlass ? 0.18 : 0.22;
+                m.envMapIntensity = isSilverstoneGlass ? 0.92 : isSpaGlass || isImolaGlass ? 0.90 : 0.85;
+                if (mName === 'drs_floor_a_01.001') {
+                  // Eliminate z-fighting against coplanar concrete shell (drs_floor_a_01.001_47) on Millennium Tower
+                  m.polygonOffset = true;
+                  m.polygonOffsetFactor = -1.5;
+                  m.polygonOffsetUnits = -2;
+                } else if (isSpaGlass && (mName === 'Glass.005' || mName === 'Glass-blend.005')) {
+                  m.transparent = true;
+                  m.depthWrite = false;
+                  m.opacity = mName === 'Glass.005' ? 0.62 : 0.50;
+                } else if (isImolaGlass) {
+                  m.transparent = true;
+                  m.depthWrite = false;
+                  m.opacity = 0.65;
+                } else if (isSilverstoneGlass) {
+                  if (mName === 'Hotel.glasses.001' || mName === 'Hotel.balcony.glasses.001') {
+                    // Replace near-pure-black GLB factor with realistic slate-blue architectural tint
+                    m.color.setHex(0x1b2432);
+                  }
+                  if (mName === 'Hotel.balcony.glasses.001' || mName === 'NewBridge.glasses.001') {
+                    m.transparent = true;
+                    m.depthWrite = false;
+                    m.opacity = mName === 'Hotel.balcony.glasses.001' ? 0.56 : 0.72;
+                  }
+                }
               }
               buildingWindowMats.push(m);
               outMat = m;
@@ -1659,6 +2013,11 @@ export function createGlbCircuitWorld(
               const isDiss = /^diss\.005$/i.test(mName);
               const isHungaroringGridAtlas =
                 circuitId === 'hungaroring' && mName === 'drs_floor_a_01.001_90';
+              const isRedSignal = /^red_light(\.\d+)?$/i.test(mName);
+              const isGreenSignal = /^green_light(\.\d+)?$/i.test(mName);
+              const isTimingDisplay = circuitId === 'imola' && /^imola_timing_display$/i.test(mName);
+              const isImolaTowerOpaque =
+                circuitId === 'imola' && /^tower_(wall|spons)(\.\d+)?$/i.test(mName);
               const lambert = new THREE.MeshLambertMaterial({
                 name: m.name,
                 color: isDiss
@@ -1669,7 +2028,7 @@ export function createGlbCircuitWorld(
                 map: m.map ?? null,
                 alphaMap: m.alphaMap ?? null,
                 emissive: m.emissive ? m.emissive.clone() : new THREE.Color(0x000000),
-                emissiveMap: m.emissiveMap ?? null,
+                emissiveMap: m.emissiveMap ?? (isRedSignal || isGreenSignal ? (m.map ?? null) : null),
                 emissiveIntensity: m.emissiveIntensity ?? 1,
                 vertexColors: Boolean(m.vertexColors),
                 transparent: useAlphaCutout ? false : Boolean(m.transparent),
@@ -1689,7 +2048,7 @@ export function createGlbCircuitWorld(
                 fog: true,
               });
               if (!isCutoutScenery && role === 'grass') {
-                attachWorldSpaceGrassDetail(lambert, grassDetailTex, `${circuitId}-${mName}`);
+                attachWorldSpaceGrassDetail(lambert, grassDetailTex);
                 grassMats.push({ mat: lambert, origColor: lambert.color.clone() });
               } else if (!isCutoutScenery && role === 'gravel') {
                 attachWorldSpaceGravelDetail(lambert, asphaltDetailTex);
@@ -1697,7 +2056,30 @@ export function createGlbCircuitWorld(
               if (isFoliageMat) {
                 foliageMats.push(lambert);
               } else if (role === null) {
-                if (/window|glass|vitre|fenetre|pit.*glass|tower|booth|control/i.test(mName)) {
+                if (isRedSignal) {
+                  signalLightMats.push({
+                    mat: lambert,
+                    colorHex: 0xff3824,
+                    day: 0.65,
+                    overcast: 0.90,
+                    golden: 1.35,
+                    night: 2.20,
+                  });
+                } else if (isGreenSignal) {
+                  signalLightMats.push({
+                    mat: lambert,
+                    colorHex: 0x32ff78,
+                    day: 0.55,
+                    overcast: 0.75,
+                    golden: 1.15,
+                    night: 1.95,
+                  });
+                } else if (isTimingDisplay) {
+                  displayMats.push(lambert);
+                } else if (
+                  !isImolaTowerOpaque &&
+                  /window|glass|vitre|fenetre|pit.*glass|tower|booth|control/i.test(mName)
+                ) {
                   buildingWindowMats.push(lambert);
                 } else if (/flood|lamp|light|spot|tower_light|gantry.*light/i.test(mName)) {
                   floodlightMats.push(lambert);
@@ -1743,7 +2125,7 @@ export function createGlbCircuitWorld(
                 }
               }
               if (flipped) normAttr.needsUpdate = true;
-            } else if (mats.some((rm) => rm && /tree|bush|hedge|bbgrass|drs_floor_a_01\.001_77/i.test((rm as THREE.MeshStandardMaterial).name || ''))) {
+            } else if (mats.some((rm) => rm && /tree|bush|hedge|bbgrass|it_pines|soveny|drs_floor_a_01\.001_77/i.test((rm as THREE.MeshStandardMaterial).name || ''))) {
               for (let ni = 0; ni < normAttr.count; ni++) {
                 const nx = normAttr.getX(ni) * 0.22;
                 const ny = normAttr.getY(ni) * 0.22 + 0.78;
@@ -1863,12 +2245,21 @@ export function createGlbCircuitWorld(
       lastGroundY = spawnPoint.y;
       lastCarX = spawnPoint.x;
       lastCarZ = spawnPoint.z;
-      wallDedup.clear();
-      corridorGrid.clear();
-      startGridPts.length = 0;
+      if (circuitId !== 'imola') {
+        cleanupBuildCaches();
+      }
       nightLightAnchors.length = 0;
-      // Free replaced MeshStandardMaterials without touching shared textures
-      unusedSrcMats.forEach((m) => m.dispose());
+      // Free replaced MeshStandardMaterials and any PBR textures no longer referenced by live materials
+      const liveCircuitTex = new Set<THREE.Texture>();
+      matCache.forEach((liveMat) => collectMaterialTextures(liveMat, liveCircuitTex));
+      const staleSrcTex = new Set<THREE.Texture>();
+      unusedSrcMats.forEach((m) => {
+        collectMaterialTextures(m, staleSrcTex);
+        m.dispose();
+      });
+      staleSrcTex.forEach((t) => {
+        if (!liveCircuitTex.has(t)) t.dispose();
+      });
 
       loadedRoot = root;
       // Store 5 overhead floodlight anchor coordinates along start/finish & key corners (driven by RacingEngine's permanent light pool)
@@ -1887,15 +2278,53 @@ export function createGlbCircuitWorld(
       group.matrixAutoUpdate = false;
       group.updateMatrix();
       applyTimeOfDay(currentMode);
-      ready = true;
+      const finalizeReady = (): void => {
+        cleanupBuildCaches();
+        if (disposed || ready) return;
+        ready = true;
+        console.info(
+          `[${cfg.name}] Geladen! Meshes: ${meshCount} | Tris: ${Math.round(totalTris).toLocaleString()} | GroundTris: ${tris.length.toLocaleString()} | WallSegs: ${wallIndex.getSegmentCount().toLocaleString()} | GridCells: ${grid.size.toLocaleString()} | Spawn: (${spawnPoint.x.toFixed(1)}, ${spawnPoint.y.toFixed(2)}, ${spawnPoint.z.toFixed(1)})`,
+        );
+        onReady?.(spawnPoint);
+      };
 
-      console.info(
-        `[${cfg.name}] Geladen! Meshes: ${meshCount} | Tris: ${Math.round(totalTris).toLocaleString()} | GroundTris: ${tris.length.toLocaleString()} | WallSegs: ${wallSegs.length.toLocaleString()} | GridCells: ${grid.size.toLocaleString()} | Spawn: (${spawnPoint.x.toFixed(1)}, ${spawnPoint.y.toFixed(2)}, ${spawnPoint.z.toFixed(1)})`,
-      );
-      onReady?.(spawnPoint);
+      if (circuitId === 'imola') {
+        extraPropsHandle = loadImolaTracksideDetails({
+          parentGroup: group,
+          corridorPts,
+          queryGround,
+          raycastWall,
+          registerWallSegments: registerPropWallSegments,
+          loader,
+          maxAnisotropy,
+          foliageMats,
+          guardrailMats,
+          onLoaded: () => {
+            cleanupBuildCaches();
+            if (disposed) return;
+            applyTimeOfDay(currentMode);
+            finalizeReady();
+          },
+          onLoadError: () => {
+            cleanupBuildCaches();
+            if (disposed) return;
+            finalizeReady();
+          },
+          onSettled: () => {
+            cleanupBuildCaches();
+            releaseDracoOnce();
+          },
+        });
+      } else {
+        releaseDracoOnce();
+        finalizeReady();
+      }
     },
     undefined,
     (err) => {
+      cleanupBuildCaches();
+      releaseDracoOnce();
+      if (disposed) return;
       console.error(`[${cfg.name}] Fehler beim Laden von ${cfg.path}:`, err);
       onError?.(err);
     },
@@ -1913,60 +2342,8 @@ export function createGlbCircuitWorld(
     const refCarY = typeof carY === 'number' && Number.isFinite(carY) ? carY : lastGroundY;
 
     // 1. Real 3D barrier, pit wall, guardrail, fence & building segment collision (O(1) spatial grid)
-    if (wallSegs.length > 0) {
-      const gx = Math.floor(x / WALL_CELL_SIZE);
-      const gz = Math.floor(z / WALL_CELL_SIZE);
-      const bucket = wallGrid.get(cellKey(gx, gz));
-      if (bucket) {
-        let bestHit: OpenWorldCornerHit | null = null;
-        let bestPen = 0;
-        const bandLo = refCarY + 0.45;
-        const bandHi = refCarY + 1.45;
-
-        for (let i = 0; i < bucket.length; i++) {
-          const seg = wallSegs[bucket[i]];
-          // Ignore overhead gantries/bridges and underground terrain walls
-          if (seg.minY > bandHi || seg.maxY < bandLo) continue;
-
-          const sdx = seg.bx - seg.ax;
-          const sdz = seg.bz - seg.az;
-          const lenSq = sdx * sdx + sdz * sdz;
-          if (lenSq < 1e-6) continue;
-          let t = ((x - seg.ax) * sdx + (z - seg.az) * sdz) / lenSq;
-          if (t < 0) t = 0;
-          else if (t > 1) t = 1;
-          const qx = seg.ax + sdx * t;
-          const qz = seg.az + sdz * t;
-          const dist = Math.hypot(x - qx, z - qz);
-          const crossedThrough = segmentsIntersect2D(
-            refCarX,
-            refCarZ,
-            x,
-            z,
-            seg.ax,
-            seg.az,
-            seg.bx,
-            seg.bz,
-          );
-
-          if (dist < WALL_RADIUS || crossedThrough) {
-            const pen = crossedThrough ? WALL_RADIUS + dist : WALL_RADIUS - dist;
-            if (pen > bestPen) {
-              // Orient normal strictly toward the side the car center came from (never pulls into a wall)
-              let nx = seg.nx;
-              let nz = seg.nz;
-              if ((refCarX - qx) * nx + (refCarZ - qz) * nz < 0) {
-                nx = -nx;
-                nz = -nz;
-              }
-              bestPen = pen;
-              bestHit = { pen, nx, nz };
-            }
-          }
-        }
-        if (bestHit) return bestHit;
-      }
-    }
+    const wallHit = wallIndex.resolveCorner(x, z, refCarX, refCarZ, refCarY);
+    if (wallHit) return wallHit;
 
     // 2. Outer map-bounds containment
     if (x < worldBounds.minX) return { pen: worldBounds.minX - x, nx: 1, nz: 0 };
@@ -1985,61 +2362,7 @@ export function createGlbCircuitWorld(
     dz: number,
     maxDist: number,
   ): OpenWorldWallRayHit | null {
-    if (wallSegs.length === 0) return null;
-    const ex = ox + dx * maxDist;
-    const ez = oz + dz * maxDist;
-    const gx0 = Math.floor(Math.min(ox, ex) / WALL_CELL_SIZE);
-    const gx1 = Math.floor(Math.max(ox, ex) / WALL_CELL_SIZE);
-    const gz0 = Math.floor(Math.min(oz, ez) / WALL_CELL_SIZE);
-    const gz1 = Math.floor(Math.max(oz, ez) / WALL_CELL_SIZE);
-    const bandLo = oy - 0.20;
-    const bandHi = oy + 0.85;
-
-    let bestT = maxDist + 1;
-    let bestHitX = 0;
-    let bestHitZ = 0;
-    let bestNx = 0;
-    let bestNz = 0;
-
-    for (let gx = gx0; gx <= gx1; gx++) {
-      for (let gz = gz0; gz <= gz1; gz++) {
-        const bucket = wallGrid.get(cellKey(gx, gz));
-        if (!bucket) continue;
-        for (let i = 0; i < bucket.length; i++) {
-          const seg = wallSegs[bucket[i]];
-          if (seg.minY > bandHi || seg.maxY < bandLo) continue;
-
-          const sx = seg.bx - seg.ax;
-          const sz = seg.bz - seg.az;
-          const denom = dx * sz - dz * sx;
-          if (Math.abs(denom) < 1e-6) continue;
-          const qpx = seg.ax - ox;
-          const qpz = seg.az - oz;
-          const t = (qpx * sz - qpz * sx) / denom;
-          if (t < 0 || t > maxDist || t >= bestT) continue;
-          const u = (qpx * dz - qpz * dx) / denom;
-          if (u < 0 || u > 1) continue;
-
-          const hx = ox + dx * t;
-          const hz = oz + dz * t;
-          let nx = seg.nx;
-          let nz = seg.nz;
-          if ((ox - hx) * nx + (oz - hz) * nz < 0) {
-            nx = -nx;
-            nz = -nz;
-          }
-          bestT = t;
-          bestHitX = hx;
-          bestHitZ = hz;
-          bestNx = nx;
-          bestNz = nz;
-        }
-      }
-    }
-
-    return bestT <= maxDist
-      ? { dist: bestT, hitX: bestHitX, hitZ: bestHitZ, nx: bestNx, nz: bestNz }
-      : null;
+    return wallIndex.raycast(ox, oy, oz, dx, dz, maxDist);
   }
 
   function hasGroundAt(x: number, z: number, refY?: number): boolean {
@@ -2111,39 +2434,28 @@ export function createGlbCircuitWorld(
     setTimeOfDay: applyTimeOfDay,
     dispose: () => {
       disposed = true;
+      extraPropsHandle?.dispose();
+      extraPropsHandle = null;
+      cleanupBuildCaches();
       asphaltDetailTex.dispose();
       grassDetailTex.dispose();
       tris.length = 0;
       grid.clear();
-      wallSegs.length = 0;
-      wallGrid.clear();
-      wallDedup.clear();
-      corridorGrid.clear();
-      startGridPts.length = 0;
+      wallIndex.clear();
+      roadMats.length = 0;
+      rubberGrooveMats.length = 0;
+      guardrailMats.length = 0;
+      foliageMats.length = 0;
+      grassMats.length = 0;
+      buildingWindowMats.length = 0;
+      floodlightMats.length = 0;
       nightLightAnchors.length = 0;
+      signalLightMats.length = 0;
+      displayMats.length = 0;
       if (loadedRoot) {
-        const disposedMats = new Set<THREE.Material>();
-        const disposedTex = new Set<THREE.Texture>();
-        loadedRoot.traverse((obj) => {
-          if (!(obj as THREE.Mesh).isMesh) return;
-          const m = obj as THREE.Mesh;
-          m.geometry?.dispose();
-          const list = Array.isArray(m.material) ? m.material : [m.material];
-          for (const mat of list) {
-            if (!mat || disposedMats.has(mat)) continue;
-            disposedMats.add(mat);
-            const std = mat as THREE.MeshStandardMaterial;
-            for (const key of ['map', 'normalMap', 'roughnessMap', 'metalnessMap', 'aoMap', 'alphaMap', 'emissiveMap'] as const) {
-              const t = std[key];
-              if (t && t.isTexture && !disposedTex.has(t)) {
-                disposedTex.add(t);
-                t.dispose();
-              }
-            }
-            mat.dispose();
-          }
-        });
+        disposeObject3DResources(loadedRoot);
         group.remove(loadedRoot);
+        loadedRoot = null;
       }
     },
   };

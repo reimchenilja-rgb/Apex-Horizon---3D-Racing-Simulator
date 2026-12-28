@@ -346,16 +346,43 @@ export class RaceTrack {
     }
 
     // 4. Smooth curvature & compute apex curbs + lookahead braking speeds for AI
-    // Keep ~56m physical smoothing span on dense 1:1 GLB circuits while preserving procedural track window
-    const curvHalfWin = this.totalLength >= 3000 ? Math.max(3, Math.round(28 / ds)) : 3;
-    const curvWinCount = curvHalfWin * 2 + 1;
-    const smoothCurv = new Float32Array(sampleCount);
+    const isGlbCircuit = this.totalLength >= 3000;
+    const rawCurv = new Float32Array(sampleCount);
     for (let i = 0; i < sampleCount; i++) {
-      let acc = 0;
-      for (let k = -curvHalfWin; k <= curvHalfWin; k++) {
-        acc += samples[(i + k + sampleCount) % sampleCount].curvature;
+      rawCurv[i] = samples[i].curvature;
+    }
+    const curvHalfWin = isGlbCircuit ? Math.max(1, Math.round(14 / ds)) : 3;
+    const curvWinCount = curvHalfWin * 2 + 1;
+    const absHalfWin = isGlbCircuit ? Math.max(1, Math.round(12 / ds)) : curvHalfWin;
+    const smoothCurv = new Float32Array(sampleCount);
+    const speedAbsCurv = new Float32Array(sampleCount);
+    for (let i = 0; i < sampleCount; i++) {
+      if (isGlbCircuit) {
+        let acc = 0;
+        let wSum = 0;
+        for (let k = -curvHalfWin; k <= curvHalfWin; k++) {
+          const w = curvHalfWin + 1 - Math.abs(k);
+          acc += rawCurv[(i + k + sampleCount) % sampleCount] * w;
+          wSum += w;
+        }
+        smoothCurv[i] = acc / wSum;
+
+        let absAcc = 0;
+        let absWSum = 0;
+        for (let k = -absHalfWin; k <= absHalfWin; k++) {
+          const w = absHalfWin + 1 - Math.abs(k);
+          absAcc += Math.abs(rawCurv[(i + k + sampleCount) % sampleCount]) * w;
+          absWSum += w;
+        }
+        speedAbsCurv[i] = absAcc / absWSum;
+      } else {
+        let acc = 0;
+        for (let k = -curvHalfWin; k <= curvHalfWin; k++) {
+          acc += rawCurv[(i + k + sampleCount) % sampleCount];
+        }
+        smoothCurv[i] = acc / curvWinCount;
+        speedAbsCurv[i] = Math.abs(smoothCurv[i]);
       }
-      smoothCurv[i] = acc / curvWinCount;
       samples[i].curvature = smoothCurv[i];
       // Place FIA curbs on inside apex & exit of corners
       samples[i].hasRightCurb = smoothCurv[i] > 0.0085;
@@ -399,14 +426,14 @@ export class RaceTrack {
     }
 
     // Max GT3 cornering speed v = sqrt(a_lat / |k|), then backward braking pass
-    const maxLatAccel = 13.6; // m/s^2 sustainable GT3 cornering inside Kamm circle
+    const maxLatAccel = isGlbCircuit ? 13.0 : 13.6; // m/s^2 sustainable GT3 cornering inside Kamm circle
     const rawSpeed = new Float32Array(sampleCount);
     for (let i = 0; i < sampleCount; i++) {
-      const absK = Math.abs(smoothCurv[i]);
+      const absK = isGlbCircuit ? Math.max(Math.abs(smoothCurv[i]), speedAbsCurv[i]) : Math.abs(smoothCurv[i]);
       rawSpeed[i] = absK > 0.0015 ? Math.min(84, Math.sqrt(maxLatAccel / absK)) : 84;
     }
     // Backward braking propagation (2 passes for closed loop)
-    const maxDecel = 13.4; // m/s^2 so heavy braking finishes before turn-in
+    const maxDecel = isGlbCircuit ? 12.6 : 13.4; // m/s^2 so heavy braking finishes before turn-in
     for (let pass = 0; pass < 2; pass++) {
       for (let i = sampleCount - 1; i >= 0; i--) {
         const nextIdx = (i + 1) % sampleCount;
@@ -417,8 +444,9 @@ export class RaceTrack {
         }
       }
     }
+    const minCornerSpeed = isGlbCircuit ? 10.5 : 16;
     for (let i = 0; i < sampleCount; i++) {
-      samples[i].recommendedSpeedMs = Math.max(16, rawSpeed[i]);
+      samples[i].recommendedSpeedMs = Math.max(minCornerSpeed, rawSpeed[i]);
     }
 
     this.samples = samples;
