@@ -314,7 +314,7 @@ export const GLB_CIRCUIT_CONFIGS: Record<GlbCircuitId, GlbCircuitConfig> = {
       if (/^(asphalt|asph_pitlane|groove)/i.test(matName)) return 'asphalt';
       if (/^(Curb_new|curb\.)/i.test(matName)) return 'curb';
       if (/^sand/i.test(matName)) return 'gravel';
-      if (/^(grass|top2)/i.test(matName)) return 'grass';
+      if (/^(grass|top2(?!_refl))/i.test(matName)) return 'grass';
       return null;
     },
     isExcludedFromBarriers: (matName) =>
@@ -791,13 +791,15 @@ diffuseColor.rgb *= mix(0.78, 1.14, grvFine) * mix(0.90, 1.08, grvMacro);`,
 
 /**
  * Generates a lightweight 512×512 seamless packed world-space grass detail texture:
- * R = fine grass blade / clump contrast (0..1)
+ * R = fine grass blade / turf clump contrast (0..1)
  * G = broad meadow / dry-straw warmth variation (0..1)
- * B = soft micro-AO shadow pockets (0..1)
+ * B = turf micro-normal dX (0..1, 0.5 neutral)
+ * A = turf micro-normal dZ (0..1, 0.5 neutral)
  */
 function createGrassMicroDetailTexture(maxAnisotropy: number): THREE.DataTexture {
   const size = 512;
   const data = new Uint8Array(size * size * 4);
+  const heightField = new Float32Array(size * size);
   let seed = 88123;
   const rand = () => {
     seed = (seed * 16807) % 2147483647;
@@ -826,7 +828,7 @@ function createGrassMicroDetailTexture(maxAnisotropy: number): THREE.DataTexture
   };
 
   const gMacro = makeGrid(12);
-  const gMid = makeGrid(48);
+  const gMid = makeGrid(44);
   const gFine = makeGrid(128);
 
   for (let y = 0; y < size; y++) {
@@ -834,17 +836,29 @@ function createGrassMicroDetailTexture(maxAnisotropy: number): THREE.DataTexture
     for (let x = 0; x < size; x++) {
       const u = x / size;
       const macro = sample(gMacro, 12, u, v);
-      const mid = sample(gMid, 48, u, v);
+      const mid = sample(gMid, 44, u, v);
       const fine = sample(gFine, 128, u, v);
       const blade = rand();
       const idx = (y * size + x) * 4;
-      const bladeVal = Math.max(0, Math.min(1, mid * 0.25 + fine * 0.40 + blade * 0.35));
-      const patchVal = Math.max(0, Math.min(1, macro * 0.65 + mid * 0.35));
-      const aoVal = Math.max(0, Math.min(1, 0.35 + macro * 0.35 + fine * 0.30));
+      const bladeVal = Math.max(0, Math.min(1, mid * 0.24 + fine * 0.42 + blade * 0.34));
+      const patchVal = Math.max(0, Math.min(1, macro * 0.62 + mid * 0.38));
+      heightField[y * size + x] = fine * 0.55 + mid * 0.25 + blade * 0.20;
       data[idx] = Math.round(bladeVal * 255);
       data[idx + 1] = Math.round(patchVal * 255);
-      data[idx + 2] = Math.round(aoVal * 255);
-      data[idx + 3] = 255;
+    }
+  }
+
+  for (let y = 0; y < size; y++) {
+    const ym = (y - 1 + size) % size;
+    const yp = (y + 1) % size;
+    for (let x = 0; x < size; x++) {
+      const xm = (x - 1 + size) % size;
+      const xp = (x + 1) % size;
+      const dx = (heightField[y * size + xp] - heightField[y * size + xm]) * 1.45;
+      const dz = (heightField[yp * size + x] - heightField[ym * size + x]) * 1.45;
+      const idx = (y * size + x) * 4;
+      data[idx + 2] = Math.round(Math.max(0, Math.min(1, 0.5 + dx)) * 255);
+      data[idx + 3] = Math.round(Math.max(0, Math.min(1, 0.5 + dz)) * 255);
     }
   }
 
@@ -861,14 +875,16 @@ function createGrassMicroDetailTexture(maxAnisotropy: number): THREE.DataTexture
 }
 
 /**
- * Injects world-space multi-scale grass blade contrast, dry-straw meadow variation, and micro-AO
- * onto trackside grass & embankment MeshLambertMaterials with zero extra geometry or draw calls.
+ * Injects world-space anti-tiling multi-scale grass blade contrast, dry-straw meadow variation,
+ * subtle mowing-stripe organic breakup, matte roughness clamping, and distance-faded micro-normal
+ * turf relief onto trackside grass & embankment materials using one shared shader program key.
  */
 function attachWorldSpaceGrassDetail(
-  mat: THREE.MeshLambertMaterial,
+  mat: THREE.MeshStandardMaterial | THREE.MeshLambertMaterial,
   grassTex: THREE.DataTexture,
 ): void {
-  mat.customProgramCacheKey = () => 'glb-grass-detail';
+  const isPbr = (mat as THREE.MeshStandardMaterial).isMeshStandardMaterial === true;
+  mat.customProgramCacheKey = () => (isPbr ? 'glb-grass-pbr-detail' : 'glb-grass-detail');
   mat.onBeforeCompile = (shader) => {
     shader.uniforms.uGrassDetail = { value: grassTex };
 
@@ -884,7 +900,7 @@ varying vec3 vGrassWorldPos;`,
 vGrassWorldPos = (modelMatrix * vec4(transformed, 1.0)).xyz;`,
       );
 
-    shader.fragmentShader = shader.fragmentShader
+    let frag = shader.fragmentShader
       .replace(
         '#include <common>',
         `#include <common>
@@ -894,17 +910,39 @@ varying vec3 vGrassWorldPos;`,
       .replace(
         '#include <color_fragment>',
         `#include <color_fragment>
-vec3 gFine = texture2D(uGrassDetail, vGrassWorldPos.xz * 0.24).rgb;
-vec2 gRotUv = mat2(0.80, -0.60, 0.60, 0.80) * (vGrassWorldPos.xz * 0.032);
-vec3 gMacro = texture2D(uGrassDetail, gRotUv).rgb;
-float gMeadow = texture2D(uGrassDetail, vGrassWorldPos.xz * 0.011).g;
-float gBlade = mix(gFine.r, gMacro.r, 0.30);
-float gDry = smoothstep(0.46, 0.86, gMacro.g);
-float gAo = mix(0.76, 1.12, gFine.b * 0.65 + gMacro.b * 0.35);
-vec3 gTint = mix(vec3(0.88, 1.04, 0.84), vec3(1.10, 1.00, 0.78), gDry * 0.55);
-vec3 gMeadowTint = mix(vec3(0.90, 0.98, 0.88), vec3(1.06, 1.02, 0.86), gMeadow);
-diffuseColor.rgb *= mix(0.80, 1.16, gBlade) * gAo * gTint * gMeadowTint;`,
+vec4 gFineA = texture2D(uGrassDetail, vGrassWorldPos.xz * 0.34);
+vec2 gMidUv = mat2(0.866, -0.500, 0.500, 0.866) * (vGrassWorldPos.xz * 0.125);
+vec4 gFineB = texture2D(uGrassDetail, gMidUv);
+vec2 gMacroUv = mat2(0.80, -0.60, 0.60, 0.80) * (vGrassWorldPos.xz * 0.028);
+vec2 gMacro = texture2D(uGrassDetail, gMacroUv).rg;
+float gMeadow = texture2D(uGrassDetail, vGrassWorldPos.xz * 0.0085).g;
+float gDist = distance(cameraPosition, vGrassWorldPos);
+float gNearFade = smoothstep(140.0, 12.0, gDist);
+float gBlade = mix(0.5, gFineA.r * 0.62 + gFineB.r * 0.38, 0.45 + 0.55 * gNearFade);
+float gDry = smoothstep(0.42, 0.86, gMacro.g * 0.68 + gFineB.g * 0.32);
+float gMow = 1.0 + sin(dot(vGrassWorldPos.xz, vec2(0.76, 0.65)) * 0.46) * (0.026 * (1.0 - gDry * 0.6) * gNearFade);
+float gAo = mix(0.82, 1.09, gFineA.r * 0.45 + gFineB.g * 0.35 + gMacro.r * 0.20);
+vec3 gTint = mix(vec3(0.90, 1.03, 0.86), vec3(1.10, 1.01, 0.80), gDry * 0.58);
+vec3 gMeadowTint = mix(vec3(0.91, 0.98, 0.88), vec3(1.06, 1.02, 0.87), gMeadow);
+diffuseColor.rgb *= mix(0.84, 1.15, gBlade) * gAo * gMow * gTint * gMeadowTint;`,
       );
+
+    if (isPbr) {
+      frag = frag
+        .replace(
+          '#include <roughnessmap_fragment>',
+          `#include <roughnessmap_fragment>
+roughnessFactor = clamp(roughnessFactor + (0.5 - gBlade) * 0.08 + gDry * 0.05, 0.88, 0.99);`,
+        )
+        .replace(
+          '#include <normal_fragment_maps>',
+          `#include <normal_fragment_maps>
+float gNormFade = smoothstep(85.0, 8.0, gDist);
+vec2 gN = (gFineA.ba * 2.0 - 1.0) * 0.65 + (gFineB.ba * 2.0 - 1.0) * 0.35;
+normal = normalize(normal + (viewMatrix * vec4(gN.x, 0.0, gN.y, 0.0)).xyz * (0.28 * gNormFade));`,
+        );
+    }
+    shader.fragmentShader = frag;
   };
   mat.needsUpdate = true;
 }
@@ -1222,7 +1260,10 @@ export function createGlbCircuitWorld(
   const rubberGrooveMats: THREE.MeshStandardMaterial[] = [];
   const guardrailMats: THREE.MeshStandardMaterial[] = [];
   const foliageMats: THREE.MeshLambertMaterial[] = [];
-  const grassMats: Array<{ mat: THREE.MeshLambertMaterial; origColor: THREE.Color }> = [];
+  const grassMats: Array<{
+    mat: THREE.MeshStandardMaterial | THREE.MeshLambertMaterial;
+    origColor: THREE.Color;
+  }> = [];
   const buildingWindowMats: Array<THREE.MeshLambertMaterial | THREE.MeshStandardMaterial> = [];
   const floodlightMats: THREE.MeshLambertMaterial[] = [];
   const signalLightMats: Array<{
@@ -1352,8 +1393,14 @@ export function createGlbCircuitWorld(
         fm.emissive.setRGB(0, 0, 0);
       }
     }
-    // Mute trackside grass at night so headlight beams never turn runoff edges neon green
+    // Mute trackside grass at night so headlight beams never turn runoff edges neon green,
+    // and keep PBR grass envMapIntensity low & matte across all times of day
+    const grassEnv =
+      mode === 'night' ? 0.18 : mode === 'golden' ? 0.36 : mode === 'overcast' ? 0.28 : 0.32;
     for (const gm of grassMats) {
+      if ((gm.mat as THREE.MeshStandardMaterial).isMeshStandardMaterial) {
+        (gm.mat as THREE.MeshStandardMaterial).envMapIntensity = grassEnv;
+      }
       if (mode === 'night') {
         gm.mat.color.copy(gm.origColor).multiply(NIGHT_GRASS_TINT);
       } else if (circuitId === 'hungaroring' && mode === 'afternoon') {
@@ -1939,6 +1986,7 @@ export function createGlbCircuitWorld(
             const isImolaPitGlass =
               circuitId === 'imola' && /^imola_pit_glass$/i.test(mName);
             const isLineMarking = /^line\.005$/i.test(mName);
+            const isSpaDrainageGrille = circuitId === 'spa' && /^grilles\.005$/i.test(mName);
             const isFoliageMat = /tree|bush|hedge|bbgrass|it_pines|drs_floor_a_01\.001_77|^Dado_LW_041_(68|47|5)$/i.test(mName);
             const isCutoutScenery =
               isFoliageMat ||
@@ -1950,7 +1998,8 @@ export function createGlbCircuitWorld(
               (/^(asph|road-ext|parking)/i.test(mName) ||
                 /^drs_floor_a_01\.001_(76|14|46|78)$/.test(mName) ||
                 /^Dado_LW_041_(96|42)$/.test(mName));
-            const aniso = isRoadPbr || role === 'gravel' || isPrimaryAsphalt
+            const isGrassPbr = role === 'grass' && !isFoliageMat;
+            const aniso = isRoadPbr || role === 'gravel' || role === 'grass' || isPrimaryAsphalt
               ? Math.max(1, maxAnisotropy)
               : Math.min(4, Math.max(1, maxAnisotropy));
 
@@ -1962,6 +2011,8 @@ export function createGlbCircuitWorld(
             }
 
             if (isRoadPbr || isPrimaryAsphalt) {
+              // Enforce DoubleSide on all road/curb/drainage surfaces so downward-wound GLB faces never backface-cull
+              m.side = THREE.DoubleSide;
               if (!m.roughnessMap) {
                 if (role === 'curb') {
                   m.roughness = 0.76;
@@ -1981,6 +2032,11 @@ export function createGlbCircuitWorld(
                 m.polygonOffset = true;
                 m.polygonOffsetFactor = -2;
                 m.polygonOffsetUnits = -2;
+              } else if (isSpaDrainageGrille) {
+                // Spa grilles.005 exports alphaMode=BLEND despite a 100% opaque texture; render opaque to eliminate gutter holes
+                m.transparent = false;
+                m.depthWrite = true;
+                m.alphaTest = 0;
               } else if (isGrooveDecal) {
                 m.transparent = true;
                 m.depthWrite = false;
@@ -2022,6 +2078,32 @@ export function createGlbCircuitWorld(
               } else if ((role === 'asphalt' || isPrimaryAsphalt) && !isGrooveDecal) {
                 roadMats.push(m);
               }
+              outMat = m;
+            } else if (isGrassPbr) {
+              // Keep trackside grass as matte PBR MeshStandardMaterial: zero metallic/plastic glare,
+              // full anisotropy, DoubleSide against downward-wound faces, and shared world-space turf detail
+              const isSpaCarpet = circuitId === 'spa' && /^carpet\.005$/i.test(mName);
+              const isHungaroringEdgeGrass =
+                circuitId === 'hungaroring' && mName === 'drs_floor_a_01.001_19';
+              const isImolaGreenRunoff = circuitId === 'imola' && /^green\.001$/i.test(mName);
+              m.metalness = 0.0;
+              m.metalnessMap = null;
+              m.roughnessMap = null;
+              m.roughness = isSpaCarpet ? 0.92 : 0.95;
+              m.envMapIntensity = 0.32;
+              m.side = THREE.DoubleSide;
+              if (isSpaCarpet || isHungaroringEdgeGrass) {
+                m.transparent = false;
+                m.alphaTest = isSpaCarpet ? 0.40 : 0.35;
+                m.depthWrite = true;
+              }
+              if (isSpaCarpet) {
+                m.color.multiplyScalar(0.88);
+              } else if (isImolaGreenRunoff) {
+                m.color.setRGB(0.84, 0.91, 0.85);
+              }
+              attachWorldSpaceGrassDetail(m, grassDetailTex);
+              grassMats.push({ mat: m, origColor: m.color.clone() });
               outMat = m;
             } else if (isSilverstoneHotelFacade) {
               // Keep Hilton lower/upper facade as PBR architectural cladding and lift crushed pure-black bands
@@ -2202,13 +2284,19 @@ export function createGlbCircuitWorld(
                 polygonOffset: isHungaroringGridAtlas ? true : m.polygonOffset,
                 polygonOffsetFactor: isHungaroringGridAtlas ? -1 : m.polygonOffsetFactor,
                 polygonOffsetUnits: isHungaroringGridAtlas ? -1 : m.polygonOffsetUnits,
-                side: isCutoutScenery || /flag|alpha_test/i.test(mName) ? THREE.DoubleSide : m.side,
+                side:
+                  isCutoutScenery ||
+                  role !== null ||
+                  HUNGARORING_MIXED_RUNOFF.has(mName) ||
+                  /flag|alpha_test/i.test(mName)
+                    ? THREE.DoubleSide
+                    : m.side,
                 fog: true,
               });
               if (!isCutoutScenery && role === 'grass') {
                 attachWorldSpaceGrassDetail(lambert, grassDetailTex);
                 grassMats.push({ mat: lambert, origColor: lambert.color.clone() });
-              } else if (!isCutoutScenery && role === 'gravel') {
+              } else if (role === 'gravel') {
                 attachWorldSpaceGravelDetail(lambert, asphaltDetailTex);
               }
               if (isFoliageMat) {
@@ -2377,6 +2465,12 @@ export function createGlbCircuitWorld(
             }
             if (sampCnt >= 8 && upCnt / sampCnt > 0.85) {
               registerGroundMesh(mesh, 'grass');
+              for (const nm of nextMats) {
+                if (nm.side !== THREE.DoubleSide) {
+                  nm.side = THREE.DoubleSide;
+                  nm.needsUpdate = true;
+                }
+              }
               treatedAsGround = true;
             }
           }
@@ -2454,6 +2548,326 @@ export function createGlbCircuitWorld(
       staleSrcTex.forEach((t) => {
         if (!liveCircuitTex.has(t)) t.dispose();
       });
+
+      /**
+       * Builds a single-draw-call terrain-conforming underlay skirt strictly below the
+       * indexed ground triangles (+ a deep outer catch-plane) so narrow geometry cracks
+       * between asphalt, curbs, drainage gutters, gravel borders, and grass never reveal
+       * the bright skybox below, without causing Z-fighting or affecting physics.
+       */
+      const buildGroundUnderlayMesh = (): THREE.Mesh | null => {
+        if (corridorPts.length < 3 || tris.length === 0) return null;
+        const STEP = 6.0;
+        const CORRIDOR_RADIUS = 62.0;
+        const CORRIDOR_RADIUS_SQ = CORRIDOR_RADIUS * CORRIDOR_RADIUS;
+        const BASE_CLEARANCE = 0.24;
+        const MIN_CLEARANCE = 0.16;
+        const MAX_PUSH_DELTA = 3.8;
+
+        const activeQuads = new Set<number>();
+        const quadList: Array<[number, number]> = [];
+        const vertMap = new Map<number, number>();
+        const vertIx: number[] = [];
+        const vertIz: number[] = [];
+        const vertHintY: number[] = [];
+        const vertHintDistSq: number[] = [];
+
+        const touchVert = (ix: number, iz: number, sx: number, sy: number, sz: number): void => {
+          const vk = cellKey(ix, iz);
+          const vx = ix * STEP;
+          const vz = iz * STEP;
+          const dSq = (vx - sx) * (vx - sx) + (vz - sz) * (vz - sz);
+          let vi = vertMap.get(vk);
+          if (vi === undefined) {
+            vi = vertIx.length;
+            vertMap.set(vk, vi);
+            vertIx.push(ix);
+            vertIz.push(iz);
+            vertHintY.push(sy);
+            vertHintDistSq.push(dSq);
+          } else if (dSq < vertHintDistSq[vi]) {
+            vertHintDistSq[vi] = dSq;
+            vertHintY[vi] = sy;
+          }
+        };
+
+        const radCells = Math.ceil(CORRIDOR_RADIUS / STEP);
+        const nPts = corridorPts.length;
+        for (let i = 0; i < nPts; i++) {
+          const a = corridorPts[i];
+          const b = corridorPts[(i + 1) % nPts];
+          const segLen = Math.hypot(b.x - a.x, b.z - a.z);
+          const subSteps = Math.max(1, Math.ceil(segLen / 10.0));
+          for (let s = 0; s < subSteps; s++) {
+            const f = s / subSteps;
+            const sx = a.x + (b.x - a.x) * f;
+            const sy = a.y + (b.y - a.y) * f;
+            const sz = a.z + (b.z - a.z) * f;
+            const cgx = Math.floor(sx / STEP);
+            const cgz = Math.floor(sz / STEP);
+            for (let gx = cgx - radCells; gx <= cgx + radCells; gx++) {
+              const qcx = (gx + 0.5) * STEP;
+              const dx = qcx - sx;
+              if (dx * dx > CORRIDOR_RADIUS_SQ) continue;
+              for (let gz = cgz - radCells; gz <= cgz + radCells; gz++) {
+                const qcz = (gz + 0.5) * STEP;
+                const dz = qcz - sz;
+                if (dx * dx + dz * dz > CORRIDOR_RADIUS_SQ) continue;
+                const qk = cellKey(gx, gz);
+                if (!activeQuads.has(qk)) {
+                  activeQuads.add(qk);
+                  quadList.push([gx, gz]);
+                }
+                touchVert(gx, gz, sx, sy, sz);
+                touchVert(gx + 1, gz, sx, sy, sz);
+                touchVert(gx, gz + 1, sx, sy, sz);
+                touchVert(gx + 1, gz + 1, sx, sy, sz);
+              }
+            }
+          }
+        }
+
+        const numVerts = vertIx.length;
+        if (numVerts === 0 || quadList.length === 0) return null;
+
+        const vertY = new Float32Array(numVerts);
+        vertY.fill(Number.NaN);
+        // 0 = unset, 1 = grass, 2 = gravel, 3 = asphalt/curb
+        const vertSurf = new Uint8Array(numVerts);
+
+        for (let vi = 0; vi < numVerts; vi++) {
+          const vx = vertIx[vi] * STEP;
+          const vz = vertIz[vi] * STEP;
+          const hintY = vertHintY[vi];
+          const bucket = grid.get(cellKey(Math.floor(vx / CELL_SIZE), Math.floor(vz / CELL_SIZE)));
+          if (!bucket) continue;
+
+          let minHitY = Infinity;
+          let bestSurfDist = Infinity;
+          let bestSurf = 1;
+          for (let bi = 0; bi < bucket.length; bi++) {
+            const t = tris[bucket[bi]];
+            if (vx < t.minX - 0.02 || vx > t.maxX + 0.02 || vz < t.minZ - 0.02 || vz > t.maxZ + 0.02) continue;
+            const denom = (t.bz - t.cz) * (t.ax - t.cx) + (t.cx - t.bx) * (t.az - t.cz);
+            if (Math.abs(denom) < 1e-6) continue;
+            const w1 = ((t.bz - t.cz) * (vx - t.cx) + (t.cx - t.bx) * (vz - t.cz)) / denom;
+            if (w1 < -0.01) continue;
+            const w2 = ((t.cz - t.az) * (vx - t.cx) + (t.ax - t.cx) * (vz - t.cz)) / denom;
+            if (w2 < -0.01) continue;
+            const w3 = 1 - w1 - w2;
+            if (w3 < -0.01) continue;
+
+            const y = w1 * t.ay + w2 * t.by + w3 * t.cy;
+            if (y < hintY - 26.0 || y > hintY + 26.0) continue;
+            if (y < minHitY) minHitY = y;
+            const dy = Math.abs(y - hintY);
+            if (dy < bestSurfDist) {
+              bestSurfDist = dy;
+              bestSurf = t.surface === 'gravel' ? 2 : t.surface === 'grass' ? 1 : 3;
+            }
+          }
+          if (minHitY < Infinity) {
+            vertY[vi] = minHitY;
+            vertSurf[vi] = bestSurf;
+          }
+        }
+
+        // Fill vertices that landed directly inside a ground void via isotropic 8-neighbor diffusion
+        const nextY = new Float32Array(numVerts);
+        const nextSurf = new Uint8Array(numVerts);
+        for (let iter = 0; iter < 8; iter++) {
+          let filledAny = false;
+          nextY.set(vertY);
+          nextSurf.set(vertSurf);
+          for (let vi = 0; vi < numVerts; vi++) {
+            if (!Number.isNaN(vertY[vi])) continue;
+            const ix = vertIx[vi];
+            const iz = vertIz[vi];
+            let sumY = 0;
+            let cnt = 0;
+            let surfPick = 1;
+            for (let dx = -1; dx <= 1; dx++) {
+              for (let dz = -1; dz <= 1; dz++) {
+                if (dx === 0 && dz === 0) continue;
+                const nvi = vertMap.get(cellKey(ix + dx, iz + dz));
+                if (nvi === undefined || Number.isNaN(vertY[nvi])) continue;
+                sumY += vertY[nvi];
+                cnt++;
+                if (vertSurf[nvi] > 0) surfPick = vertSurf[nvi];
+              }
+            }
+            if (cnt > 0) {
+              nextY[vi] = sumY / cnt;
+              nextSurf[vi] = surfPick;
+              filledAny = true;
+            }
+          }
+          vertY.set(nextY);
+          vertSurf.set(nextSurf);
+          if (!filledAny) break;
+        }
+
+        for (let vi = 0; vi < numVerts; vi++) {
+          if (Number.isNaN(vertY[vi])) {
+            vertY[vi] = vertHintY[vi] - 0.6;
+            vertSurf[vi] = 1;
+          }
+          vertY[vi] -= BASE_CLEARANCE;
+        }
+
+        // Two-pass exact anti-clipping envelope: guarantee every ground triangle stays >= MIN_CLEARANCE above underlay
+        const enforceBelow = (px: number, py: number, pz: number): void => {
+          const gx = Math.floor(px / STEP);
+          const gz = Math.floor(pz / STEP);
+          const i00 = vertMap.get(cellKey(gx, gz));
+          if (i00 === undefined) return;
+          const i10 = vertMap.get(cellKey(gx + 1, gz));
+          const i01 = vertMap.get(cellKey(gx, gz + 1));
+          const i11 = vertMap.get(cellKey(gx + 1, gz + 1));
+          if (i10 === undefined || i01 === undefined || i11 === undefined) return;
+
+          const fx = (px - gx * STEP) / STEP;
+          const fz = (pz - gz * STEP) / STEP;
+          const safeMaxY = py - MIN_CLEARANCE;
+          if (fx >= fz) {
+            const uY = vertY[i00] * (1 - fx) + vertY[i10] * (fx - fz) + vertY[i11] * fz;
+            const excess = uY - safeMaxY;
+            if (excess > 0 && excess < MAX_PUSH_DELTA) {
+              const push = excess + 0.015;
+              vertY[i00] -= push;
+              vertY[i10] -= push;
+              vertY[i11] -= push;
+            }
+          } else {
+            const uY = vertY[i00] * (1 - fz) + vertY[i11] * fx + vertY[i01] * (fz - fx);
+            const excess = uY - safeMaxY;
+            if (excess > 0 && excess < MAX_PUSH_DELTA) {
+              const push = excess + 0.015;
+              vertY[i00] -= push;
+              vertY[i11] -= push;
+              vertY[i01] -= push;
+            }
+          }
+        };
+
+        for (let pass = 0; pass < 2; pass++) {
+          for (let ti = 0; ti < tris.length; ti++) {
+            const t = tris[ti];
+            enforceBelow(t.ax, t.ay, t.az);
+            enforceBelow(t.bx, t.by, t.bz);
+            enforceBelow(t.cx, t.cy, t.cz);
+            enforceBelow(
+              (t.ax + t.bx + t.cx) / 3,
+              (t.ay + t.by + t.cy) / 3,
+              (t.az + t.bz + t.cz) / 3,
+            );
+          }
+        }
+
+        let lowestUnderlayY = minTrackY;
+        for (let vi = 0; vi < numVerts; vi++) {
+          if (vertY[vi] < lowestUnderlayY) lowestUnderlayY = vertY[vi];
+        }
+
+        // Convert unobtrusive sRGB earth/turf seam colors into linear vertex colors
+        const colRoad = new THREE.Color(0x282b29);
+        const colGravel = new THREE.Color(0x635b4d);
+        const colGrass = new THREE.Color(0x364328);
+        const colHorizon = new THREE.Color(0x303b25);
+
+        const totalVerts = numVerts + 4;
+        const positions = new Float32Array(totalVerts * 3);
+        const normals = new Float32Array(totalVerts * 3);
+        const colors = new Float32Array(totalVerts * 3);
+
+        for (let vi = 0; vi < numVerts; vi++) {
+          const p3 = vi * 3;
+          positions[p3] = vertIx[vi] * STEP;
+          positions[p3 + 1] = vertY[vi];
+          positions[p3 + 2] = vertIz[vi] * STEP;
+          normals[p3 + 1] = 1;
+          const c = vertSurf[vi] === 3 ? colRoad : vertSurf[vi] === 2 ? colGravel : colGrass;
+          colors[p3] = c.r;
+          colors[p3 + 1] = c.g;
+          colors[p3 + 2] = c.b;
+        }
+
+        // Add one deep far-horizon catch-quad in the same BufferGeometry to seal any distant off-track voids
+        const farY = Math.min(minTrackY, lowestUnderlayY) - 18.0;
+        const farPad = 1800;
+        const fMinX = (Number.isFinite(aMinX) ? aMinX : -1000) - farPad;
+        const fMaxX = (Number.isFinite(aMaxX) ? aMaxX : 1000) + farPad;
+        const fMinZ = (Number.isFinite(aMinZ) ? aMinZ : -1000) - farPad;
+        const fMaxZ = (Number.isFinite(aMaxZ) ? aMaxZ : 1000) + farPad;
+        const farCoords: Array<[number, number]> = [
+          [fMinX, fMinZ],
+          [fMaxX, fMinZ],
+          [fMaxX, fMaxZ],
+          [fMinX, fMaxZ],
+        ];
+        for (let k = 0; k < 4; k++) {
+          const p3 = (numVerts + k) * 3;
+          positions[p3] = farCoords[k][0];
+          positions[p3 + 1] = farY;
+          positions[p3 + 2] = farCoords[k][1];
+          normals[p3 + 1] = 1;
+          colors[p3] = colHorizon.r;
+          colors[p3 + 1] = colHorizon.g;
+          colors[p3 + 2] = colHorizon.b;
+        }
+
+        const indices = new Uint32Array(quadList.length * 6 + 6);
+        let io = 0;
+        for (let qi = 0; qi < quadList.length; qi++) {
+          const [gx, gz] = quadList[qi];
+          const i00 = vertMap.get(cellKey(gx, gz))!;
+          const i10 = vertMap.get(cellKey(gx + 1, gz))!;
+          const i01 = vertMap.get(cellKey(gx, gz + 1))!;
+          const i11 = vertMap.get(cellKey(gx + 1, gz + 1))!;
+          indices[io++] = i00;
+          indices[io++] = i11;
+          indices[io++] = i10;
+          indices[io++] = i00;
+          indices[io++] = i01;
+          indices[io++] = i11;
+        }
+        indices[io++] = numVerts;
+        indices[io++] = numVerts + 2;
+        indices[io++] = numVerts + 1;
+        indices[io++] = numVerts;
+        indices[io++] = numVerts + 3;
+        indices[io++] = numVerts + 2;
+
+        const underlayGeo = new THREE.BufferGeometry();
+        underlayGeo.setAttribute('position', new THREE.BufferAttribute(positions, 3));
+        underlayGeo.setAttribute('normal', new THREE.BufferAttribute(normals, 3));
+        underlayGeo.setAttribute('color', new THREE.BufferAttribute(colors, 3));
+        underlayGeo.setIndex(new THREE.BufferAttribute(indices, 1));
+        underlayGeo.computeBoundingSphere();
+
+        const underlayMat = new THREE.MeshLambertMaterial({
+          name: 'glb-ground-underlay',
+          color: 0xffffff,
+          vertexColors: true,
+          side: THREE.DoubleSide,
+          fog: true,
+          polygonOffset: true,
+          polygonOffsetFactor: 2,
+          polygonOffsetUnits: 2,
+        });
+        grassMats.push({ mat: underlayMat, origColor: underlayMat.color.clone() });
+
+        const underlayMesh = new THREE.Mesh(underlayGeo, underlayMat);
+        underlayMesh.name = 'glb-ground-underlay-skirt';
+        underlayMesh.castShadow = false;
+        underlayMesh.receiveShadow = true;
+        return underlayMesh;
+      };
+
+      const groundUnderlayMesh = buildGroundUnderlayMesh();
+      if (groundUnderlayMesh) {
+        root.add(groundUnderlayMesh);
+      }
 
       loadedRoot = root;
       // Store 5 overhead floodlight anchor coordinates along start/finish & key corners (driven by RacingEngine's permanent light pool)
