@@ -1696,6 +1696,27 @@ test('Forward map-edge ground probe gently blocks void drop and minTrackY recove
     stepVehiclePhysics(player, { throttle: 1, brake: 0, steer: 0, handbrake: false }, tr, defaultAssists, 1 / 120, edgeMock);
   }
   assert.ok(player.z < 4.5, `Expected forward map-edge ground probe to stop car before void z=4.0, got z=${player.z.toFixed(2)}`);
+
+  // Narrow 1.4 m mesh seam/gap (z in (2.0, 3.4)) must NOT stop the car thanks to the 4.5 m lookahead probe
+  const playerGap = createVehicleState('player-gap', CAR_SPECS[0], 0, 0, 0, 0, true);
+  playerGap.vz = 15;
+  playerGap.lastSafeX = 0;
+  playerGap.lastSafeY = 0;
+  playerGap.lastSafeZ = 0;
+  const seamGapMock = {
+    sampleGround: () => ({ surface: 'asphalt' as const, groundY: 0, slopeX: 0, slopeZ: 0 }),
+    resolveCornerCollision: () => null,
+    hasGroundAt: (_x: number, z: number) => z <= 2.0 || z >= 3.4,
+    getMinTrackY: () => -5,
+    getDistrictName: () => 'HUNGARORING',
+  };
+  for (let step = 0; step < 60; step++) {
+    stepVehiclePhysics(playerGap, { throttle: 1, brake: 0, steer: 0, handbrake: false }, tr, defaultAssists, 1 / 120, seamGapMock);
+  }
+  assert.ok(
+    playerGap.z > 5.0 && playerGap.vz > 10,
+    `Expected car to drive smoothly across a narrow 1.4 m floor seam without braking to 0, got z=${playerGap.z.toFixed(2)}, vz=${playerGap.vz.toFixed(2)}`,
+  );
 });
 
 test('customTrackLines JSON export and useExactLine keep idealLaneOffset strictly at 0', () => {

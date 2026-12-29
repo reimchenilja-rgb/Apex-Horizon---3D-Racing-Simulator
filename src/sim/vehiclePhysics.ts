@@ -1466,7 +1466,8 @@ export function stepSubstep(
     const mz = spdXZ > 1.2 ? s.vz / spdXZ : Math.cos(s.heading);
     const hasFar = openWorld.hasGroundAt(s.x + mx * 2.6, s.z + mz * 2.6, s.y);
     const hasNear = openWorld.hasGroundAt(s.x + mx * 2.0, s.z + mz * 2.0, s.y);
-    if (!hasFar && !hasNear) {
+    const hasFurther = openWorld.hasGroundAt(s.x + mx * 4.5, s.z + mz * 4.5, s.y);
+    if (!hasFar && !hasNear && !hasFurther) {
       const vOut = s.vx * mx + s.vz * mz;
       if (vOut > 0) {
         s.vx -= vOut * mx;

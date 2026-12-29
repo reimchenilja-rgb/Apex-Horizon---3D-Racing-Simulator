@@ -175,6 +175,7 @@ const HUNGARORING_ASPHALT = new Set([
   'drs_floor_a_01.001_18',
   'drs_floor_a_01.001_31',
   'drs_floor_a_01.001_5',
+  'drs_floor_a_01.001_17',
 ]);
 // Mixed Hungaroring meshes containing both horizontal painted runoff strips (cut out of the asphalt mesh)
 // and vertical trackside sponsor walls behind the barriers (PIRELLI = _37, ASSETTO CORSA = _33)
@@ -186,6 +187,8 @@ const HUNGARORING_CURB = new Set([
   'drs_floor_a_01.001_2',
   'drs_floor_a_01.001_56',
   'drs_floor_a_01.001_6',
+  'drs_floor_a_01.001_0',
+  'drs_floor_a_01.001_1',
 ]);
 const HUNGARORING_GRAVEL = new Set([
   'drs_floor_a_01.001_75',
@@ -196,6 +199,7 @@ const HUNGARORING_GRASS = new Set([
   'drs_floor_a_01.001_13',
   'drs_floor_a_01.001_19',
   'drs_floor_a_01.001_74',
+  'drs_floor_a_01.001_4',
 ]);
 
 const ZANDVOORT_ASPHALT = new Set([
@@ -1424,7 +1428,8 @@ export function createGlbCircuitWorld(
     const triCount = idx ? Math.floor(idx.count / 3) : Math.floor(pos.count / 3);
     const mw = mesh.matrixWorld;
     const priority = SURFACE_PRIORITY[surface];
-    const nyThreshold = minAbsNy ?? (surface === 'curb' ? 0.62 : 0.30);
+    // Include sloped curb & concrete drainage gutter faces (|ny| > 0.30); slopes are clamped to 0.12 and smoothed onto asphalt
+    const nyThreshold = minAbsNy ?? 0.30;
 
     const v0 = new THREE.Vector3();
     const v1 = new THREE.Vector3();
@@ -2554,10 +2559,25 @@ export function createGlbCircuitWorld(
     return wallIndex.raycast(ox, oy, oz, dx, dz, maxDist);
   }
 
+  const SEAM_PROBE_OFFSETS: ReadonlyArray<readonly [number, number]> = [
+    [0.35, 0],
+    [-0.35, 0],
+    [0, 0.35],
+    [0, -0.35],
+  ];
+
   function hasGroundAt(x: number, z: number, refY?: number): boolean {
     const ry = typeof refY === 'number' && Number.isFinite(refY) ? refY : lastGroundY;
     const hit = queryGround(x, z, ry, false);
-    return hit !== null && Math.abs(hit.groundY - ry) < 8.0;
+    if (hit !== null && Math.abs(hit.groundY - ry) < 8.0) return true;
+    // Bridge quantized micro-seams (5-25 cm cracks between asphalt, concrete drainage gutters, and grass)
+    // without masking real off-map voids.
+    for (let i = 0; i < SEAM_PROBE_OFFSETS.length; i++) {
+      const [ox, oz] = SEAM_PROBE_OFFSETS[i];
+      const sideHit = queryGround(x + ox, z + oz, ry, false);
+      if (sideHit !== null && Math.abs(sideHit.groundY - ry) < 8.0) return true;
+    }
+    return false;
   }
 
   function snapPointToRoadAsphalt(
