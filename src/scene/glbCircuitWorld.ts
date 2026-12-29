@@ -174,6 +174,13 @@ const HUNGARORING_ASPHALT = new Set([
   'drs_floor_a_01.001_3',
   'drs_floor_a_01.001_18',
   'drs_floor_a_01.001_31',
+  'drs_floor_a_01.001_5',
+]);
+// Mixed Hungaroring meshes containing both horizontal painted runoff strips (cut out of the asphalt mesh)
+// and vertical trackside sponsor walls behind the barriers (PIRELLI = _37, ASSETTO CORSA = _33)
+const HUNGARORING_MIXED_RUNOFF = new Set([
+  'drs_floor_a_01.001_37',
+  'drs_floor_a_01.001_33',
 ]);
 const HUNGARORING_CURB = new Set([
   'drs_floor_a_01.001_2',
@@ -241,7 +248,11 @@ export const GLB_CIRCUIT_CONFIGS: Record<GlbCircuitId, GlbCircuitConfig> = {
       return null;
     },
     isExcludedFromBarriers: (matName) =>
-      matName === 'drs_floor_a_01.001_77' || matName === 'drs_floor_a_01.001_90',
+      matName === 'drs_floor_a_01.001_77' ||
+      matName === 'drs_floor_a_01.001_90' ||
+      matName === 'drs_floor_a_01.001_54' ||
+      matName === 'drs_floor_a_01.001_57' ||
+      matName === 'drs_floor_a_01.001_60',
     getSectorName: (x, z) => {
       if (x < -100 && z > 180) return 'START-ZIEL / TURN 1';
       if (x > 160 && z < -80) return 'SEKTOR 2 · CHICANE';
@@ -264,7 +275,7 @@ export const GLB_CIRCUIT_CONFIGS: Record<GlbCircuitId, GlbCircuitConfig> = {
     spawnSeed: { x: -91.82, y: 4.53, z: -748.91, heading: 0.738 },
     minimapAsphaltMat: 'asph.010',
     classifySurface: (matName) => {
-      if (/^(asph|groove|line|road-ext)/i.test(matName)) return 'asphalt';
+      if (/^(asph|groove|line|road-ext|grilles\.005)/i.test(matName)) return 'asphalt';
       if (/^(kerb|curb)/i.test(matName)) return 'curb';
       if (/^sand/i.test(matName)) return 'gravel';
       if (/^(grass|carpet|top-ext|sbancamento)/i.test(matName)) return 'grass';
@@ -303,7 +314,7 @@ export const GLB_CIRCUIT_CONFIGS: Record<GlbCircuitId, GlbCircuitConfig> = {
       return null;
     },
     isExcludedFromBarriers: (matName) =>
-      /^(trees|flag|marshall|cameraman|MB_Sprinter|tractor|Gazebo_Tent|bridges|bridge\.|NewBridge|ADV_add|miscalpha|Hotel|Transparent|TV_Stuff|tyreswall\.001)/i.test(matName),
+      /^(trees|flag|marshall|cameraman|MB_Sprinter|tractor|Gazebo_Tent|bridges|bridge\.|NewBridge|ADV_add|miscalpha|Hotel|Transparent|TV_Stuff|tyreswall\.001|distanz)/i.test(matName),
     getSectorName: (x, z) => {
       if (x < -250 && z > 120) return 'HAMILTON STRAIGHT / ABBEY';
       if (x > 100 && z < -20 && z > -240) return 'VILLAGE / THE LOOP / AINTREE';
@@ -336,7 +347,7 @@ export const GLB_CIRCUIT_CONFIGS: Record<GlbCircuitId, GlbCircuitConfig> = {
       return null;
     },
     isExcludedFromBarriers: (matName) =>
-      /^(trees_new2|it_pines|soveny\.001|grilles\.001|driver_suit|driver_face|Vehicles|Parasol|Digiflag_pole|f40|bronze|track_bridges|bridges_sponsor|bridges\.|StartBridge|glob_logos|red_light|green_light|lightmat|podium)/i.test(matName),
+      /^(trees_new2|it_pines|soveny\.001|grilles\.001|driver_suit|driver_face|Vehicles|Parasol|Digiflag_pole|digiflag|numbers|pitsign|f40|bronze|track_bridges|bridges_sponsor|bridges\.|StartBridge|glob_logos|red_light|green_light|lightmat|podium)/i.test(matName),
     getSectorName: (x, z) => {
       if (z < -200 && x > -640 && x < 500) return 'START-ZIEL / TAMBURELLO';
       if (x < -600 && z >= -200 && z < 350) return 'VILLENEUVE';
@@ -1404,7 +1415,7 @@ export function createGlbCircuitWorld(
     extraPropsHandle?.setTimeOfDay(mode);
   }
 
-  function registerGroundMesh(mesh: THREE.Mesh, surface: SurfaceType): void {
+  function registerGroundMesh(mesh: THREE.Mesh, surface: SurfaceType, minAbsNy?: number): void {
     const geo = mesh.geometry;
     if (!geo) return;
     const pos = geo.getAttribute('position');
@@ -1413,6 +1424,7 @@ export function createGlbCircuitWorld(
     const triCount = idx ? Math.floor(idx.count / 3) : Math.floor(pos.count / 3);
     const mw = mesh.matrixWorld;
     const priority = SURFACE_PRIORITY[surface];
+    const nyThreshold = minAbsNy ?? (surface === 'curb' ? 0.62 : 0.30);
 
     const v0 = new THREE.Vector3();
     const v1 = new THREE.Vector3();
@@ -1436,7 +1448,7 @@ export function createGlbCircuitWorld(
       const nLen = n.length();
       if (nLen < 1e-5) continue;
       const ny = n.y / nLen;
-      if (Math.abs(ny) <= (surface === 'curb' ? 0.62 : 0.30)) continue;
+      if (Math.abs(ny) <= nyThreshold) continue;
       const sign = ny >= 0 ? 1 : -1;
       const upY = (n.y * sign) / nLen;
       const maxSlope = surface === 'curb' ? 0.12 : 0.6;
@@ -1553,10 +1565,10 @@ export function createGlbCircuitWorld(
         if (in1 && in2) {
           out.push(p2);
         } else if (in1 && !in2) {
-          const t = d1 / Math.max(1e-6, d1 - d2);
+          const t = Math.max(0, Math.min(1, d1 / Math.max(1e-6, d1 - d2)));
           out.push([p1[0] + (p2[0] - p1[0]) * t, planeY, p1[2] + (p2[2] - p1[2]) * t]);
         } else if (!in1 && in2) {
-          const t = d1 / Math.max(1e-6, d1 - d2);
+          const t = Math.max(0, Math.min(1, -d1 / Math.max(1e-6, d2 - d1)));
           out.push([p1[0] + (p2[0] - p1[0]) * t, planeY, p1[2] + (p2[2] - p1[2]) * t]);
           out.push(p2);
         }
@@ -2264,8 +2276,12 @@ export function createGlbCircuitWorld(
         }
 
         mesh.material = Array.isArray(mesh.material) ? nextMats : (nextMats[0] ?? mesh.material);
+        const isMixedHungaroringRunoff =
+          surfaceRole === null &&
+          circuitId === 'hungaroring' &&
+          mats.some((rm) => rm && HUNGARORING_MIXED_RUNOFF.has((rm as THREE.MeshStandardMaterial).name || ''));
         // Receive soft PCF shadows ONLY on drivable track/ground surfaces (saves huge GPU cost on trees/fences/stands)
-        mesh.receiveShadow = surfaceRole !== null;
+        mesh.receiveShadow = surfaceRole !== null || isMixedHungaroringRunoff;
 
         if (geo && circuitId === 'hungaroring') {
           const gridAtlasMat = mats.find(
@@ -2309,6 +2325,11 @@ export function createGlbCircuitWorld(
         if (surfaceRole !== null) {
           registerGroundMesh(mesh, surfaceRole);
         } else if (geo) {
+          if (isMixedHungaroringRunoff) {
+            // Register only flat ground-level runoff strips (|ny| > 0.78) so PIRELLI / ASSETTO CORSA cutouts have solid ground,
+            // while still passing steep billboard/wall faces to pendingBarrierMeshes below.
+            registerGroundMesh(mesh, 'asphalt', 0.78);
+          }
           const meshNameExcluded = isExcludedWallName(mesh.name || '');
           const excluded =
             meshNameExcluded ||
