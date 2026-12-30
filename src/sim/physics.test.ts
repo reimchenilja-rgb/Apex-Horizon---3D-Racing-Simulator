@@ -52,6 +52,7 @@ import {
   resolveCarToCarCollision,
   type CarCollisionContact,
   computeAiControls,
+  getAiSlotTrait,
   getAiSpeedProfile,
   sampleAiSpeedProfile,
   updateVehicleSlipstreams,
@@ -3266,6 +3267,117 @@ test('Drive-to-Train: computeAiControls tracks reference line, scales Easy/Mediu
   );
 });
 
+test('Racing AI Racecraft: deterministic slot personalities, difficulty style tiers, active straightaway drafting, and clean single-move inside defense', () => {
+  // 1. Difficulty style hierarchy (without rubberbanding)
+  assert.ok(AI_DIFFICULTY_CONFIG.easy.apexThrottleDelaySec > AI_DIFFICULTY_CONFIG.medium.apexThrottleDelaySec);
+  assert.equal(AI_DIFFICULTY_CONFIG.pro.apexThrottleDelaySec, 0);
+  assert.ok(AI_DIFFICULTY_CONFIG.easy.overtakeAggression < AI_DIFFICULTY_CONFIG.medium.overtakeAggression);
+  assert.ok(AI_DIFFICULTY_CONFIG.medium.overtakeAggression < AI_DIFFICULTY_CONFIG.pro.overtakeAggression);
+  assert.equal(AI_DIFFICULTY_CONFIG.easy.defenseThresholdM, 0);
+  assert.ok(AI_DIFFICULTY_CONFIG.medium.defenseThresholdM > 0);
+  assert.ok(AI_DIFFICULTY_CONFIG.pro.defenseThresholdM > AI_DIFFICULTY_CONFIG.medium.defenseThresholdM);
+
+  // 2. Deterministic slot personalities prevent 3 identical clones
+  const t0 = getAiSlotTrait('ai-0');
+  const t1 = getAiSlotTrait('ai-1');
+  const t2 = getAiSlotTrait('ai-2');
+  assert.equal(t0.archetype, 'latebraker');
+  assert.equal(t1.archetype, 'cornering');
+  assert.equal(t2.archetype, 'straightliner');
+  assert.ok(t0.brakeBiasOffsetM < 0, 'Slot 0 latebraker should brake later');
+  assert.ok(t1.cornerPaceOffset > 0, 'Slot 1 cornering specialist should carry higher corner pace');
+  assert.ok(t2.straightPaceOffset > 0 && t2.draftPriority > t1.draftPriority, 'Slot 2 straightliner should lead straight/draft pace');
+  assert.strictEqual(getAiSlotTrait('ai-hungaroring-0'), t0, 'Trailing slot digit must resolve deterministically');
+
+  // 3. Active straightaway drafting: Pro AI aligns behind a car 24m ahead on Hungaroring main straight
+  const hungaroring = createGlbCircuitTrack('hungaroring', GLB_CIRCUIT_CONTROL_POINTS.hungaroring, {
+    x: -222.0,
+    z: 382.6,
+  });
+  const makeCar = (id: string, t: number, speedMs: number, lat: number, isPlayer = false) => {
+    const s = hungaroring.sampleAt(t);
+    const v = createVehicleState(
+      id,
+      CAR_SPECS[0],
+      s.x + s.rx * lat,
+      s.y,
+      s.z + s.rz * lat,
+      Math.atan2(s.tx, s.tz),
+      isPlayer,
+    );
+    v.trackT = s.t;
+    v.lateralOffset = lat;
+    v.aiLaneOffset = lat;
+    v.vx = s.tx * speedMs;
+    v.vz = s.tz * speedMs;
+    v.speedMs = speedMs;
+    v.speedKmh = speedMs * 3.6;
+    return v;
+  };
+  const baseProf: AiDriverProfile = {
+    name: 'Test',
+    personality: 'apex',
+    paceFactor: 1.0,
+    preferredLane: 0,
+    aggression: 0.8,
+    imperfectionAmp: 0,
+    seed: 0,
+  };
+
+  // Start/finish straight (t = 0.01): lead car 24m ahead at +2.2m right -> AI shifts right into slipstream tow
+  const draftChaser = makeCar('ai-2', 0.01, 52, 0.0);
+  const draftLeader = makeCar('player', (0.01 + 24 / hungaroring.totalLength) % 1, 50, 2.2, true);
+  for (let k = 0; k < 20; k++) {
+    computeAiControls(draftChaser, baseProf, hungaroring, [draftChaser, draftLeader], {
+      dt: 1 / 60,
+      difficulty: 'pro',
+    });
+  }
+  assert.ok(
+    draftChaser.aiLaneOffset > 0.45,
+    `Expected Pro AI on straight to actively pull into +2.2m slipstream tow (got lane=${draftChaser.aiLaneOffset.toFixed(2)}m)`,
+  );
+
+  // 4. Clean single-move inside defense before braking zone (and zero chopping when side-by-side)
+  // Find a straight approach 55m before a right-hand corner (racingLineCurvature > 0.012)
+  let defendT = -1;
+  for (let i = 0; i < hungaroring.sampleCount; i++) {
+    const t = i / hungaroring.sampleCount;
+    const sCurr = hungaroring.sampleAt(t);
+    const sAhead = hungaroring.sampleAt((t + 55 / hungaroring.totalLength) % 1);
+    if (Math.abs(sCurr.racingLineCurvature) < 0.003 && sAhead.racingLineCurvature > 0.014) {
+      defendT = t;
+      break;
+    }
+  }
+  assert.ok(defendT >= 0, 'Expected a straight approach into a right-hand braking zone on Hungaroring');
+
+  const defenderPro = makeCar('ai-0', defendT, 45, 0.0);
+  const pursuerBehind = makeCar('player', (defendT - 12 / hungaroring.totalLength + 1) % 1, 48, 0.0, true);
+  computeAiControls(defenderPro, baseProf, hungaroring, [defenderPro, pursuerBehind], {
+    dt: 1 / 60,
+    difficulty: 'pro',
+  });
+  assert.equal(defenderPro.aiDefendSide, 1, 'Expected Pro AI to commit once to inside right (+1) before right-hander');
+
+  // Easy AI stays predictable without active defensive moves
+  const defenderEasy = makeCar('ai-0', defendT, 45, 0.0);
+  computeAiControls(defenderEasy, baseProf, hungaroring, [defenderEasy, pursuerBehind], {
+    dt: 1 / 60,
+    difficulty: 'easy',
+  });
+  assert.equal(defenderEasy.aiDefendSide, 0, 'Expected Easy AI not to perform proactive defensive moves');
+
+  // Side-by-side safety: when pursuer is already alongside (-2m), Pro AI must NOT chop across
+  const defenderAlongside = makeCar('ai-0', defendT, 45, 0.0);
+  const alongsideCar = makeCar('player', (defendT - 2 / hungaroring.totalLength + 1) % 1, 47, 2.8, true);
+  computeAiControls(defenderAlongside, baseProf, hungaroring, [defenderAlongside, alongsideCar], {
+    dt: 1 / 60,
+    difficulty: 'pro',
+  });
+  assert.equal(defenderAlongside.aiDefendSide, 0, 'Expected Pro AI never to chop inside when a rival is already alongside');
+});
+
 test('AI lineup picks 5-7 unique random cars based on track width and excludes the 1000 PS car', () => {
   // Opponent counts scale sensibly between 5 and 7 based on trackHalfWidth
   assert.equal(getAiOpponentCount(8.0), 5); // e.g. Zandvoort
@@ -3308,4 +3420,246 @@ test('AI lineup picks 5-7 unique random cars based on track width and excludes t
   }
 
   assert.ok(seenOrders.size > 10, 'AI car selection should vary randomly across races');
+});
+
+test('Spa and Imola enable bounded out-in-out ideal lines with fast clean arcs in signature corners', () => {
+  const circuits: ReadonlyArray<{
+    id: 'spa' | 'imola';
+    anchor: { x: number; z: number };
+    maxProFlyingLapSec: number;
+    arcWindows: ReadonlyArray<{ name: string; tStart: number; tEnd: number; minSwingM: number }>;
+  }> = [
+    {
+      id: 'spa',
+      anchor: { x: -91.82, z: -748.91 },
+      maxProFlyingLapSec: 136.5,
+      arcWindows: [
+        { name: 'Eau Rouge / Raidillon', tStart: 0.03, tEnd: 0.075, minSwingM: 3.0 },
+        { name: 'Pouhon', tStart: 0.41, tEnd: 0.47, minSwingM: 2.5 },
+      ],
+    },
+    {
+      id: 'imola',
+      anchor: { x: 203.7, z: -384.6 },
+      maxProFlyingLapSec: 101.0,
+      arcWindows: [
+        { name: 'Tamburello', tStart: 0.125, tEnd: 0.18, minSwingM: 3.0 },
+        { name: 'Variante Alta', tStart: 0.67, tEnd: 0.705, minSwingM: 3.0 },
+      ],
+    },
+  ];
+
+  const prof: AiDriverProfile = {
+    name: 'A. Weber',
+    personality: 'apex',
+    paceFactor: 1.0,
+    preferredLane: 0,
+    aggression: 0.8,
+    brakeBiasM: -2.0,
+    imperfectionAmp: 0.014,
+    seed: 1.1,
+  };
+
+  for (const c of circuits) {
+    assert.equal(isExactGlbCircuitLine(c.id), false, `${c.id} should use bounded out-in-out racing line`);
+    const tr = createGlbCircuitTrack(c.id, GLB_CIRCUIT_CONTROL_POINTS[c.id], c.anchor);
+
+    for (const s of tr.samples) {
+      assert.ok(
+        Math.abs(s.idealLaneOffset) <= 2.05,
+        `${c.id} idealLaneOffset ${s.idealLaneOffset.toFixed(2)}m exceeds [-2.05, 2.05]`,
+      );
+    }
+
+    for (const w of c.arcWindows) {
+      let minOff = Infinity;
+      let maxOff = -Infinity;
+      for (const s of tr.samples) {
+        if (s.t >= w.tStart && s.t <= w.tEnd) {
+          minOff = Math.min(minOff, s.idealLaneOffset);
+          maxOff = Math.max(maxOff, s.idealLaneOffset);
+        }
+      }
+      assert.ok(
+        maxOff - minOff >= w.minSwingM,
+        `${c.id} ${w.name} expected out-in-out swing >= ${w.minSwingM}m (got ${(maxOff - minOff).toFixed(2)}m)`,
+      );
+    }
+
+    const openMock = {
+      sampleGround: (x: number, z: number) => ({
+        surface: 'asphalt' as const,
+        groundY: tr.project(x, z, 0).groundY,
+        slopeX: 0,
+        slopeZ: 0,
+      }),
+      resolveCornerCollision: () => null,
+      getDistrictName: () => c.id.toUpperCase(),
+      enforceSplineBarrier: true,
+    };
+    const g = tr.getGridTransform(0);
+    const car = createVehicleState(`ideal-${c.id}`, CAR_SPECS[0], g.x, g.y, g.z, g.headingRad, false);
+    car.trackT = g.t;
+
+    let prevT = car.trackT;
+    let prog = 0;
+    let lap1End = 0;
+    let lap2Sec = Infinity;
+    let maxAbsLat = 0;
+    let hardResets = 0;
+
+    for (let step = 0; step < 320 * 60; step++) {
+      const prevTimer = car.aiHardResetTimer;
+      const ctrl = computeAiControls(car, prof, tr, [car], {
+        dt: 1 / 60,
+        difficulty: 'pro',
+        openWorld: openMock,
+      });
+      if (prevTimer >= 2.45 && car.aiHardResetTimer === 0) hardResets++;
+      stepVehiclePhysics(car, ctrl, tr, defaultAssists, 1 / 60, openMock);
+      let d = car.trackT - prevT;
+      if (d < -0.5) d += 1;
+      if (d > 0.5) d -= 1;
+      prog += d;
+      prevT = car.trackT;
+      if (step > 120) maxAbsLat = Math.max(maxAbsLat, Math.abs(car.lateralOffset));
+      if (prog >= 1.0 && lap1End === 0) lap1End = step / 60;
+      if (prog >= 2.0) {
+        lap2Sec = step / 60 - lap1End;
+        break;
+      }
+    }
+
+    assert.equal(hardResets, 0, `${c.id} solo Pro AI expected 0 hard resets`);
+    assert.ok(maxAbsLat < 4.5, `${c.id} solo Pro AI exceeded safe corridor: ${maxAbsLat.toFixed(2)}m`);
+    assert.ok(
+      lap2Sec <= c.maxProFlyingLapSec,
+      `${c.id} solo Pro AI flying lap too slow: ${lap2Sec.toFixed(2)}s (expected <= ${c.maxProFlyingLapSec}s)`,
+    );
+  }
+});
+
+test('6- and 7-car AI packs race cleanly on Spa and Imola with distinct slot traits and overtaking', () => {
+  // Verify distinct slot personalities across all 7 slots while keeping 0..2 unchanged
+  const laneBiases = new Set<number>();
+  for (let i = 0; i < 7; i++) {
+    const t = getAiSlotTrait(`ai-${i}`);
+    assert.equal(t.slotIndex, i, `Expected slotIndex ${i}`);
+    laneBiases.add(t.laneBiasM);
+  }
+  assert.equal(laneBiases.size, 7, 'Expected 7 distinct cruising lane biases across ai-0..ai-6');
+  assert.equal(getAiSlotTrait('ai-0').archetype, 'latebraker');
+  assert.equal(getAiSlotTrait('ai-1').archetype, 'cornering');
+  assert.equal(getAiSlotTrait('ai-2').archetype, 'straightliner');
+
+  const profilesByKey: Record<string, AiDriverProfile> = {
+    supra: { name: 'K. Takahashi', personality: 'smooth', paceFactor: 0.97, preferredLane: 0.1, aggression: 0.65, brakeBiasM: 2.5, imperfectionAmp: 0.012, seed: 4.3 },
+    lamborghini: { name: 'S. Rossi', personality: 'latebraker', paceFactor: 0.985, preferredLane: 1.9, aggression: 0.92, brakeBiasM: -4.5, imperfectionAmp: 0.028, seed: 2.7 },
+    mustang: { name: 'D. Olsen', personality: 'smooth', paceFactor: 0.985, preferredLane: 0.8, aggression: 0.74, brakeBiasM: 1.0, imperfectionAmp: 0.015, seed: 8.1 },
+    porsche992: { name: 'L. Vanthoor', personality: 'apex', paceFactor: 1.005, preferredLane: -1.2, aggression: 0.82, brakeBiasM: -3.0, imperfectionAmp: 0.013, seed: 6.4 },
+    ferrari: { name: 'M. Lindner', personality: 'apex', paceFactor: 0.995, preferredLane: -1.5, aggression: 0.80, brakeBiasM: -2.0, imperfectionAmp: 0.016, seed: 5.9 },
+    mustang24: { name: 'C. Mies', personality: 'latebraker', paceFactor: 0.992, preferredLane: 1.6, aggression: 0.86, brakeBiasM: -4.0, imperfectionAmp: 0.020, seed: 7.2 },
+    porsche: { name: 'A. Weber', personality: 'apex', paceFactor: 1.0, preferredLane: -1.7, aggression: 0.78, brakeBiasM: -2.5, imperfectionAmp: 0.014, seed: 1.1 },
+    bmw: { name: 'D. Vanthoor', personality: 'apex', paceFactor: 1.015, preferredLane: -0.9, aggression: 0.84, brakeBiasM: -5.0, imperfectionAmp: 0.012, seed: 9.3 },
+  };
+
+  // Slowest cars upfront to stress-test starts, side-by-side racing, and genuine overtaking
+  const cases: ReadonlyArray<{
+    id: 'spa' | 'imola';
+    anchor: { x: number; z: number };
+    specs: readonly typeof CAR_SPECS[number][];
+  }> = [
+    {
+      id: 'spa',
+      anchor: { x: -91.82, z: -748.91 },
+      specs: [CAR_SPECS[2], CAR_SPECS[1], CAR_SPECS[4], CAR_SPECS[0], CAR_SPECS[5], CAR_SPECS[7]],
+    },
+    {
+      id: 'imola',
+      anchor: { x: 203.7, z: -384.6 },
+      specs: [CAR_SPECS[2], CAR_SPECS[1], CAR_SPECS[6], CAR_SPECS[4], CAR_SPECS[0], CAR_SPECS[3], CAR_SPECS[7]],
+    },
+  ];
+
+  const totalSteps = 100 * 60;
+  for (const c of cases) {
+    const tr = createGlbCircuitTrack(c.id, GLB_CIRCUIT_CONTROL_POINTS[c.id], c.anchor);
+    const openMock = {
+      sampleGround: (x: number, z: number) => ({
+        surface: 'asphalt' as const,
+        groundY: tr.project(x, z, 0).groundY,
+        slopeX: 0,
+        slopeZ: 0,
+      }),
+      resolveCornerCollision: () => null,
+      getDistrictName: () => c.id.toUpperCase(),
+      enforceSplineBarrier: true,
+    };
+
+    const cars = c.specs.map((spec, i) => {
+      assert.notEqual(spec.modelKey, 'apex1000');
+      const slot = tr.getGridTransform(i);
+      const v = createVehicleState(`ai-${i}`, spec, slot.x, slot.y, slot.z, slot.headingRad, false);
+      v.trackT = slot.t;
+      return v;
+    });
+
+    const prevTs = cars.map((v) => v.trackT);
+    const progress = cars.map(() => 0);
+    let maxAbsLat = 0;
+    let barrierHits = 0;
+    let hardResets = 0;
+    let startCollisions = 0;
+
+    for (let step = 0; step < totalSteps; step++) {
+      updateVehicleSlipstreams(cars, 1 / 60);
+      for (let i = 0; i < cars.length; i++) {
+        const v = cars[i];
+        const prevTimer = v.aiHardResetTimer;
+        const ctrl = computeAiControls(v, profilesByKey[v.spec.modelKey], tr, cars, {
+          dt: 1 / 60,
+          difficulty: 'pro',
+          openWorld: openMock,
+        });
+        if (prevTimer >= 2.45 && v.aiHardResetTimer === 0) hardResets++;
+        stepVehiclePhysics(v, ctrl, tr, defaultAssists, 1 / 60, openMock);
+      }
+      for (let i = 0; i < cars.length; i++) {
+        for (let j = i + 1; j < cars.length; j++) {
+          const hit = resolveCarToCarCollision(cars[i], cars[j]);
+          if (hit > 0.05 && step < 12 * 60) startCollisions++;
+        }
+      }
+      for (let i = 0; i < cars.length; i++) {
+        const v = cars[i];
+        let d = v.trackT - prevTs[i];
+        if (d < -0.5) d += 1;
+        if (d > 0.5) d -= 1;
+        progress[i] += d;
+        prevTs[i] = v.trackT;
+        const al = Math.abs(v.lateralOffset);
+        if (al > maxAbsLat) maxAbsLat = al;
+        if (al >= tr.trackHalfWidth + 1.75) barrierHits++;
+      }
+    }
+
+    assert.equal(hardResets, 0, `${c.id} ${cars.length}-car pack expected 0 hard resets`);
+    assert.equal(barrierHits, 0, `${c.id} ${cars.length}-car pack expected 0 barrier hits`);
+    assert.ok(
+      maxAbsLat <= tr.trackHalfWidth + 0.5,
+      `${c.id} ${cars.length}-car pack exceeded track limits: maxAbsLat=${maxAbsLat.toFixed(2)}m`,
+    );
+    assert.ok(
+      startCollisions <= 3,
+      `${c.id} ${cars.length}-car pack had too many start collisions in first 12s: ${startCollisions}`,
+    );
+
+    // Back-row fast car (BMW LMDh) must cleanly overtake multiple slower front-row cars
+    const backIdx = cars.length - 1;
+    const carsPassed = progress.slice(0, backIdx).filter((p) => progress[backIdx] > p).length;
+    assert.ok(
+      carsPassed >= 3,
+      `${c.id} ${cars.length}-car pack expected back-row fast car to pass >= 3 slower rivals (passed ${carsPassed})`,
+    );
+  }
 });

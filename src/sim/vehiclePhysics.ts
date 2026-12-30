@@ -269,10 +269,138 @@ export interface VehicleState {
   aiHardResetTimer: number;
   aiPassSide: number; // -1 left, 0 none, +1 right
   aiPassHoldTimer: number;
+  aiDefendSide: number; // -1 left, 0 none, +1 right (single-move inside defense)
+  aiDefendTimer: number; // >0 holding defense, <0 post-defense anti-weave cooldown
+  aiApexThrottleTimer: number; // seconds since corner exit pickup began
 }
 
 export type AiPersonality = 'apex' | 'latebraker' | 'smooth';
 export type AiDifficulty = 'easy' | 'medium' | 'pro';
+export type AiSlotArchetype = 'latebraker' | 'cornering' | 'straightliner';
+
+export interface AiSlotTrait {
+  readonly slotIndex: number;
+  readonly archetype: AiSlotArchetype;
+  readonly label: string;
+  /** Braking point offset in meters (negative = later braker, positive = earlier smoother braker). */
+  readonly brakeBiasOffsetM: number;
+  /** Subtle cornering-speed profile offset (e.g. +0.009 for smooth cornering specialist). */
+  readonly cornerPaceOffset: number;
+  /** Subtle straight-line/exit pace offset (e.g. +0.011 for straight-line/draft specialist). */
+  readonly straightPaceOffset: number;
+  /** Multiplier on difficulty apex throttle reaction delay (<1 = sharper exit pickup). */
+  readonly apexDelayMult: number;
+  /** Eagerness to tuck into slipstream draft and slingshot on straights. */
+  readonly draftPriority: number;
+  /** Willingness to take one clean defensive inside move before braking zones. */
+  readonly defenseWillingness: number;
+  /** Small natural cruising lane offset on straights (meters) so rivals don't form a clone train. */
+  readonly laneBiasM: number;
+}
+
+export const AI_SLOT_TRAITS: readonly AiSlotTrait[] = [
+  {
+    slotIndex: 0,
+    archetype: 'latebraker',
+    label: 'Spätbremser',
+    brakeBiasOffsetM: -1.1,
+    cornerPaceOffset: -0.004,
+    straightPaceOffset: 0.004,
+    apexDelayMult: 0.85,
+    draftPriority: 1.12,
+    defenseWillingness: 1.15,
+    laneBiasM: 0.35,
+  },
+  {
+    slotIndex: 1,
+    archetype: 'cornering',
+    label: 'Runder Kurvenstil',
+    brakeBiasOffsetM: 1.1,
+    cornerPaceOffset: 0.007,
+    straightPaceOffset: -0.004,
+    apexDelayMult: 0.95,
+    draftPriority: 0.92,
+    defenseWillingness: 0.85,
+    laneBiasM: -0.35,
+  },
+  {
+    slotIndex: 2,
+    archetype: 'straightliner',
+    label: 'Geraden-Spezialist',
+    brakeBiasOffsetM: 0.4,
+    cornerPaceOffset: -0.004,
+    straightPaceOffset: 0.008,
+    apexDelayMult: 0.78,
+    draftPriority: 1.28,
+    defenseWillingness: 1.0,
+    laneBiasM: 0.0,
+  },
+  {
+    slotIndex: 3,
+    archetype: 'cornering',
+    label: 'Präzisions-Kurvenfahrer',
+    brakeBiasOffsetM: 0.7,
+    cornerPaceOffset: 0.005,
+    straightPaceOffset: -0.002,
+    apexDelayMult: 0.90,
+    draftPriority: 0.98,
+    defenseWillingness: 0.90,
+    laneBiasM: -0.70,
+  },
+  {
+    slotIndex: 4,
+    archetype: 'latebraker',
+    label: 'Aggressiver Angreifer',
+    brakeBiasOffsetM: -0.8,
+    cornerPaceOffset: -0.002,
+    straightPaceOffset: 0.005,
+    apexDelayMult: 0.82,
+    draftPriority: 1.20,
+    defenseWillingness: 1.05,
+    laneBiasM: 0.70,
+  },
+  {
+    slotIndex: 5,
+    archetype: 'straightliner',
+    label: 'Windschatten-Jäger',
+    brakeBiasOffsetM: 0.9,
+    cornerPaceOffset: -0.001,
+    straightPaceOffset: 0.006,
+    apexDelayMult: 0.86,
+    draftPriority: 1.24,
+    defenseWillingness: 0.80,
+    laneBiasM: -0.48,
+  },
+  {
+    slotIndex: 6,
+    archetype: 'cornering',
+    label: 'Ausdauer-Stratege',
+    brakeBiasOffsetM: 1.3,
+    cornerPaceOffset: 0.006,
+    straightPaceOffset: -0.003,
+    apexDelayMult: 0.92,
+    draftPriority: 1.02,
+    defenseWillingness: 0.95,
+    laneBiasM: 0.48,
+  },
+] as const;
+
+/**
+ * Deterministically resolves a rival's driving archetype from its vehicle slot ID
+ * (e.g. 'ai-0' -> latebraker, 'ai-1' -> cornering, 'ai-2' -> straightliner) so the
+ * 3 AI rivals never drive like identical clones. Unnumbered test IDs fall back to
+ * profile.personality so apples-to-apples difficulty/reference-lap comparisons stay invariant.
+ */
+export function getAiSlotTrait(aiId: string, fallbackPersonality?: AiPersonality): AiSlotTrait {
+  const numMatch = /(\d+)$/.exec(aiId);
+  if (numMatch) {
+    const idx = parseInt(numMatch[1], 10) % AI_SLOT_TRAITS.length;
+    return AI_SLOT_TRAITS[idx];
+  }
+  if (fallbackPersonality === 'latebraker') return AI_SLOT_TRAITS[0];
+  if (fallbackPersonality === 'smooth') return AI_SLOT_TRAITS[1];
+  return AI_SLOT_TRAITS[2];
+}
 
 export const WALL_RAYCAST_HEIGHT_M = 0.68;
 
@@ -288,6 +416,12 @@ export const AI_DIFFICULTY_CONFIG: Record<
     referenceLapSpeedScale: number;
     /** Extra braking-point lead in meters (0 on Pro for exact physics braking point). */
     brakeLeadExtraM: number;
+    /** Human reaction delay before reaching full throttle after apex (seconds; 0 on Pro). */
+    apexThrottleDelaySec: number;
+    /** Racecraft overtaking & drafting initiative multiplier (zero rubberbanding). */
+    overtakeAggression: number;
+    /** Rear mirror threshold (m) for single-move inside defense before braking zones (0 = no active defense). */
+    defenseThresholdM: number;
     lineNoiseScale: number;
     overtakeLookaheadBonusM: number;
   }
@@ -297,7 +431,10 @@ export const AI_DIFFICULTY_CONFIG: Record<
     profileUtilization: 0.85,
     paceMult: 0.84,
     referenceLapSpeedScale: 0.92,
-    brakeLeadExtraM: 8.5,
+    brakeLeadExtraM: 9.0,
+    apexThrottleDelaySec: 0.24,
+    overtakeAggression: 0.55,
+    defenseThresholdM: 0,
     lineNoiseScale: 1.45,
     overtakeLookaheadBonusM: -4,
   },
@@ -307,6 +444,9 @@ export const AI_DIFFICULTY_CONFIG: Record<
     paceMult: 0.92,
     referenceLapSpeedScale: 0.98,
     brakeLeadExtraM: 4.0,
+    apexThrottleDelaySec: 0.11,
+    overtakeAggression: 0.85,
+    defenseThresholdM: 15,
     lineNoiseScale: 1.0,
     overtakeLookaheadBonusM: 2,
   },
@@ -316,6 +456,9 @@ export const AI_DIFFICULTY_CONFIG: Record<
     paceMult: 0.995,
     referenceLapSpeedScale: 1.03,
     brakeLeadExtraM: 0.0,
+    apexThrottleDelaySec: 0.0,
+    overtakeAggression: 1.08,
+    defenseThresholdM: 21,
     lineNoiseScale: 0.45,
     overtakeLookaheadBonusM: 8,
   },
@@ -461,6 +604,9 @@ export function createVehicleState(
     aiHardResetTimer: 0,
     aiPassSide: 0,
     aiPassHoldTimer: 0,
+    aiDefendSide: 0,
+    aiDefendTimer: 0,
+    aiApexThrottleTimer: 0,
   };
 }
 
@@ -2508,10 +2654,12 @@ export function computeAiControls(
 ): DriverControls {
   const dt = options?.dt ?? FIXED_DT;
   const diffCfg = AI_DIFFICULTY_CONFIG[options?.difficulty ?? 'medium'];
+  const slotTrait = getAiSlotTrait(ai.id, profile.personality);
   const seed = profile.seed ?? 0;
   const impAmp = profile.imperfectionAmp ?? 0.018;
-  const brakeBiasM = profile.brakeBiasM ?? 0;
+  const brakeBiasM = Math.max(-4.8, Math.min(4.5, (profile.brakeBiasM ?? 0) + slotTrait.brakeBiasOffsetM));
   const aggression = Math.max(0.2, Math.min(1.0, profile.aggression ?? 0.75));
+  const effAggression = Math.max(0.25, Math.min(1.15, aggression * diffCfg.overtakeAggression));
   const rawRefLap = options?.referenceLap ?? null;
   const refLap =
     rawRefLap &&
@@ -2574,6 +2722,9 @@ export function computeAiControls(
       ai.aiRecoveryTimer = 0;
       ai.aiPassSide = 0;
       ai.aiPassHoldTimer = 0;
+      ai.aiDefendSide = 0;
+      ai.aiDefendTimer = 0;
+      ai.aiApexThrottleTimer = 0;
       return { throttle: 0.75, brake: 0, steer: 0, handbrake: false };
     }
   } else {
@@ -2635,9 +2786,12 @@ export function computeAiControls(
 
   // Normal cruising corridor stays cleanly on asphalt; overtaking may briefly use slightly wider asphalt room
   const maxLaneOffset = track.trackHalfWidth * 0.65;
-  const overtakeMaxLane = Math.min(track.trackHalfWidth - 1.38, track.trackHalfWidth * 0.78);
-  const launchBlend = Math.min(1, ai.speedMs / 10.5);
+  const overtakeMaxLane = Math.min(track.trackHalfWidth - 1.55, track.trackHalfWidth * 0.76);
   const cornerCurvMax = Math.max(localCurv, Math.abs(targetSample.racingLineCurvature));
+  const launchBlend =
+    cornerCurvMax >= 0.0055
+      ? Math.min(1, ai.speedMs / 10.5)
+      : Math.min(1, Math.max(0, (ai.speedMs - 5.0) / 23.0));
 
   // Keep distinct driver lines on straights and gentle sweepers, converging cleanly onto the racing line in real corners
   const tightHairpinFade = Math.max(0, Math.min(1, (cornerCurvMax - 0.008) / 0.009));
@@ -2696,7 +2850,7 @@ export function computeAiControls(
   } else {
     baseLine =
       targetSample.idealLaneOffset * idealMult +
-      profile.preferredLane * laneSpreadWeight * prefWeight +
+      (profile.preferredLane * prefWeight + slotTrait.laneBiasM) * laneSpreadWeight +
       styleCornerBias +
       humanLineVar;
   }
@@ -2712,29 +2866,61 @@ export function computeAiControls(
     desiredLane = desiredLane * (1 - rejoinBlend) + safeTarget * rejoinBlend;
   }
 
-  // 3. Multi-car overtaking, lateral evasion, speed matching & side-by-side spatial respect
+  // 3. Multi-car overtaking, active drafting/slingshot, single-move inside defense & side-by-side spatial respect
+  const speedProfile = getAiSpeedProfile(track, ai.spec);
+  const vBackHere = sampleProfileArray(speedProfile.vBackward, ai.trackT);
+  const vBackDraftLook = sampleProfileArray(
+    speedProfile.vBackward,
+    (ai.trackT + Math.max(60, ai.speedMs * 1.15) / speedProfile.totalLength) % 1,
+  );
+  const approachingBrakingZone = vBackHere - vBackDraftLook > 3.5;
+
   ai.aiPassHoldTimer = Math.max(0, ai.aiPassHoldTimer - dt);
-  const inExtremeHairpin = cornerCurvMax > 0.022;
-  const draftBonusM = ai.slipstreamFactor > 0.2 ? 6.0 * ai.slipstreamFactor : 0;
+  if (ai.aiDefendTimer > 0) {
+    ai.aiDefendTimer = Math.max(0, ai.aiDefendTimer - dt);
+    if (ai.aiDefendTimer === 0 && ai.aiDefendSide !== 0) {
+      ai.aiDefendSide = 0;
+      ai.aiDefendTimer = -2.2; // Anti-weave cooldown after completing a single defensive move
+    }
+  } else if (ai.aiDefendTimer < 0) {
+    ai.aiDefendTimer = Math.min(0, ai.aiDefendTimer + dt);
+  }
+  const inExtremeHairpin = cornerCurvMax > 0.022 || Math.abs(upcomingCurv) > 0.024;
+  const draftBonusM = ai.slipstreamFactor > 0.2 ? 6.5 * ai.slipstreamFactor * slotTrait.draftPriority : 0;
   const detectRange = Math.min(
-    50,
+    52,
     Math.max(
       24,
-      20 + ai.speedMs * 0.38 + diffCfg.overtakeLookaheadBonusM + aggression * 6.5 + draftBonusM,
+      20 + ai.speedMs * 0.38 + diffCfg.overtakeLookaheadBonusM + effAggression * 6.5 + draftBonusM,
     ),
   );
+  const canDraftStraight =
+    !offTrack &&
+    !isWallWedged &&
+    !approachingBrakingZone &&
+    cornerCurvMax < 0.0065 &&
+    Math.abs(upcomingCurv) < 0.0085 &&
+    ai.speedMs >= HANDLING_CONFIG.aero.slipstreamMinSpeedMs &&
+    diffCfg.overtakeAggression >= 0.70;
 
-  // Pass 3A: Find the most urgent blocker ahead & compute collision-avoidance speed cap
+  // Pass 3A: Find the most urgent blocker ahead, best slipstream draft target, nearest rear pursuer & safety cap
   let blocker: VehicleState | null = null;
   let blockerAhead = Infinity;
   let blockerClosing = 0;
   let blockerUrgency = Infinity;
+  let draftTarget: VehicleState | null = null;
+  let draftTargetDist = Infinity;
+  let pursuerBehind: VehicleState | null = null;
+  let pursuerBehindDist = Infinity;
+  let nearbyPackCount = 0;
+  let anyCarAlongside = false;
   let emergencyBrake = 0;
   let trafficSpeedCap = Infinity;
   let hasCloseEvasion = false;
 
   const trackTx = currSample.tx;
   const trackTz = currSample.tz;
+  const effDefenseRange = diffCfg.defenseThresholdM * slotTrait.defenseWillingness;
 
   for (let i = 0; i < otherCars.length; i++) {
     const other = otherCars[i];
@@ -2742,32 +2928,97 @@ export function computeAiControls(
     const dx = other.x - ai.x;
     const dz = other.z - ai.z;
     const distSq = dx * dx + dz * dz;
-    if (distSq > 55 * 55) continue;
+    if (distSq > 56 * 56) continue;
+
+    // Ignore cars on an opposite leg of a tight switchback/hairpin (close in XZ but far along track spline)
+    let dtTrack = other.trackT - ai.trackT;
+    if (dtTrack > 0.5) dtTrack -= 1;
+    if (dtTrack < -0.5) dtTrack += 1;
+    const splineAhead = dtTrack * track.totalLength;
+    if (Math.abs(splineAhead) > 62) continue;
 
     // Longitudinal distance along track forward (more stable than yaw-affected car forward in corners)
     const ahead = dx * trackTx + dz * trackTz;
-    if (ahead < -6.0 || ahead > detectRange) continue;
-
+    if (Math.abs(splineAhead - ahead) > 22) continue;
+    if (ahead >= -20.0 && ahead <= 20.0) {
+      nearbyPackCount++;
+    }
     const otherSpeedAlong = other.vx * trackTx + other.vz * trackTz;
     const aiSpeedAlong = ai.vx * trackTx + ai.vz * trackTz;
     const closingSpeed = aiSpeedAlong - otherSpeedAlong; // + means AI is closing in
     const latDiffCurrent = other.lateralOffset - ai.lateralOffset;
-    const latDiffDesired = other.lateralOffset - desiredLane;
     const absLatCurrent = Math.abs(latDiffCurrent);
+
+    if (ahead > -5.6 && ahead < 5.5 && absLatCurrent < 4.2) {
+      anyCarAlongside = true;
+    }
+
+    // Track nearest fast-closing pursuer strictly behind our rear bumper (for single-move inside defense)
+    if (
+      effDefenseRange > 0 &&
+      ahead <= -5.6 &&
+      ahead >= -effDefenseRange &&
+      absLatCurrent < 5.5 &&
+      -closingSpeed > -1.0
+    ) {
+      const distBehind = -ahead;
+      if (distBehind < pursuerBehindDist) {
+        pursuerBehindDist = distBehind;
+        pursuerBehind = other;
+      }
+    }
+
+    if (ahead < -6.0 || ahead > detectRange) continue;
+
+    const latDiffDesired = other.lateralOffset - desiredLane;
     const absLatDesired = Math.abs(latDiffDesired);
 
-    // Check if this car blocks our current or planned path:
-    // Never swerve to "overtake" a car that is clearly pulling away faster than us,
-    // and avoid wild cross-track swerves during low-speed grid launch unless a car ahead is stalled.
+    // Slipstream draft target on straights (tuck in between slingshotPullOutDist and 36m before springing out)
+    const slingshotPullOutDist = Math.max(
+      12.5,
+      Math.min(
+        25.0,
+        11.5 - (slotTrait.draftPriority - 1.0) * 3.0 + Math.max(0, closingSpeed) * 1.15 + ai.slipstreamFactor * 3.0,
+      ),
+    );
     const ttc = closingSpeed > 0.35 ? Math.max(0.05, (ahead - 5.0) / closingSpeed) : Infinity;
+
+    if (
+      canDraftStraight &&
+      ahead > slingshotPullOutDist &&
+      ahead <= 36.0 &&
+      ttc > 2.2 &&
+      absLatCurrent < 4.8 &&
+      Math.abs(other.lateralOffset) <= maxLaneOffset * 0.90 &&
+      closingSpeed > -5.5
+    ) {
+      if (ahead < draftTargetDist) {
+        draftTargetDist = ahead;
+        draftTarget = other;
+      }
+    }
+
+    // Check if this car blocks our current or planned path:
+    // On straights while actively building slipstream beyond slingshotPullOutDist (with safe TTC > 2.2s),
+    // stay in the tow instead of pulling out early into dirty air; spring out once inside slingshot range!
+    const holdInDraft = canDraftStraight && ahead > slingshotPullOutDist && ttc > 2.2;
     const isCatching =
       closingSpeed > -0.35 ||
       (ahead < 10.5 && closingSpeed > -1.6) ||
       ttc < 3.4;
-    const launchSafe = ai.speedMs > 8.5 || (otherSpeedAlong < 2.5 && ahead < 12.0);
+    const launchSafe =
+      ai.speedMs > 12.0 ||
+      (otherSpeedAlong < 3.5 && ahead < 13.0) ||
+      (closingSpeed > 2.4 && absLatCurrent < 2.2 && ahead < 14.0);
+    const effPassRange =
+      approachingBrakingZone || cornerCurvMax > 0.008
+        ? Math.min(detectRange, 16.5 + effAggression * 3.0)
+        : Math.min(detectRange, 26.0 + effAggression * 4.5);
     const blockingPath =
       launchSafe &&
+      !holdInDraft &&
       ahead >= 1.5 &&
+      ahead <= effPassRange &&
       (absLatDesired < 3.05 || absLatCurrent < 2.85) &&
       isCatching;
 
@@ -2781,32 +3032,42 @@ export function computeAiControls(
       }
     }
 
-    // Direct longitudinal safety check for any car currently overlapping our lane (< 2.38m)
-    if (ahead >= 0.4 && ahead <= 34.0 && absLatCurrent < 2.38) {
-      const overlapFactor = 1 - Math.max(0, (absLatCurrent - 1.55) / 0.83);
-      const posClosing = Math.max(0, closingSpeed);
-      // Physics stopping distance to match the car ahead without rear-ending it
-      const brakingStopGap = 5.6 + (posClosing * posClosing) / (2 * 10.2);
-      const safeGap = Math.max(
-        5.5 + posClosing * 0.46 + (inExtremeHairpin ? 2.4 : cornerCurvMax > 0.011 ? 1.2 : 0),
-        brakingStopGap,
-      );
-
-      if (ahead < safeGap && (closingSpeed > -0.5 || ahead < 8.0)) {
-        const gapDeficit = safeGap - ahead;
-        const capSpeed = Math.max(
-          4.0,
-          otherSpeedAlong - gapDeficit * (0.48 + 0.45 * overlapFactor),
+    // Direct longitudinal safety check for any car currently (or soon) overlapping our lane (< 2.52m)
+    if (ahead >= 0.4 && ahead <= 34.0) {
+      const otherLatVel = other.vx * currSample.rx + other.vz * currSample.rz;
+      const predOtherLat =
+        other.lateralOffset + otherLatVel * Math.min(0.42, ahead / Math.max(12, ai.speedMs));
+      const effLatCurrent = Math.min(absLatCurrent, Math.abs(predOtherLat - ai.lateralOffset));
+      if (effLatCurrent < 2.52) {
+        const overlapFactor = 1 - Math.max(0, (effLatCurrent - 1.55) / 0.97);
+        const posClosing = Math.max(0, closingSpeed);
+        const decelEst = approachingBrakingZone || cornerCurvMax > 0.010 ? 8.4 : 10.2;
+        // Physics stopping distance to match the car ahead without rear-ending it
+        const brakingStopGap = 5.6 + (posClosing * posClosing) / (2 * decelEst);
+        const safeGap = Math.max(
+          5.5 +
+            posClosing * 0.46 +
+            (inExtremeHairpin ? 2.4 : cornerCurvMax > 0.011 ? 1.2 : 0) +
+            (approachingBrakingZone ? 1.8 : 0),
+          brakingStopGap,
         );
-        if (capSpeed < trafficSpeedCap) trafficSpeedCap = capSpeed;
-      }
 
-      const urgentDist = Math.max(12.5, brakingStopGap + 1.8);
-      if (ahead < urgentDist && absLatCurrent < 2.24 && (closingSpeed > 0.5 || ahead < 6.4)) {
-        const distRisk = 1 - Math.max(0, (ahead - 4.8) / Math.max(4.5, urgentDist - 4.8));
-        const speedRisk = Math.max(0, closingSpeed - 0.5) * 0.075;
-        const risk = Math.min(1, (distRisk * 0.78 + speedRisk) * (0.45 + 0.55 * overlapFactor));
-        if (risk > emergencyBrake) emergencyBrake = risk;
+        if (ahead < safeGap && (closingSpeed > -0.5 || ahead < 8.0)) {
+          const gapDeficit = safeGap - ahead;
+          const capSpeed = Math.max(
+            4.0,
+            otherSpeedAlong - gapDeficit * (0.48 + 0.45 * overlapFactor),
+          );
+          if (capSpeed < trafficSpeedCap) trafficSpeedCap = capSpeed;
+        }
+
+        const urgentDist = Math.max(12.5, brakingStopGap + 1.8);
+        if (ahead < urgentDist && effLatCurrent < 2.34 && (closingSpeed > 0.5 || ahead < 6.4)) {
+          const distRisk = 1 - Math.max(0, (ahead - 4.8) / Math.max(4.5, urgentDist - 4.8));
+          const speedRisk = Math.max(0, closingSpeed - 0.5) * 0.075;
+          const risk = Math.min(1, (distRisk * 0.78 + speedRisk) * (0.45 + 0.55 * overlapFactor));
+          if (risk > emergencyBrake) emergencyBrake = risk;
+        }
       }
     }
   }
@@ -2829,93 +3090,157 @@ export function computeAiControls(
     const approachingCornerCurv = Math.max(cornerCurvMax, Math.abs(upcomingCurv));
     const outsideOvertakeLimit =
       cornerTurnSign !== 0
-        ? Math.min(overtakeMaxLane, maxLaneOffset * (0.76 - Math.min(0.28, approachingCornerCurv * 20)))
+        ? Math.min(overtakeMaxLane, maxLaneOffset * (0.68 - Math.min(0.30, approachingCornerCurv * 22)))
         : overtakeMaxLane;
+
+    const inChicaneOrHighSpeedEsses =
+      (Math.abs(currSample.racingLineAbsCurvature - Math.abs(currSample.racingLineCurvature)) > 0.0018 &&
+        ai.speedMs > 38) ||
+      (cornerCurvMax > 0.015 &&
+        Math.abs(upcomingCurv) > 0.012 &&
+        Math.sign(upcomingCurv) !== Math.sign(currSample.racingLineCurvature));
 
     let bestSide = 0;
     let bestLane = desiredLane;
     let bestScore = -1e9;
 
+    // Keep a committed pass side stable while aiPassHoldTimer is active (prevents pendulum flip-flops in braking zones)
+    const lockCurrentSide =
+      ai.aiPassSide !== 0 && ai.aiPassHoldTimer > 0 && (approachingBrakingZone || cornerCurvMax > 0.008);
+
     for (let side = -1; side <= 1; side += 2) {
+      if (lockCurrentSide && side !== ai.aiPassSide) continue;
       const sideMinLat = cornerTurnSign === 1 ? -outsideOvertakeLimit : -overtakeMaxLane;
       const sideMaxLat = cornerTurnSign === -1 ? outsideOvertakeLimit : overtakeMaxLane;
-      const candLane = Math.max(sideMinLat, Math.min(sideMaxLat, blockerLat + side * targetPassGap));
-      const clearanceToBlocker = Math.abs(candLane - blockerLat);
-      if (clearanceToBlocker < minPassClearance) continue;
+      const primaryCand = Math.max(sideMinLat, Math.min(sideMaxLat, blockerLat + side * targetPassGap));
 
-      // Verify candidate lane is clear of ALL other cars along the overtake corridor
-      let sideBlocked = false;
-      let minOtherClearance = 10.0;
-      for (let j = 0; j < otherCars.length; j++) {
-        const third = otherCars[j];
-        if (third.id === ai.id || third.id === blocker.id) continue;
-        const tdx = third.x - ai.x;
-        const tdz = third.z - ai.z;
-        const tAhead = tdx * trackTx + tdz * trackTz;
-        if (tAhead < -5.8 || tAhead > blockerAhead + 18.0) continue;
-        const tLatClear = Math.abs(candLane - third.lateralOffset);
-        if (tLatClear < 2.65) {
-          sideBlocked = true;
-          break;
+      // Evaluate primary lane; if blocked by a 3rd car farther ahead on a straight, also try a stepped-out 3rd lane
+      let candCount = 1;
+      let cand0 = primaryCand;
+      let cand1 = primaryCand;
+      const canTryThirdLane = !approachingBrakingZone && cornerCurvMax < 0.0085;
+
+      if (canTryThirdLane) {
+        let firstBlockingThirdLat = NaN;
+        let firstBlockingThirdAhead = Infinity;
+        for (let j = 0; j < otherCars.length; j++) {
+          const third = otherCars[j];
+          if (third.id === ai.id || third.id === blocker.id) continue;
+          let tDt = third.trackT - ai.trackT;
+          if (tDt > 0.5) tDt -= 1;
+          if (tDt < -0.5) tDt += 1;
+          if (Math.abs(tDt * track.totalLength) > 62) continue;
+          const tdx = third.x - ai.x;
+          const tdz = third.z - ai.z;
+          const tAhead = tdx * trackTx + tdz * trackTz;
+          if (tAhead < 4.5 || tAhead > blockerAhead + 18.0) continue;
+          if (Math.abs(primaryCand - third.lateralOffset) < 2.65 && tAhead < firstBlockingThirdAhead) {
+            firstBlockingThirdAhead = tAhead;
+            firstBlockingThirdLat = third.lateralOffset;
+          }
         }
-        if (tLatClear < minOtherClearance) minOtherClearance = tLatClear;
-      }
-      if (sideBlocked) continue;
-
-      // Score candidate passing side: edge room, pass hysteresis, corner tactics, smoothness
-      const edgeRoom = overtakeMaxLane - Math.abs(candLane);
-      let score = clearanceToBlocker * 1.4 + edgeRoom * 1.15 + Math.min(3.5, minOtherClearance) * 0.6;
-
-      // Hysteresis: strongly prefer finishing an already-committed pass side
-      if (ai.aiPassSide === side && ai.aiPassHoldTimer > 0) {
-        score += 3.2;
-      }
-
-      // Minimize lateral travel when close to the blocker (prevents wild cross-track swerves at high speed!)
-      const lateralTravel = Math.abs(candLane - ai.lateralOffset);
-      score -= lateralTravel * (blockerAhead < 14 ? 0.85 : 0.45);
-      // Strongly discourage diving across the entire width of the road (> 5.5m lateral jump) at high speed
-      if (lateralTravel > 5.2 && ai.speedMs > 24) {
-        score -= (lateralTravel - 5.2) * 1.8;
-      }
-
-      // Corner entry tactics: latebraker/aggressive drivers prefer diving inside; avoid outside-edge dives into fast corners
-      if (cornerTurnSign !== 0 && approachingCornerCurv > 0.008 && side === -cornerTurnSign) {
-        score -= 2.4;
-      }
-      if (upcomingSign !== 0) {
-        const isInside = side === upcomingSign;
-        if (profile.personality === 'latebraker' || aggression >= 0.82) {
-          score += isInside ? 1.45 : -0.35;
-        } else if (profile.personality === 'smooth') {
-          score += isInside ? 0.15 : 0.75;
-        } else {
-          score += isInside ? 0.75 : 0.1;
+        if (Number.isFinite(firstBlockingThirdLat)) {
+          const steppedCand = Math.max(sideMinLat, Math.min(sideMaxLat, firstBlockingThirdLat + side * 3.05));
+          if (Math.abs(steppedCand - primaryCand) > 0.45 && Math.abs(steppedCand - blockerLat) >= minPassClearance) {
+            cand1 = steppedCand;
+            candCount = 2;
+          }
         }
       }
 
-      // Read blocker's lateral drift: favor the opening gap instead of squeezing into a closing door
-      if (side * blockerLatVel > 0.35) {
-        score -= Math.min(2.4, side * blockerLatVel * 1.1);
-      } else if (side * blockerLatVel < -0.35) {
-        score += Math.min(1.4, -side * blockerLatVel * 0.65);
-      }
+      for (let ci = 0; ci < candCount; ci++) {
+        const candLane = ci === 0 ? cand0 : cand1;
+        const isThirdLaneStep = ci === 1;
+        const clearanceToBlocker = Math.abs(candLane - blockerLat);
+        if (clearanceToBlocker < minPassClearance) continue;
+        const reqOtherClear = isThirdLaneStep ? 2.70 : 2.65;
 
-      // Subtle preference for driver's natural lane
-      if ((side > 0 && profile.preferredLane > 0.2) || (side < 0 && profile.preferredLane < -0.2)) {
-        score += 0.45;
-      }
+        // Verify candidate lane is clear of ALL other cars along the overtake corridor
+        let sideBlocked = false;
+        let minOtherClearance = 10.0;
+        for (let j = 0; j < otherCars.length; j++) {
+          const third = otherCars[j];
+          if (third.id === ai.id || third.id === blocker.id) continue;
+          let tDt = third.trackT - ai.trackT;
+          if (tDt > 0.5) tDt -= 1;
+          if (tDt < -0.5) tDt += 1;
+          if (Math.abs(tDt * track.totalLength) > 62) continue;
+          const tdx = third.x - ai.x;
+          const tdz = third.z - ai.z;
+          const tAhead = tdx * trackTx + tdz * trackTz;
+          if (tAhead < -5.8 || tAhead > blockerAhead + 18.0) continue;
+          const tLatClear = Math.abs(candLane - third.lateralOffset);
+          if (tLatClear < reqOtherClear) {
+            sideBlocked = true;
+            break;
+          }
+          if (tLatClear < minOtherClearance) minOtherClearance = tLatClear;
+        }
+        if (sideBlocked) continue;
 
-      if (score > bestScore) {
-        bestScore = score;
-        bestSide = side;
-        bestLane = candLane;
+        // Score candidate passing side: edge room, pass hysteresis, corner tactics, smoothness
+        const edgeRoom = overtakeMaxLane - Math.abs(candLane);
+        let score =
+          clearanceToBlocker * 1.4 +
+          edgeRoom * 1.15 +
+          Math.min(3.5, minOtherClearance) * 0.6 -
+          (isThirdLaneStep ? 0.65 : 0);
+
+        // Hysteresis: strongly prefer finishing an already-committed pass side
+        if (ai.aiPassSide === side && ai.aiPassHoldTimer > 0) {
+          score += 3.2;
+        }
+
+        // Minimize lateral travel when close to the blocker (prevents wild cross-track swerves at high speed!)
+        const lateralTravel = Math.abs(candLane - ai.lateralOffset);
+        score -= lateralTravel * (blockerAhead < 14 ? 0.85 : 0.45);
+        // Strongly discourage diving across the entire width of the road (> 5.5m lateral jump) at high speed
+        if (lateralTravel > 5.2 && ai.speedMs > 24) {
+          score -= (lateralTravel - 5.2) * 1.8;
+        }
+
+        // Corner entry tactics: latebraker/aggressive drivers prefer diving inside; avoid outside-edge dives into fast corners
+        if (cornerTurnSign !== 0 && approachingCornerCurv > 0.008 && side === -cornerTurnSign) {
+          score -= 2.4;
+        }
+        if (upcomingSign !== 0) {
+          const isInside = side === upcomingSign;
+          if (profile.personality === 'latebraker' || slotTrait.archetype === 'latebraker' || effAggression >= 0.85) {
+            score += isInside ? 1.55 : -0.35;
+          } else if (profile.personality === 'smooth' || slotTrait.archetype === 'cornering') {
+            score += isInside ? 0.15 : 0.75;
+          } else {
+            score += isInside ? 0.80 : 0.1;
+          }
+        }
+
+        // Read blocker's lateral drift: favor the opening gap instead of squeezing into a closing door
+        if (side * blockerLatVel > 0.35) {
+          score -= Math.min(2.4, side * blockerLatVel * 1.1);
+        } else if (side * blockerLatVel < -0.35) {
+          score += Math.min(1.4, -side * blockerLatVel * 0.65);
+        }
+
+        // Subtle preference for driver's natural lane
+        if ((side > 0 && profile.preferredLane > 0.2) || (side < 0 && profile.preferredLane < -0.2)) {
+          score += 0.45;
+        }
+
+        if (score > bestScore) {
+          bestScore = score;
+          bestSide = side;
+          bestLane = candLane;
+        }
       }
     }
 
-    // Even in extreme hairpins, allow clean evasive shift if closing fast on a much slower car
+    // Even in extreme hairpins, chicanes, or hard high-speed braking zones, allow clean evasive shift only if closing fast
+    const inHighSpeedBrakeZone = approachingBrakingZone && ai.speedMs > 34 && currSample.racingLineAbsCurvature > 0.002;
     const canCommitPass =
-      bestSide !== 0 && (!inExtremeHairpin || blockerClosing > 4.5 || blockerAhead < 14);
+      bestSide !== 0 &&
+      (!inExtremeHairpin || blockerClosing > 4.5 || blockerAhead < 14) &&
+      (!inChicaneOrHighSpeedEsses || (blockerClosing > 4.0 && blockerAhead < 12)) &&
+      (!inHighSpeedBrakeZone || ai.aiPassSide === bestSide || blockerClosing > 5.0);
 
     if (canCommitPass) {
       if (ai.aiPassSide !== bestSide || ai.aiPassHoldTimer <= 0.25) {
@@ -2929,7 +3254,8 @@ export function computeAiControls(
       // Once we are committed to a clean open passing lane and mostly clear laterally,
       // don't needlessly kill speed via trafficSpeedCap!
       const clearanceFromBlockerNow = Math.abs(ai.lateralOffset - blockerLat);
-      if (clearanceFromBlockerNow >= 2.25) {
+      const fullClearThreshold = approachingBrakingZone || cornerCurvMax > 0.010 ? 2.95 : 2.65;
+      if (clearanceFromBlockerNow >= fullClearThreshold) {
         trafficSpeedCap = Infinity;
         emergencyBrake = 0;
       } else if (blockerAhead > 9.0 && Math.abs(bestLane - blockerLat) >= 2.8) {
@@ -2943,25 +3269,110 @@ export function computeAiControls(
     ai.aiPassSide = 0;
   }
 
+  // Pass 3B-Draft: Active slipstream alignment on straights when closing on a lead car beyond slingshot pull-out range
+  let activeDrafting = false;
+  if (!activePassManeuver && draftTarget !== null && !anyCarAlongside && !offTrack) {
+    const draftBlend = Math.min(0.88, 0.56 * slotTrait.draftPriority * diffCfg.overtakeAggression);
+    const clampedTargetLat = Math.max(-maxLaneOffset * 0.90, Math.min(maxLaneOffset * 0.90, draftTarget.lateralOffset));
+    desiredLane = desiredLane * (1 - draftBlend) + clampedTargetLat * draftBlend;
+    activeDrafting = true;
+  }
+
+  // Pass 3B-Defend: Subtle, fair single-move inside-line defense before real high-speed braking zones (no weaving, no chopping)
+  let activeDefense = false;
+  if (!activePassManeuver && !activeDrafting && !offTrack && !isWallWedged && effDefenseRange > 0 && ai.speedMs > 28) {
+    const defLookM = Math.max(38, Math.min(82, ai.speedMs * 1.40));
+    const defSample = track.sampleAt((ai.trackT + defLookM / track.totalLength) % 1);
+    const defAbsK = Math.max(Math.abs(defSample.racingLineCurvature), defSample.racingLineAbsCurvature * 0.95);
+    const defTurnSign =
+      defAbsK > 0.008 && defAbsK < 0.032
+        ? defSample.racingLineCurvature > 0.008
+          ? 1
+          : defSample.racingLineCurvature < -0.008
+            ? -1
+            : 0
+        : 0;
+
+    // Commit ONCE per braking approach when a pursuer is closely behind and no car is alongside or densely packed
+    if (
+      ai.aiDefendSide === 0 &&
+      ai.aiDefendTimer === 0 &&
+      !anyCarAlongside &&
+      nearbyPackCount < 2 &&
+      pursuerBehind !== null &&
+      defTurnSign !== 0 &&
+      cornerCurvMax < 0.014 &&
+      Math.abs(defSample.racingLineCurvature) > Math.abs(currSample.racingLineCurvature) + 0.003
+    ) {
+      ai.aiDefendSide = defTurnSign;
+      ai.aiDefendTimer = 2.4;
+    }
+
+    if (ai.aiDefendSide !== 0 && ai.aiDefendTimer > 0) {
+      const defendLane = Math.max(
+        -maxLaneOffset * 0.72,
+        Math.min(maxLaneOffset * 0.72, ai.aiDefendSide * Math.min(2.4, track.trackHalfWidth * 0.28)),
+      );
+      // Safety abort: never chop across a car that got alongside or already holds the inside lane
+      let insideOccupied = anyCarAlongside || currAbsK > 0.012;
+      if (!insideOccupied) {
+        for (let i = 0; i < otherCars.length; i++) {
+          const other = otherCars[i];
+          if (other.id === ai.id) continue;
+          let oDt = other.trackT - ai.trackT;
+          if (oDt > 0.5) oDt -= 1;
+          if (oDt < -0.5) oDt += 1;
+          if (Math.abs(oDt * track.totalLength) > 28) continue;
+          const odx = other.x - ai.x;
+          const odz = other.z - ai.z;
+          const oAhead = odx * trackTx + odz * trackTz;
+          if (oAhead > -6.4 && oAhead < 8.0 && Math.abs(other.lateralOffset - defendLane) < 2.95) {
+            insideOccupied = true;
+            break;
+          }
+        }
+      }
+      if (insideOccupied) {
+        ai.aiDefendSide = 0;
+        ai.aiDefendTimer = -2.2;
+      } else {
+        desiredLane = defendLane;
+        activeDefense = true;
+      }
+    }
+  } else if (ai.aiDefendSide !== 0 && (activePassManeuver || offTrack || isWallWedged)) {
+    ai.aiDefendSide = 0;
+    ai.aiDefendTimer = -2.2;
+  }
+
   // Pass 3C: Side-by-side spatial respect (track-frame lateral separation, handles 2- or 3-wide cleanly)
-  let leftWallLat = -overtakeMaxLane;
-  let rightWallLat = overtakeMaxLane;
+  const sideBySideSafeEdge = Math.min(
+    overtakeMaxLane,
+    track.trackHalfWidth - (cornerCurvMax > 0.011 ? 2.0 : 1.65),
+  );
+  const sideBySideSep = cornerCurvMax > 0.008 ? 3.10 : 2.92;
+  let leftWallLat = -sideBySideSafeEdge;
+  let rightWallLat = sideBySideSafeEdge;
   let hasSideBySide = false;
   for (let i = 0; i < otherCars.length; i++) {
     const other = otherCars[i];
     if (other.id === ai.id) continue;
+    let sDt = other.trackT - ai.trackT;
+    if (sDt > 0.5) sDt -= 1;
+    if (sDt < -0.5) sDt += 1;
+    if (Math.abs(sDt * track.totalLength) > 24) continue;
     const dx = other.x - ai.x;
     const dz = other.z - ai.z;
     const ahead = dx * trackTx + dz * trackTz;
-    if (ahead <= -5.0 || ahead >= 5.5) continue;
+    if (ahead <= -6.0 || ahead >= 7.2) continue;
 
     const latDiff = other.lateralOffset - ai.lateralOffset; // + means other is to our right
-    if (Math.abs(latDiff) < 3.5) {
+    if (Math.abs(latDiff) < 3.8) {
       hasSideBySide = true;
       if (latDiff >= 0) {
-        rightWallLat = Math.min(rightWallLat, other.lateralOffset - 2.72);
+        rightWallLat = Math.min(rightWallLat, other.lateralOffset - sideBySideSep);
       } else {
-        leftWallLat = Math.max(leftWallLat, other.lateralOffset + 2.72);
+        leftWallLat = Math.max(leftWallLat, other.lateralOffset + sideBySideSep);
       }
     }
   }
@@ -2974,6 +3385,9 @@ export function computeAiControls(
       desiredLane = (leftWallLat + rightWallLat) * 0.5;
     }
   }
+  const isPinchedSideBySide =
+    hasSideBySide &&
+    (leftWallLat > rightWallLat - 0.35 || Math.abs(desiredLane) > sideBySideSafeEdge - 0.25);
 
   const corridorLimit = activePassManeuver || hasSideBySide ? overtakeMaxLane : maxLaneOffset;
   desiredLane = Math.max(-corridorLimit, Math.min(corridorLimit, desiredLane));
@@ -2984,22 +3398,41 @@ export function computeAiControls(
   }
 
   // Smoothly rate-limited lateral lane transition:
-  // Fast response for close collision evasion and inward edge-rejoin; damped for long cross-track sweeps
+  // Fast response for close collision evasion, inward edge-rejoin, and rapid chicane ideal-line reversals
+  const idealSwing = Math.abs(targetSample.idealLaneOffset - currSample.idealLaneOffset);
+  const fastIdealTracking =
+    !activePassManeuver && !activeDefense && !hasSideBySide && idealSwing > 0.75;
   const returningInward =
     absLat > track.trackHalfWidth * 0.70 && Math.abs(desiredLane) < Math.abs(ai.aiLaneOffset);
-  const laneDampRate =
-    hasCloseEvasion || hasSideBySide || returningInward ? 7.8 : activePassManeuver ? 5.8 : 5.2;
+  const laneDampRate = fastIdealTracking
+    ? 8.4
+    : hasCloseEvasion || hasSideBySide || returningInward
+      ? 7.8
+      : activePassManeuver
+        ? 5.8
+        : activeDefense
+          ? 3.8
+          : 5.2;
   const laneDamp = 1 - Math.exp(-laneDampRate * dt);
   const rawLaneDelta = (desiredLane - ai.aiLaneOffset) * laneDamp;
   const normalLatRateMs = Math.max(4.4, Math.min(6.4, ai.speedMs * 0.14));
-  const maxLatRateMs =
-    hasCloseEvasion || returningInward
+  const maxLatRateMs = fastIdealTracking
+    ? Math.max(normalLatRateMs, 7.2)
+    : returningInward
       ? 9.2
-      : hasSideBySide
-        ? 6.8
-        : activePassManeuver
-          ? Math.max(5.4, normalLatRateMs)
-          : normalLatRateMs;
+      : hasCloseEvasion
+        ? approachingBrakingZone || cornerCurvMax > 0.008
+          ? 5.0
+          : 7.4
+        : hasSideBySide
+          ? 6.2
+          : activePassManeuver
+            ? approachingBrakingZone || cornerCurvMax > 0.008
+              ? 4.6
+              : Math.max(5.4, normalLatRateMs)
+            : activeDefense
+              ? 3.4
+              : normalLatRateMs;
   const maxStepDelta = maxLatRateMs * dt;
   const clampedDelta = Math.max(-maxStepDelta, Math.min(maxStepDelta, rawLaneDelta));
   ai.aiLaneOffset += clampedDelta;
@@ -3011,6 +3444,22 @@ export function computeAiControls(
     const minDampedLookahead = Math.max(8.0, ai.speedMs * 0.58);
     lookaheadMeters = Math.max(minDampedLookahead, lookaheadMeters * 0.78);
     targetSample = track.sampleAt((ai.trackT + lookaheadMeters / track.totalLength) % 1);
+  }
+  // Critically damp Pure Pursuit intercept angle when far off target line in corners
+  // or entering downhill braking/corner zones (prevents pendulum whips off the opposite track edge)
+  const laneInterceptErr = Math.abs(ai.lateralOffset - ai.aiLaneOffset);
+  const downhillCornerDamp =
+    currSample.ty < -0.025 && (approachingBrakingZone || localCurv > 0.005) && ai.speedMs > 32 && !offTrack;
+  if ((laneInterceptErr > 1.0 && ai.speedMs > 18 && !offTrack) || downhillCornerDamp) {
+    const dampBonusM = Math.min(
+      11.0,
+      Math.max(0, laneInterceptErr - 1.0) * 2.6 + (downhillCornerDamp ? 3.5 : 0),
+    );
+    const dampedLookM = Math.min(28.0, Math.max(lookaheadMeters + dampBonusM, ai.speedMs * 0.42));
+    if (dampedLookM > lookaheadMeters) {
+      lookaheadMeters = dampedLookM;
+      targetSample = track.sampleAt((ai.trackT + lookaheadMeters / track.totalLength) % 1);
+    }
   }
 
   const tx = targetSample.x + targetSample.rx * ai.aiLaneOffset;
@@ -3036,7 +3485,6 @@ export function computeAiControls(
   const steer = Math.sign(rawSteerNorm) * Math.pow(Math.abs(rawSteerNorm), 1 / progExp);
 
   // 4. Precomputed Assetto-Corsa-style forward-backward physics speed profile (O(1) lookup, zero allocations)
-  const speedProfile = getAiSpeedProfile(track, ai.spec);
   const aeroDownforcePerSpeedSq =
     (0.5 *
       HANDLING_CONFIG.aero.airDensity *
@@ -3052,7 +3500,7 @@ export function computeAiControls(
   const kammLatFrac = Math.min(0.86, currLatDemand / Math.max(8.0, currGripAccel));
   const kammBrakeScale = Math.sqrt(Math.max(0.28, 1 - kammLatFrac * kammLatFrac));
 
-  // Single honest profile-utilization scaling across Easy / Medium / Pro (zero double-throttling, zero rubberbanding)
+  // Single honest profile-utilization scaling across Easy / Medium / Pro + deterministic slot personality offsets (zero rubberbanding)
   const humanPaceVar = Math.sin(ai.trackT * Math.PI * 6 + seed) * impAmp * diffCfg.lineNoiseScale;
   const personalityCornerBonus =
     profile.personality === 'smooth' && localCurv > 0.004 && localCurv < 0.012
@@ -3060,9 +3508,21 @@ export function computeAiControls(
       : profile.personality === 'apex' && localCurv >= 0.009 && localCurv < 0.024
         ? 1.010
         : 1.0;
+  const straightWeight =
+    Math.abs(steer) < 0.45
+      ? Math.max(0, Math.min(1, (0.0055 - localCurv) / 0.0035)) * (1 - Math.abs(steer) / 0.45)
+      : 0;
+  const cornerWeight = Math.max(0, Math.min(1, (localCurv - 0.005) / 0.006));
+  const slotPaceBonus =
+    1 +
+    slotTrait.straightPaceOffset * straightWeight +
+    slotTrait.cornerPaceOffset * cornerWeight;
   const effUtil = Math.max(
     0.50,
-    Math.min(1.015, diffCfg.profileUtilization * profile.paceFactor * personalityCornerBonus * (1 + humanPaceVar * 0.32)),
+    Math.min(
+      Math.min(0.990, diffCfg.profileUtilization + 0.012),
+      diffCfg.profileUtilization * profile.paceFactor * personalityCornerBonus * slotPaceBonus * (1 + humanPaceVar * 0.32),
+    ),
   );
 
   // When forced off the optimal racing line (e.g. overtaking/side-by-side outside), tighten speed
@@ -3091,15 +3551,28 @@ export function computeAiControls(
     const ratio = Math.sqrt(rlLocalK / centerLocalK);
     offLineScale = 1 - offIdealBlend * (1 - ratio);
   }
+  if (hasSideBySide && (cornerCurvMax > 0.0065 || approachingBrakingZone)) {
+    const sideBySideSpeedTrim =
+      (1 - Math.min(0.085, Math.max(0, cornerCurvMax - 0.0055) * 4.5)) *
+      (isPinchedSideBySide ? 0.95 : 1.0);
+    offLineScale *= sideBySideSpeedTrim;
+  }
 
   // Exact braking-point actuation lead (just 1-2 physics steps of travel on Pro + personality brakeBiasM + difficulty margin)
   const smoothOutsideBlend = Math.max(
     0,
     Math.min(1, (absLat - track.trackHalfWidth * 0.56) / Math.max(1.2, track.trackHalfWidth * 0.24)),
   );
+  const sideBySideBrakeLeadM =
+    hasSideBySide && (cornerCurvMax > 0.0065 || approachingBrakingZone)
+      ? isPinchedSideBySide
+        ? 5.0
+        : 3.5
+      : 0;
   const offLineBrakeLeadM =
     (offIdealBlend > 0 && offLineScale < 0.97 ? offIdealBlend * 7.5 : 0) +
-    smoothOutsideBlend * offIdealBlend * 4.5;
+    smoothOutsideBlend * offIdealBlend * 4.5 +
+    sideBySideBrakeLeadM;
   const brakeLeadM = Math.max(
     0.8,
     Math.min(20.0, 1.0 + ai.speedMs * 0.024 + diffCfg.brakeLeadExtraM + brakeBiasM * 0.30 + offLineBrakeLeadM),
@@ -3111,14 +3584,19 @@ export function computeAiControls(
 
   // Detect corner exit once car is on its line and racing-line curvature is opening up
   const offTargetLine = Math.abs(ai.lateralOffset - ai.aiLaneOffset);
+  // Trim corner speed proportionally if still settling back onto the intended lane inside a real corner
+  const settleSpeedTrim =
+    !offTrack && localCurv > 0.008 && offTargetLine > 1.8 && ai.speedMs > 22
+      ? Math.max(0.84, 1 - (offTargetLine - 1.8) * 0.055)
+      : 1.0;
   const isExitingCorner =
     currAbsK > 0.0055 &&
     ahead12AbsK < currAbsK * 0.86 &&
     ahead28AbsK < currAbsK * 0.76 &&
     offTargetLine < 1.5;
 
-  const vBackRaw = Math.min(vBackCurr, vBackAhead) * offLineScale;
-  const vProfRaw = vProfCurr * offLineScale;
+  const vBackRaw = Math.min(vBackCurr, vBackAhead) * offLineScale * settleSpeedTrim;
+  const vProfRaw = vProfCurr * offLineScale * settleSpeedTrim;
   const tSlopeLook = (ai.trackT + Math.max(10.0, speedProfile.ds * 1.2) / speedProfile.totalLength) % 1;
   const vBackSlopeDrop = vBackCurr - sampleProfileArray(speedProfile.vBackward, tSlopeLook);
 
@@ -3209,6 +3687,7 @@ export function computeAiControls(
   const brakeDeadband = urgentSlowdown ? 0.10 : 0.68;
 
   if (brakeOverspeed > brakeDeadband) {
+    ai.aiApexThrottleTimer = 0;
     // Smooth C0-continuous progressive threshold braking right at the exact braking point
     const overspeed = brakeOverspeed - brakeDeadband;
     brake = Math.min(1, overspeed * (inBrakingZone ? 1.15 : 0.88));
@@ -3220,6 +3699,12 @@ export function computeAiControls(
         brake = kammBrakeCap;
       }
     }
+    // Stabilize rear axle if high rear slip builds up during aggressive trail-braking on asphalt
+    const absRearSlipBrake = Math.abs(ai.rearSlipAngleRad);
+    if (!offTrack && absRearSlipBrake > 0.16 && Math.abs(steer) > 0.45) {
+      const slipTrim = Math.min(0.45, (absRearSlipBrake - 0.16) * 2.5);
+      brake *= 1 - slipTrim;
+    }
     if (Math.abs(steer) > 0.62 && brakeOverspeed < 2.6 && absLat < track.trackHalfWidth * 0.64) {
       const steerFrac = Math.min(1, (Math.abs(steer) - 0.62) / 0.38);
       brake *= 1 - 0.22 * steerFrac;
@@ -3230,6 +3715,17 @@ export function computeAiControls(
   } else if (accelDeficit > 0.08) {
     // Crisp throttle application tracking the precomputed forward-backward profile (no double-throttling)
     throttle = Math.min(1.0, 0.60 + (accelDeficit - 0.08) * 0.44);
+    // Realistic human corner-exit throttle reaction time per difficulty & driver archetype (0s on Pro)
+    const effApexDelay = diffCfg.apexThrottleDelaySec * slotTrait.apexDelayMult;
+    if (localCurv > 0.011 && !isExitingCorner) {
+      ai.aiApexThrottleTimer = 0;
+    } else if (effApexDelay > 0.005) {
+      ai.aiApexThrottleTimer = Math.min(effApexDelay, ai.aiApexThrottleTimer + dt);
+      if (ai.aiApexThrottleTimer < effApexDelay) {
+        const rampT = ai.aiApexThrottleTimer / effApexDelay;
+        throttle *= 0.58 + 0.42 * rampT;
+      }
+    }
     // Subtle AWD front-axle Kamm protection at deep steering lock
     if (ai.spec.drivetrain === 'AWD' && !isExitingCorner && Math.abs(steer) > 0.72) {
       const steerFrac = Math.min(1, (Math.abs(steer) - 0.72) / 0.28);
@@ -3245,6 +3741,9 @@ export function computeAiControls(
       throttle *= 0.80;
     }
   } else if (accelDeficit >= -0.60) {
+    if (localCurv > 0.011 && !isExitingCorner) {
+      ai.aiApexThrottleTimer = 0;
+    }
     // Smooth apex-hold maintenance throttle band (zero brake chatter mid-corner or on straights)
     const coastT = (accelDeficit + 0.60) / 0.68; // 0 at -0.60, 1 at +0.08
     throttle = coastT * 0.60;

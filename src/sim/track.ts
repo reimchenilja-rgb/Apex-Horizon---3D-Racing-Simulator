@@ -735,7 +735,8 @@ const GLB_TRACK_META: Record<
     trackHalfWidth: 8.5,
     barrierHalfWidth: 16.5,
     fallbackId: 'monza-speed',
-    useExactLine: true,
+    useExactLine: false,
+    maxIdealLaneOffset: 2.0,
   },
   silverstone: {
     name: 'Silverstone GP 2024',
@@ -758,7 +759,8 @@ const GLB_TRACK_META: Record<
     trackHalfWidth: 8.5,
     barrierHalfWidth: 16.0,
     fallbackId: 'alpine-gp',
-    useExactLine: true,
+    useExactLine: false,
+    maxIdealLaneOffset: 2.0,
   },
   zandvoort: {
     name: 'Zandvoort 2023',
