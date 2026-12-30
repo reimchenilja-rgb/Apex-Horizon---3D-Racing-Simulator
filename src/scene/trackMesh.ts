@@ -758,7 +758,7 @@ export function buildTrackWorld(
   const launchTrackGeo = trackGeo(new THREE.PlaneGeometry(0.32, 4.6));
   launchTrackGeo.rotateX(-Math.PI / 2);
 
-  for (let slotIdx = 0; slotIdx < 4; slotIdx++) {
+  for (let slotIdx = 0; slotIdx < 8; slotIdx++) {
     const slot = track.getGridTransform(slotIdx);
     const box = new THREE.Group();
     box.position.set(slot.x, slot.y + 0.046, slot.z);

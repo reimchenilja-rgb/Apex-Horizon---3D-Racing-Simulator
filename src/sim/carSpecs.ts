@@ -645,6 +645,75 @@ export function getCarSpecById(id: string): CarSpec {
   return CAR_SPECS.find((c) => c.id === id) ?? CAR_SPECS[0];
 }
 
+const AI_EXCLUDED_MODEL_KEYS: ReadonlySet<CarModelKey> = new Set(['apex1000']);
+
+/**
+ * Returns true if the vehicle is allowed to be selected by AI opponents.
+ * Explicitly excludes the 1000 PS hypercar (player-exclusive).
+ */
+export function isCarEligibleForAi(spec: CarSpec): boolean {
+  return !AI_EXCLUDED_MODEL_KEYS.has(spec.modelKey) && spec.horsepowerPs < 1000;
+}
+
+/**
+ * Returns an AI opponent count in the 5..7 range matched to track width and performance.
+ */
+export function getAiOpponentCount(trackHalfWidth: number): number {
+  if (trackHalfWidth >= 8.8) return 7;
+  if (trackHalfWidth >= 8.1) return 6;
+  return 5;
+}
+
+function shuffleInPlace<T>(items: T[], rng: () => number): T[] {
+  for (let i = items.length - 1; i > 0; i--) {
+    const j = Math.floor(rng() * (i + 1));
+    const tmp = items[i];
+    items[i] = items[j];
+    items[j] = tmp;
+  }
+  return items;
+}
+
+/**
+ * Randomly selects AI opponent cars from the eligible pool (excluding the 1000 PS car).
+ * Avoids duplicate models (and the player's model) as long as enough distinct cars exist.
+ */
+export function pickRandomAiSpecs(
+  playerCarId: string,
+  count: number,
+  rng: () => number = Math.random,
+): CarSpec[] {
+  const targetCount = Math.max(0, Math.floor(count));
+  if (targetCount === 0) return [];
+
+  const eligible = CAR_SPECS.filter(isCarEligibleForAi);
+  if (eligible.length === 0) return [];
+
+  const uniquePool = shuffleInPlace(
+    eligible.filter((c) => c.id !== playerCarId),
+    rng,
+  );
+  const picked: CarSpec[] = uniquePool.slice(0, targetCount);
+
+  if (picked.length < targetCount) {
+    const fallbackPool = shuffleInPlace([...eligible], rng);
+    // Prefer adding any remaining unique eligible car (e.g. player's car) before repeating.
+    for (const candidate of fallbackPool) {
+      if (picked.length >= targetCount) break;
+      if (!picked.some((p) => p.id === candidate.id)) {
+        picked.push(candidate);
+      }
+    }
+    let idx = 0;
+    while (picked.length < targetCount) {
+      picked.push(fallbackPool[idx % fallbackPool.length]);
+      idx++;
+    }
+  }
+
+  return picked;
+}
+
 /**
  * Evaluates normalized engine torque multiplier (0.45..1.0) at a given RPM.
  * Gives realistic mid-range surge and smooth roll-off near redline.

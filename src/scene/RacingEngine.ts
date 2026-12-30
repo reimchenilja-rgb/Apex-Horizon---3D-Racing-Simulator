@@ -4,7 +4,13 @@ import { RenderPass } from 'three/addons/postprocessing/RenderPass.js';
 import { UnrealBloomPass } from 'three/addons/postprocessing/UnrealBloomPass.js';
 import { OutputPass } from 'three/addons/postprocessing/OutputPass.js';
 import { ShaderPass } from 'three/addons/postprocessing/ShaderPass.js';
-import { CAR_SPECS, CarSpec, getCarSpecById } from '../sim/carSpecs';
+import {
+  CAR_SPECS,
+  CarSpec,
+  getAiOpponentCount,
+  getCarSpecById,
+  pickRandomAiSpecs,
+} from '../sim/carSpecs';
 import {
   createGlbCircuitTrack,
   DEFAULT_TRACK_ID,
@@ -1943,23 +1949,22 @@ export class RacingEngine {
     const spawnAi =
       this.raceMode === 'race' || (isGlbCircuit && this.gameSettings.glbCircuitAiEnabled);
     const playerSpec = getCarSpecById(this.selectedCarId);
-    const totalCars = spawnAi ? 4 : 1;
-    const playerSlot = spawnAi ? 3 : 0;
+    const aiOpponentCount = spawnAi ? getAiOpponentCount(activeTrack.trackHalfWidth) : 0;
+    const totalCars = spawnAi ? aiOpponentCount + 1 : 1;
+    const playerSlot = spawnAi ? aiOpponentCount : 0;
 
     const entries: Array<{ id: string; name: string; isPlayer: boolean; startT: number }> = [];
 
     if (spawnAi) {
-      // Spawn 3 distinct rivals ahead on grid slots 0, 1, 2 (prefer already-cached GLBs for instant grid visuals)
-      const rivalSpecs = CAR_SPECS.filter((c) => c.id !== playerSpec.id).sort(
-        (a, b) => Number(this.glbRigCache.has(b.modelKey)) - Number(this.glbRigCache.has(a.modelKey)),
-      );
-      for (let i = 0; i < 3; i++) {
+      // Randomly pick distinct eligible rivals (explicitly excluding the 1000 PS hypercar)
+      const rivalSpecs = pickRandomAiSpecs(playerSpec.id, aiOpponentCount);
+      for (let i = 0; i < rivalSpecs.length; i++) {
         const slot = activeTrack.getGridTransform(i);
         const aiY =
           activeGlbWorld && activeGlbWorld.isReady()
             ? activeGlbWorld.collider.sampleGround(slot.x, slot.z, slot.y).groundY
             : slot.y;
-        const aiSpec = rivalSpecs[i % rivalSpecs.length];
+        const aiSpec = rivalSpecs[i];
         const aiState = createVehicleState(
           `ai-${i}`,
           aiSpec,
@@ -1983,6 +1988,9 @@ export class RacingEngine {
           buildProceduralCar(aiSpec, this.textures.contactShadowMap, !this.isSoftwareGl);
         if (rig.contactShadowMat) {
           rig.contactShadowMat.opacity = 0.88 * this.gameSettings.contactShadowIntensity;
+        }
+        if (!cachedAiRig && this.preloadDone) {
+          void this.ensureCarModelLoaded(aiSpec.modelKey);
         }
         syncCarRigToPhysics(rig, aiState);
         this.syncPoseSnapshot(aiState, true);

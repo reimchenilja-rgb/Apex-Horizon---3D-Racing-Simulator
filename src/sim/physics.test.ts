@@ -1,7 +1,13 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import * as THREE from 'three';
-import { CAR_SPECS, evaluateTorqueCurve } from './carSpecs';
+import {
+  CAR_SPECS,
+  evaluateTorqueCurve,
+  getAiOpponentCount,
+  isCarEligibleForAi,
+  pickRandomAiSpecs,
+} from './carSpecs';
 import {
   createGlbCircuitTrack,
   isExactGlbCircuitLine,
@@ -3258,4 +3264,48 @@ test('Drive-to-Train: computeAiControls tracks reference line, scales Easy/Mediu
     evadeCtrl.brake > 0.3 || Math.abs(chaser.aiLaneOffset - 2.4) > 0.05,
     `Expected AI with reference lap to evade or brake for blocker directly ahead (brake=${evadeCtrl.brake.toFixed(2)}, lane=${chaser.aiLaneOffset.toFixed(2)})`,
   );
+});
+
+test('AI lineup picks 5-7 unique random cars based on track width and excludes the 1000 PS car', () => {
+  // Opponent counts scale sensibly between 5 and 7 based on trackHalfWidth
+  assert.equal(getAiOpponentCount(8.0), 5); // e.g. Zandvoort
+  assert.equal(getAiOpponentCount(8.2), 6); // e.g. Alpine GP
+  assert.equal(getAiOpponentCount(8.5), 6); // e.g. Hungaroring / Spa / Imola
+  assert.equal(getAiOpponentCount(9.0), 7); // e.g. Silverstone
+
+  // 1000 PS car is explicitly excluded from AI selection
+  const apexSpec = CAR_SPECS.find((c) => c.modelKey === 'apex1000');
+  assert.ok(apexSpec, 'apex1000 spec must exist');
+  assert.equal(isCarEligibleForAi(apexSpec), false, '1000 PS car must not be eligible for AI');
+
+  const eligibleCount = CAR_SPECS.filter(isCarEligibleForAi).length;
+  assert.ok(eligibleCount >= 10, `Expected at least 10 eligible AI cars (got ${eligibleCount})`);
+
+  // Deterministic PRNG helper for repeatable assertions
+  const makeRng = (seed: number) => {
+    let s = seed >>> 0;
+    return () => {
+      s = (s * 1664525 + 1013904223) >>> 0;
+      return s / 0x100000000;
+    };
+  };
+
+  // Run many random picks with both a normal player car and the 1000 PS player car
+  const seenOrders = new Set<string>();
+  for (let seed = 1; seed <= 40; seed++) {
+    const playerId = seed % 2 === 0 ? apexSpec.id : CAR_SPECS[0].id;
+    const count = 5 + (seed % 3); // 5, 6, or 7
+    const picks = pickRandomAiSpecs(playerId, count, makeRng(seed * 7919));
+
+    assert.equal(picks.length, count, 'Must return requested opponent count');
+    assert.equal(new Set(picks.map((p) => p.id)).size, count, 'Must not contain duplicate AI cars');
+    for (const p of picks) {
+      assert.notEqual(p.modelKey, 'apex1000', 'AI must never pick apex1000');
+      assert.ok(p.horsepowerPs < 1000, `AI must never pick a >=1000 PS car (got ${p.id}: ${p.horsepowerPs} PS)`);
+      assert.notEqual(p.id, playerId, 'AI should avoid duplicating player car when enough models exist');
+    }
+    seenOrders.add(picks.map((p) => p.id).join(','));
+  }
+
+  assert.ok(seenOrders.size > 10, 'AI car selection should vary randomly across races');
 });
