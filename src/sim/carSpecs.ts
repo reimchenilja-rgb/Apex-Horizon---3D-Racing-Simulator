@@ -719,6 +719,13 @@ export function pickRandomAiSpecs(
  * Gives realistic mid-range surge and smooth roll-off near redline.
  */
 export function evaluateTorqueCurve(spec: CarSpec, rpm: number): number {
+  const isElectric = spec.idleRpm <= 100 || /electric|\bev\b|e-motor/i.test(spec.engineLabel);
+  if (isElectric) {
+    const frac = Math.max(0, Math.min(1, rpm / Math.max(1000, spec.redlineRpm)));
+    if (frac <= 0.62) return 1.0;
+    const taper = (frac - 0.62) / 0.38;
+    return Math.max(0.62, 1.0 - 0.38 * Math.pow(taper, 1.25));
+  }
   const clamped = Math.max(spec.idleRpm, Math.min(spec.maxRpm, rpm));
   const peak = spec.peakTorqueRpm;
   if (clamped <= peak) {

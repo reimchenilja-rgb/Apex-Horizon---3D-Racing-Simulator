@@ -218,7 +218,7 @@ export interface WheelBlurRig {
   discPlayerMat: THREE.MeshPhysicalMaterial;
   discAiMat: THREE.MeshStandardMaterial;
   sidewallMesh: THREE.Mesh | null;
-  sidewallMat: THREE.MeshBasicMaterial | null;
+  sidewallMat: THREE.MeshStandardMaterial | null;
   spokeTargets: SpokeFadeTarget[];
   lastFactor: number;
   setQualityRole: (isPlayer: boolean) => void;
@@ -332,8 +332,11 @@ export function attachWheelBlurDisc(params: {
   // Optional subtle tire sidewall blur ring sitting right outside the rim lip
   const sideGeo = new THREE.PlaneGeometry(safeTireR * 2.0, safeTireR * 2.0);
   sideGeo.rotateY(isLeftSide ? Math.PI * 0.5 : -Math.PI * 0.5);
-  const sidewallMat = new THREE.MeshBasicMaterial({
+  const sidewallMat = new THREE.MeshStandardMaterial({
     map: tex.sidewallTex,
+    roughness: 0.88,
+    metalness: 0.0,
+    envMapIntensity: 0.30,
     transparent: true,
     opacity: 0,
     depthWrite: false,
