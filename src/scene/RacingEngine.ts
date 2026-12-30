@@ -1658,7 +1658,7 @@ export class RacingEngine {
       id,
       snappedPts,
       GLB_CIRCUIT_CONFIGS[id].spawnSeed,
-      exactStd ? { useExactLine: true } : { maxIdealLaneOffset: 1.8 },
+      exactStd ? { useExactLine: true } : undefined,
     );
     this.glbCircuitTracks[id] = nextTrack;
     this.rebuildGlbRacingLineMesh(id, nextTrack, world);
@@ -1715,7 +1715,7 @@ export class RacingEngine {
               id,
               activePts,
               GLB_CIRCUIT_CONFIGS[id].spawnSeed,
-              customPts || exactStd ? { useExactLine: true } : { maxIdealLaneOffset: 1.8 },
+              customPts || exactStd ? { useExactLine: true } : undefined,
             );
             this.glbCircuitTracks[id] = activeTrack;
             this.rebuildGlbRacingLineMesh(id, activeTrack, world);

@@ -395,7 +395,12 @@ export class RaceTrack {
 
     // Compute optimal outside-apex-outside racing line (exact centerline when useExactLine is set)
     const useExactLine = Boolean(options?.useExactLine);
-    const maxIdealOffset = Math.min(options?.maxIdealLaneOffset ?? 4.8, this.trackHalfWidth * 0.45);
+    const defaultMaxOffset = Math.max(0, Math.min(this.trackHalfWidth * 0.52, this.trackHalfWidth - 2.6));
+    const maxIdealOffset = Math.min(
+      options?.maxIdealLaneOffset ?? defaultMaxOffset,
+      this.trackHalfWidth * 0.58,
+      Math.max(0, this.trackHalfWidth - 2.2),
+    );
     const rlHalfWin = curvHalfWin;
     if (useExactLine) {
       for (let i = 0; i < sampleCount; i++) {
@@ -415,33 +420,51 @@ export class RaceTrack {
         samples[i].racingLineAbsCurvature = absAcc / sW;
       }
     } else {
-      // Biharmonic minimum-curvature racing-line solver:
-      // Minimizes sum |kappa(s)|^2 inside [-maxIdealOffset, +maxIdealOffset], producing a true
-      // outside-apex-outside arc that strictly widens corner radii and straight-lines S-chicanes.
+      // Multi-scale Nesterov-accelerated biharmonic minimum-curvature racing-line solver:
+      // Minimizes sum |kappa(s)|^2 inside [-maxIdealOffset, +maxIdealOffset]. Coarse-to-fine strides
+      // converge wide multi-corner complexes (esses, chicanes, hairpins) to a true curb-to-curb
+      // outside-apex-outside arc in <2ms while fine h=1 passes keep the path C2-smooth.
       const off = new Float64Array(sampleCount);
-      const nextOff = new Float64Array(sampleCount);
+      const vel = new Float64Array(sampleCount);
+      const lookOff = new Float64Array(sampleCount);
       const px = new Float64Array(sampleCount);
       const pz = new Float64Array(sampleCount);
-      const iters = isGlbCircuit ? 120 : 90;
-      for (let iter = 0; iter < iters; iter++) {
-        for (let i = 0; i < sampleCount; i++) {
-          const s = samples[i];
-          px[i] = s.x + s.rx * off[i];
-          pz[i] = s.z + s.rz * off[i];
+
+      const runBiharmonicStage = (stride: number, iters: number, step: number, beta: number) => {
+        vel.fill(0);
+        for (let iter = 0; iter < iters; iter++) {
+          for (let i = 0; i < sampleCount; i++) {
+            const o = Math.max(-maxIdealOffset, Math.min(maxIdealOffset, off[i] + beta * vel[i]));
+            lookOff[i] = o;
+            const s = samples[i];
+            px[i] = s.x + s.rx * o;
+            pz[i] = s.z + s.rz * o;
+          }
+          for (let i = 0; i < sampleCount; i++) {
+            const im2 = (i - 2 * stride + sampleCount * 4) % sampleCount;
+            const im1 = (i - stride + sampleCount * 4) % sampleCount;
+            const ip1 = (i + stride) % sampleCount;
+            const ip2 = (i + 2 * stride) % sampleCount;
+            const gx = -(px[im2] - 4 * px[im1] + 6 * px[i] - 4 * px[ip1] + px[ip2]);
+            const gz = -(pz[im2] - 4 * pz[im1] + 6 * pz[i] - 4 * pz[ip1] + pz[ip2]);
+            const s = samples[i];
+            const grad = (gx * s.rx + gz * s.rz) * step;
+            // Subtle centering regularization only on dead-straight sections to avoid arbitrary drift
+            const straightReg = Math.abs(smoothCurv[i]) < 0.0012 ? -0.0004 * lookOff[i] : 0;
+            const rawNext = lookOff[i] + grad + straightReg;
+            const clamped = Math.max(-maxIdealOffset, Math.min(maxIdealOffset, rawNext));
+            vel[i] = clamped === rawNext ? clamped - off[i] : 0;
+            off[i] = clamped;
+          }
         }
-        for (let i = 0; i < sampleCount; i++) {
-          const im2 = (i - 2 + sampleCount) % sampleCount;
-          const im1 = (i - 1 + sampleCount) % sampleCount;
-          const ip1 = (i + 1) % sampleCount;
-          const ip2 = (i + 2) % sampleCount;
-          const gx = -(px[im2] - 4 * px[im1] + 6 * px[i] - 4 * px[ip1] + px[ip2]);
-          const gz = -(pz[im2] - 4 * pz[im1] + 6 * pz[i] - 4 * pz[ip1] + pz[ip2]);
-          const s = samples[i];
-          const delta = (gx * s.rx + gz * s.rz) * 0.055;
-          nextOff[i] = Math.max(-maxIdealOffset, Math.min(maxIdealOffset, off[i] + delta));
-        }
-        off.set(nextOff);
+      };
+
+      if (sampleCount >= 240) {
+        runBiharmonicStage(3, isGlbCircuit ? 90 : 60, 0.048, 0.78);
+        runBiharmonicStage(2, isGlbCircuit ? 90 : 60, 0.048, 0.78);
       }
+      runBiharmonicStage(1, isGlbCircuit ? 260 : 180, 0.048, 0.80);
+
       for (let i = 0; i < sampleCount; i++) {
         samples[i].idealLaneOffset = off[i];
       }
@@ -777,7 +800,10 @@ export function createGlbCircuitTrack(
     anchorStart,
     meta.trackHalfWidth,
     meta.barrierHalfWidth,
-    options ?? (meta.useExactLine ? { useExactLine: true } : { maxIdealLaneOffset: 1.8 }),
+    options ??
+      (meta.useExactLine
+        ? { useExactLine: true }
+        : { maxIdealLaneOffset: Math.min(2.8, meta.trackHalfWidth * 0.32) }),
   );
 }
 
