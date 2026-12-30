@@ -37,6 +37,7 @@ import { TIME_OF_DAY_PRESETS } from '../scene/skyShader';
 import {
   CAR_COLLISION_BOX,
   HANDLING_CONFIG,
+  AI_DIFFICULTY_CONFIG,
   WALL_RAYCAST_HEIGHT_M,
   computeMaxSteerAngle,
   createVehicleState,
@@ -54,6 +55,20 @@ import {
 } from './vehiclePhysics';
 import { createRaceSession, updateRaceSession, formatLapTime } from './raceState';
 import { LapGhostRecorder, sampleGhostPose } from './ghostRecorder';
+import {
+  AiReferenceLapRecorder,
+  DEFAULT_AI_REF_LAP_SAMPLES,
+  deleteAiReferenceLap,
+  exportAiReferenceLapToJson,
+  importAiReferenceLapFromJson,
+  loadAiReferenceLap,
+  loadBestAiReferenceLapForTrack,
+  resampleReferenceLap,
+  sampleAiReferenceLap,
+  saveAiReferenceLapIfFaster,
+  type AiRefStorageLike,
+  type AiReferenceLapRawSample,
+} from './aiReferenceLap';
 import { CAR_CONFIGS, PLAYER_PAINTS } from '../scene/carModels';
 import { LANGUAGES, TRANSLATIONS } from './i18n';
 
@@ -2900,4 +2915,347 @@ test('Racing AI: precomputed two-pass speed profile is deterministic, cached, cy
     const sWrap = sampleAiSpeedProfile(pFer, 0.999);
     assert.ok(Number.isFinite(sWrap.vProfile) && sWrap.vProfile <= sWrap.vBackward + 1e-3);
   }
+});
+
+function createMemoryStorage(): AiRefStorageLike {
+  const map = new Map<string, string>();
+  return {
+    get length() {
+      return map.size;
+    },
+    key(index: number) {
+      return Array.from(map.keys())[index] ?? null;
+    },
+    getItem(key: string) {
+      return map.has(key) ? map.get(key)! : null;
+    },
+    setItem(key: string, value: string) {
+      map.set(key, value);
+    },
+    removeItem(key: string) {
+      map.delete(key);
+    },
+  };
+}
+
+test('Drive-to-Train: AiReferenceLapRecorder records clean laps, rejects off-track/reset, keeps fastest per track+spec, and JSON round-trips', () => {
+  const storage = createMemoryStorage();
+  const rec = new AiReferenceLapRecorder();
+
+  // 1. Clean full lap recording -> resampled to 512 samples
+  for (let i = 0; i < 600; i++) {
+    const t = i / 600;
+    rec.recordSample({
+      t,
+      lateralOffset: Math.sin(t * Math.PI * 4) * 2.2,
+      speedMs: 32 + 12 * Math.cos(t * Math.PI * 2),
+      brake: t > 0.45 && t < 0.55 ? 0.75 : 0,
+      throttle: t > 0.45 && t < 0.55 ? 0 : 0.95,
+    });
+  }
+  assert.equal(rec.isCurrentLapClean(), true);
+  const lap1 = rec.commitLap({
+    trackId: 'hungaroring',
+    carSpecId: 'ferrari-296-gt3',
+    lapTimeSec: 96.42,
+  });
+  assert.ok(lap1, 'Expected clean full lap to commit');
+  assert.equal(lap1.sampleCount, DEFAULT_AI_REF_LAP_SAMPLES);
+  assert.equal(lap1.lateralOffset.length, DEFAULT_AI_REF_LAP_SAMPLES);
+  assert.equal(lap1.speedMs.length, DEFAULT_AI_REF_LAP_SAMPLES);
+  assert.equal(lap1.brake.length, DEFAULT_AI_REF_LAP_SAMPLES);
+  assert.equal(lap1.throttle.length, DEFAULT_AI_REF_LAP_SAMPLES);
+
+  // Save fastest clean lap per (track, carSpec)
+  const firstSave = saveAiReferenceLapIfFaster(lap1, storage);
+  assert.equal(firstSave.saved, true);
+  assert.equal(firstSave.previousBestSec, null);
+
+  // Slower lap for same (track, spec) must NOT overwrite faster lap
+  const slowerLap = resampleReferenceLap(
+    Array.from({ length: 120 }, (_, i) => ({
+      t: i / 120,
+      lateralOffset: 0.5,
+      speedMs: 28,
+      brake: 0,
+      throttle: 0.8,
+    })),
+    { trackId: 'hungaroring', carSpecId: 'ferrari-296-gt3', lapTimeSec: 101.2 },
+  )!;
+  const slowerSave = saveAiReferenceLapIfFaster(slowerLap, storage);
+  assert.equal(slowerSave.saved, false);
+  assert.equal(loadAiReferenceLap('hungaroring', 'ferrari-296-gt3', storage)?.lapTimeSec, 96.42);
+
+  // Faster lap for same (track, spec) replaces it
+  const fasterLap = resampleReferenceLap(
+    Array.from({ length: 120 }, (_, i) => ({
+      t: i / 120,
+      lateralOffset: -0.8,
+      speedMs: 36,
+      brake: 0.1,
+      throttle: 0.9,
+    })),
+    { trackId: 'hungaroring', carSpecId: 'ferrari-296-gt3', lapTimeSec: 94.15 },
+  )!;
+  const fasterSave = saveAiReferenceLapIfFaster(fasterLap, storage);
+  assert.equal(fasterSave.saved, true);
+  assert.equal(fasterSave.previousBestSec, 96.42);
+  assert.equal(loadAiReferenceLap('hungaroring', 'ferrari-296-gt3', storage)?.lapTimeSec, 94.15);
+
+  // Fallback by track when another car spec has no exact match
+  const bestForOtherCar = loadBestAiReferenceLapForTrack('hungaroring', 'toyota-supra-gt300', storage);
+  assert.ok(bestForOtherCar, 'Expected fallback to fastest track reference lap');
+  assert.equal(bestForOtherCar.lapTimeSec, 94.15);
+
+  // 2. Off-track excursion invalidates the lap
+  for (let i = 0; i < 200; i++) {
+    rec.recordSample({
+      t: i / 200,
+      lateralOffset: 1.0,
+      speedMs: 35,
+      brake: 0,
+      throttle: 1,
+      offTrack: i === 80,
+    });
+  }
+  assert.equal(rec.isCurrentLapClean(), false);
+  assert.equal(
+    rec.commitLap({ trackId: 'hungaroring', carSpecId: 'ferrari-296-gt3', lapTimeSec: 90.0 }),
+    null,
+    'Off-track lap must never commit',
+  );
+
+  // 3. Car reset invalidates the lap
+  for (let i = 0; i < 200; i++) {
+    if (i === 50) rec.invalidateLap();
+    rec.recordSample({ t: i / 200, lateralOffset: 0, speedMs: 35, brake: 0, throttle: 1 });
+  }
+  assert.equal(
+    rec.commitLap({ trackId: 'hungaroring', carSpecId: 'ferrari-296-gt3', lapTimeSec: 89.0 }),
+    null,
+    'Reset lap must never commit',
+  );
+
+  // 4. JSON Export / Import round-trip + invalid JSON rejection
+  const exported = exportAiReferenceLapToJson(fasterLap);
+  const imported = importAiReferenceLapFromJson(exported);
+  assert.ok(imported, 'Expected exported JSON to import cleanly');
+  assert.equal(imported.trackId, fasterLap.trackId);
+  assert.equal(imported.carSpecId, fasterLap.carSpecId);
+  assert.equal(imported.sampleCount, fasterLap.sampleCount);
+  assert.ok(Math.abs(sampleAiReferenceLap(imported, 0.25).lateralOffset - (-0.8)) < 0.02);
+  assert.equal(importAiReferenceLapFromJson('{"version":999}'), null);
+  assert.equal(importAiReferenceLapFromJson('not json'), null);
+
+  // Delete cleans up storage
+  assert.equal(deleteAiReferenceLap('hungaroring', undefined, storage), 1);
+  assert.equal(loadBestAiReferenceLapForTrack('hungaroring', 'ferrari-296-gt3', storage), null);
+});
+
+test('Drive-to-Train: resampling smooths high-frequency zigzag steering jitter while preserving macro racing line', () => {
+  const nRaw = 512;
+  const raw: AiReferenceLapRawSample[] = [];
+  let rawMaxStep = 0;
+  let prevRawLat = 0;
+  for (let i = 0; i < nRaw; i++) {
+    const t = i / nRaw;
+    const macro = Math.sin(t * Math.PI * 2) * 2.5;
+    const zigzag = (i % 2 === 0 ? 1 : -1) * 1.4;
+    const lat = macro + zigzag;
+    if (i > 0) rawMaxStep = Math.max(rawMaxStep, Math.abs(lat - prevRawLat));
+    prevRawLat = lat;
+    raw.push({ t, lateralOffset: lat, speedMs: 38, brake: 0, throttle: 0.9 });
+  }
+
+  const smoothed = resampleReferenceLap(
+    raw,
+    { trackId: 'alpine-gp', carSpecId: 'ferrari-296-gt3', lapTimeSec: 78.5 },
+    { sampleCount: 512, lateralSmoothingPasses: 4 },
+  )!;
+
+  let smoothMaxStep = 0;
+  let macroErrorSum = 0;
+  for (let i = 0; i < smoothed.sampleCount; i++) {
+    const next = (i + 1) % smoothed.sampleCount;
+    smoothMaxStep = Math.max(smoothMaxStep, Math.abs(smoothed.lateralOffset[next] - smoothed.lateralOffset[i]));
+    const expectedMacro = Math.sin((i / smoothed.sampleCount) * Math.PI * 2) * 2.5;
+    macroErrorSum += Math.abs(smoothed.lateralOffset[i] - expectedMacro);
+  }
+  const meanMacroErr = macroErrorSum / smoothed.sampleCount;
+
+  assert.ok(
+    smoothMaxStep < rawMaxStep * 0.15,
+    `Expected smoothing to crush zigzag jumps (raw=${rawMaxStep.toFixed(2)}, smoothed=${smoothMaxStep.toFixed(2)})`,
+  );
+  assert.ok(
+    meanMacroErr < 0.25,
+    `Expected macro racing line to be preserved (mean error=${meanMacroErr.toFixed(3)} m)`,
+  );
+});
+
+test('Drive-to-Train: computeAiControls tracks reference line, scales Easy/Medium/Pro pace, enforces two-pass physics ceiling, and falls back cleanly', () => {
+  const track = new RaceTrack(360, 'alpine-gp');
+  const spec = CAR_SPECS.find((c) => c.id === 'ferrari-296-gt3')!;
+  const neutralProfile: AiDriverProfile = {
+    name: 'Test Driver',
+    personality: 'smooth',
+    paceFactor: 1.0,
+    preferredLane: 0,
+    aggression: 0.75,
+    imperfectionAmp: 0,
+    seed: 0,
+  };
+
+  // Difficulty scaling hierarchy sanity
+  assert.ok(AI_DIFFICULTY_CONFIG.easy.referenceLapSpeedScale < AI_DIFFICULTY_CONFIG.medium.referenceLapSpeedScale);
+  assert.ok(AI_DIFFICULTY_CONFIG.medium.referenceLapSpeedScale < 1.0);
+  assert.ok(AI_DIFFICULTY_CONFIG.pro.referenceLapSpeedScale > 1.0);
+
+  const makeCarAt = (id: string, t: number, speedMs: number, lat = 0) => {
+    const s = track.sampleAt(t);
+    const heading = Math.atan2(s.tx, s.tz);
+    const c = createVehicleState(
+      id,
+      spec,
+      s.x + s.rx * lat,
+      s.y,
+      s.z + s.rz * lat,
+      heading,
+      false,
+    );
+    c.trackT = t;
+    c.lateralOffset = lat;
+    c.vx = s.tx * speedMs;
+    c.vz = s.tz * speedMs;
+    c.speedMs = speedMs;
+    c.speedKmh = speedMs * 3.6;
+    return c;
+  };
+
+  // 1. Fallback: without referenceLap (undefined vs null), controls are identical to standard two-pass profile
+  const baseCarA = makeCarAt('ai-a', 0.05, 30, 0);
+  const baseCarB = makeCarAt('ai-b', 0.05, 30, 0);
+  const ctrlNoOpt = computeAiControls(baseCarA, neutralProfile, track, [baseCarA], {
+    dt: 1 / 60,
+    difficulty: 'medium',
+  });
+  const ctrlNullRef = computeAiControls(baseCarB, neutralProfile, track, [baseCarB], {
+    dt: 1 / 60,
+    difficulty: 'medium',
+    referenceLap: null,
+  });
+  assert.deepEqual(ctrlNullRef, ctrlNoOpt, 'Null referenceLap must fall back identically to two-pass profile');
+
+  // 2. Moderate recorded reference lap (34 m/s, shifted +2.4m right):
+  //    - AI follows the recorded lateralOffset
+  //    - Easy (~0.92x -> 31.3 m/s) brakes when at 34 m/s, Medium (~0.98x -> 33.3 m/s) holds/trims, Pro (~1.03x -> 35.0 m/s) accelerates!
+  const moderateRef = resampleReferenceLap(
+    Array.from({ length: 256 }, (_, i) => ({
+      t: i / 256,
+      lateralOffset: 2.4,
+      speedMs: 34.0,
+      brake: 0,
+      throttle: 0.75,
+    })),
+    { trackId: 'alpine-gp', carSpecId: spec.id, lapTimeSec: 95.0 },
+  )!;
+
+  // Find a straight segment where the two-pass physics ceiling is well above 34 * 1.03 = 35.02 m/s
+  const physProf = getAiSpeedProfile(track, spec);
+  let straightT = 0.0;
+  for (let i = 0; i < physProf.sampleCount; i++) {
+    const t = i / physProf.sampleCount;
+    const s = track.sampleAt(t);
+    if (physProf.vBackward[i] > 55 && Math.abs(s.curvature) < 0.002) {
+      straightT = t;
+      break;
+    }
+  }
+
+  const cEasy = makeCarAt('ai-easy', straightT, 34.0, 0);
+  const cMed = makeCarAt('ai-med', straightT, 34.0, 0);
+  const cPro = makeCarAt('ai-pro', straightT, 34.0, 0);
+  const outEasy = computeAiControls(cEasy, neutralProfile, track, [cEasy], {
+    dt: 1 / 60,
+    difficulty: 'easy',
+    referenceLap: moderateRef,
+  });
+  const outMed = computeAiControls(cMed, neutralProfile, track, [cMed], {
+    dt: 1 / 60,
+    difficulty: 'medium',
+    referenceLap: moderateRef,
+  });
+  const outPro = computeAiControls(cPro, neutralProfile, track, [cPro], {
+    dt: 1 / 60,
+    difficulty: 'pro',
+    referenceLap: moderateRef,
+  });
+
+  // Recorded lateralOffset is +2.4m: single 1/60s step moves smoothly positively (rate-limited ~0.079m/step)
+  assert.ok(cPro.aiLaneOffset > 0.05, `Expected AI lane to start tracking +2.4m reference offset, got ${cPro.aiLaneOffset.toFixed(3)}`);
+  // Pace scaling at 34 m/s: Easy brakes (target ~31.3), Pro accelerates (target ~35.0), Medium in between
+  assert.ok(outEasy.brake > 0.2 && outEasy.throttle === 0, `Easy should slow below ref speed (brake=${outEasy.brake.toFixed(2)})`);
+  assert.ok(outPro.throttle > 0.5 && outPro.brake === 0, `Pro should accelerate above ref speed (throttle=${outPro.throttle.toFixed(2)})`);
+  assert.ok(outMed.throttle <= outPro.throttle && outMed.brake <= outEasy.brake);
+
+  // Over ~0.5s of rate-limited updates, AI lane converges smoothly toward +2.4m without overshoot
+  for (let step = 0; step < 30; step++) {
+    computeAiControls(cPro, neutralProfile, track, [cPro], {
+      dt: 1 / 60,
+      difficulty: 'pro',
+      referenceLap: moderateRef,
+    });
+  }
+  assert.ok(
+    cPro.aiLaneOffset > 1.8 && cPro.aiLaneOffset <= 2.45,
+    `Expected AI lane to converge smoothly toward +2.4m without overshoot, got ${cPro.aiLaneOffset.toFixed(3)}`,
+  );
+
+  // 3. Two-pass physics ceiling cap:
+  //    Even if an impossible 95 m/s reference lap is supplied at the tightest corner,
+  //    Pro AI (1.03x) MUST still be capped by the real two-pass physics limit and brake!
+  let tightestT = 0;
+  let minVBack = Infinity;
+  for (let i = 0; i < physProf.sampleCount; i++) {
+    if (physProf.vBackward[i] < minVBack) {
+      minVBack = physProf.vBackward[i];
+      tightestT = i / physProf.sampleCount;
+    }
+  }
+  const unrealisticRef = resampleReferenceLap(
+    Array.from({ length: 256 }, (_, i) => ({
+      t: i / 256,
+      lateralOffset: 0,
+      speedMs: 95.0,
+      brake: 0,
+      throttle: 1.0,
+    })),
+    { trackId: 'alpine-gp', carSpecId: spec.id, lapTimeSec: 40.0 },
+  )!;
+
+  const overspeedCar = makeCarAt('ai-cap', tightestT, minVBack + 14.0, 0);
+  const cappedCtrl = computeAiControls(overspeedCar, neutralProfile, track, [overspeedCar], {
+    dt: 1 / 60,
+    difficulty: 'pro',
+    referenceLap: unrealisticRef,
+  });
+  assert.ok(
+    cappedCtrl.brake > 0.7 && cappedCtrl.throttle === 0,
+    `Expected two-pass physics ceiling to force braking at tightest corner (v=${(minVBack + 14).toFixed(1)}, limit=${minVBack.toFixed(1)}, brake=${cappedCtrl.brake.toFixed(2)})`,
+  );
+
+  // 4. Overtaking / collision avoidance remains intact when reference lap is active
+  const chaser = makeCarAt('ai-chaser', straightT, 34.0, 2.4);
+  chaser.aiLaneOffset = 2.4;
+  const blockerT = (straightT + 10 / track.totalLength) % 1;
+  const blocker = makeCarAt('slow-blocker', blockerT, 12.0, 2.4);
+  const evadeCtrl = computeAiControls(chaser, neutralProfile, track, [chaser, blocker], {
+    dt: 1 / 60,
+    difficulty: 'pro',
+    referenceLap: moderateRef,
+  });
+  assert.ok(
+    evadeCtrl.brake > 0.3 || Math.abs(chaser.aiLaneOffset - 2.4) > 0.05,
+    `Expected AI with reference lap to evade or brake for blocker directly ahead (brake=${evadeCtrl.brake.toFixed(2)}, lane=${chaser.aiLaneOffset.toFixed(2)})`,
+  );
 });

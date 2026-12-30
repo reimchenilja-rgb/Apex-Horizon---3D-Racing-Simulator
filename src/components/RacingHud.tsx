@@ -17,6 +17,7 @@ import {
 } from 'lucide-react';
 import { RaceTrack } from '../sim/track';
 import { AI_DIFFICULTY_CONFIG, AiDifficulty, DrivingAssists } from '../sim/vehiclePhysics';
+import { AiReferenceLapSummary } from '../sim/aiReferenceLap';
 import { formatLapTime, RaceMode } from '../sim/raceState';
 import { CameraMode, LineRecordUiState, LiveTelemetryFrame, PerformanceMode, StartLightState } from '../scene/RacingEngine';
 import { TIME_OF_DAY_PRESETS, TimeOfDayMode } from '../scene/skyShader';
@@ -46,6 +47,9 @@ interface RacingHudProps {
   lineRecordState?: LineRecordUiState;
   onResetCustomLine?: () => void;
   onDismissSavedLine?: () => void;
+  aiReferenceLap?: AiReferenceLapSummary | null;
+  onExportAiReferenceLap?: () => void;
+  onDeleteAiReferenceLap?: () => void;
   assists: DrivingAssists;
   onCycleCamera: () => void;
   onLookBack: (active: boolean) => void;
@@ -100,6 +104,9 @@ export const RacingHud = React.forwardRef<HudRefHandle, RacingHudProps>(
       lineRecordState,
       onResetCustomLine,
       onDismissSavedLine,
+      aiReferenceLap,
+      onExportAiReferenceLap,
+      onDeleteAiReferenceLap,
       assists,
       onCycleCamera,
       onLookBack,
@@ -723,6 +730,53 @@ export const RacingHud = React.forwardRef<HudRefHandle, RacingHudProps>(
                 <span>GHOST AKTIV</span>
               </div>
             ) : null}
+
+            {/* Minimal Drive-to-Train AI Reference Lap status badge */}
+            {aiReferenceLap && (
+              <div
+                data-testid="hud-ai-ref-badge"
+                className="pointer-events-auto flex items-center justify-between gap-2 pt-2 mt-1.5 border-t border-white/10 text-[9.5px] font-mono-tech"
+              >
+                <div className="flex items-center gap-1.5 min-w-0 text-emerald-300">
+                  <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 shrink-0" />
+                  <span className="uppercase tracking-wider font-bold">KI-REF</span>
+                  <span className="tabular-nums text-white/80 font-semibold">
+                    {formatLapTime(aiReferenceLap.lapTimeSec)}
+                  </span>
+                </div>
+                <div className="flex items-center gap-1 shrink-0">
+                  {onExportAiReferenceLap && (
+                    <button
+                      type="button"
+                      tabIndex={-1}
+                      title="KI-Referenzrunde als JSON exportieren"
+                      onClick={(e) => {
+                        e.currentTarget.blur();
+                        onExportAiReferenceLap();
+                      }}
+                      className="px-1.5 py-0.5 rounded bg-emerald-500/15 border border-emerald-400/40 text-emerald-300 hover:bg-emerald-500/30 uppercase tracking-wider font-semibold text-[8.5px] transition-colors cursor-pointer"
+                    >
+                      JSON
+                    </button>
+                  )}
+                  {onDeleteAiReferenceLap && (
+                    <button
+                      type="button"
+                      tabIndex={-1}
+                      aria-label="KI-Referenzrunde löschen"
+                      title="KI-Referenzrunde löschen"
+                      onClick={(e) => {
+                        e.currentTarget.blur();
+                        onDeleteAiReferenceLap();
+                      }}
+                      className="px-1.5 py-0.5 rounded bg-white/[0.06] border border-white/15 text-white/60 hover:text-rose-300 hover:border-rose-400/50 text-[9.5px] leading-none transition-colors cursor-pointer"
+                    >
+                      ×
+                    </button>
+                  )}
+                </div>
+              </div>
+            )}
           </div>
         </div>
 

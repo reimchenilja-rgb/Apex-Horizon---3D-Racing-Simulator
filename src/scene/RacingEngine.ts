@@ -89,6 +89,18 @@ import {
   sampleGhostPose,
   saveGhostRecording,
 } from '../sim/ghostRecorder';
+import {
+  AiReferenceLap,
+  AiReferenceLapRecorder,
+  AiReferenceLapSummary,
+  deleteAiReferenceLap,
+  exportAiReferenceLapToJson,
+  importAiReferenceLapFromJson,
+  loadBestAiReferenceLapForTrack,
+  saveAiReferenceLap,
+  saveAiReferenceLapIfFaster,
+  summarizeAiReferenceLap,
+} from '../sim/aiReferenceLap';
 import { buildGhostCarMesh, GhostCarMesh } from './ghostMesh';
 import { createRacingLine, RacingLineBundle } from './racingLineMesh';
 import {
@@ -193,6 +205,7 @@ export interface EngineCallbacks {
   onStartLightsChange?: (state: StartLightState) => void;
   onPreloadProgress?: (progress: PreloadProgress) => void;
   onLineRecordStateChange?: (state: LineRecordUiState) => void;
+  onAiReferenceLapChange?: (summary: AiReferenceLapSummary | null) => void;
 }
 
 interface VehicleRenderPose {
@@ -412,6 +425,9 @@ export class RacingEngine {
   private readonly ghostMesh: GhostCarMesh;
   private readonly ghostRecorder = new LapGhostRecorder();
   private ghostRecording: GhostRecording | null = null;
+  private readonly aiRefLapRecorder = new AiReferenceLapRecorder();
+  private activeAiRefLap: AiReferenceLap | null = null;
+  private readonly aiRefLapBySpec = new Map<string, AiReferenceLap | null>();
   private readonly effects: RacingEffectsPool;
   private readonly audio: RacingAudioEngine;
 
@@ -2021,6 +2037,8 @@ export class RacingEngine {
 
     this.session = createRaceSession(this.raceMode, entries, totalCars > 1 ? 3 : 99);
     this.ghostRecorder.reset();
+    this.aiRefLapRecorder.reset();
+    this.refreshActiveAiReferenceLaps();
     this.ghostMesh.setVisible(false);
     this.activeTvCamIdx = 0;
     this.tvCamCutLock = 0;
@@ -2430,6 +2448,43 @@ export class RacingEngine {
     }
   }
 
+  private refreshActiveAiReferenceLaps(): void {
+    const trackKey = this.getBestLapTrackKey();
+    this.aiRefLapBySpec.clear();
+    this.activeAiRefLap = loadBestAiReferenceLapForTrack(trackKey, this.selectedCarId);
+    this.callbacks.onAiReferenceLapChange?.(summarizeAiReferenceLap(this.activeAiRefLap));
+  }
+
+  private getAiReferenceLapForCar(carSpecId: string): AiReferenceLap | null {
+    if (this.aiRefLapBySpec.has(carSpecId)) {
+      return this.aiRefLapBySpec.get(carSpecId) ?? null;
+    }
+    const lap = loadBestAiReferenceLapForTrack(this.getBestLapTrackKey(), carSpecId);
+    this.aiRefLapBySpec.set(carSpecId, lap);
+    return lap;
+  }
+
+  getAiReferenceLapSummary(): AiReferenceLapSummary | null {
+    return summarizeAiReferenceLap(this.activeAiRefLap);
+  }
+
+  exportAiReferenceLapJson(): string | null {
+    return this.activeAiRefLap ? exportAiReferenceLapToJson(this.activeAiRefLap) : null;
+  }
+
+  importAiReferenceLapJson(rawJson: string): AiReferenceLapSummary | null {
+    const parsed = importAiReferenceLapFromJson(rawJson);
+    if (!parsed) return null;
+    saveAiReferenceLap(parsed);
+    this.refreshActiveAiReferenceLaps();
+    return summarizeAiReferenceLap(parsed);
+  }
+
+  deleteActiveAiReferenceLap(): void {
+    deleteAiReferenceLap(this.getBestLapTrackKey());
+    this.refreshActiveAiReferenceLaps();
+  }
+
   setAiDifficulty(difficulty: AiDifficulty): void {
     this.aiDifficulty = difficulty;
   }
@@ -2485,6 +2540,7 @@ export class RacingEngine {
     const nextSpec = getCarSpecById(carId);
     this.playerPaintId = CAR_CONFIGS[nextSpec.modelKey].defaultPaintId;
     this.callbacks.onPlayerPaintChange?.(this.playerPaintId);
+    this.refreshActiveAiReferenceLaps();
     if (this.phase === 'title') {
       this.swapTitleShowroomCar(nextSpec);
       this.syncHeadlightBeamStyle();
@@ -2553,6 +2609,8 @@ export class RacingEngine {
     this.savedLineJson = null;
     this.savedLineCount = 0;
     this.storedBestLap = loadBestLapRecord(this.getBestLapTrackKey());
+    this.aiRefLapRecorder.reset();
+    this.refreshActiveAiReferenceLaps();
     this.emitLineRecordState();
     this.notifyTrackChange(this.getActiveTrack());
     if (this.phase === 'title') {
@@ -2676,6 +2734,7 @@ export class RacingEngine {
 
   resetCarToTrack(): void {
     if (this.phase !== 'playing') return;
+    this.aiRefLapRecorder.invalidateLap();
     const p = this.getPlayer();
     this.repairPlayerCar();
     const activeGlbCircuit = this.getActiveGlbCircuitWorld();
@@ -4194,6 +4253,27 @@ export class RacingEngine {
       for (const v of this.vehicles) {
         if (v.isPlayer && !isCoolDown) {
           stepVehicleSubstep(v, playerCtrl, activeTrack, this.assists, FIXED_DT, openWorldCollider);
+          // Drive-to-Train: record clean player telemetry once past the starting grid line
+          const waitingForStartLine =
+            playerProg !== undefined &&
+            playerProg.lap === 1 &&
+            playerProg.maxCheckpointPassed === 0 &&
+            v.trackT > 0.7;
+          if (this.phase === 'playing' && this.startCountdownRemaining <= 0 && !waitingForStartLine) {
+            const playerOffTrack =
+              v.surface === 'gravel' ||
+              v.surface === 'grass' ||
+              Math.abs(v.lateralOffset) > activeTrack.trackHalfWidth + 1.1;
+            this.aiRefLapRecorder.recordSample({
+              t: v.trackT,
+              lateralOffset: v.lateralOffset,
+              speedMs: v.speedMs,
+              brake: v.brakeApplied,
+              throttle: v.throttleApplied,
+              offTrack: playerOffTrack,
+              wrongWay: v.wrongWay,
+            });
+          }
           if (this.isRecordingLine && this.recordedLinePts.length > 0) {
             const last = this.recordedLinePts[this.recordedLinePts.length - 1];
             const dist = Math.hypot(v.x - last.x, v.z - last.z);
@@ -4219,6 +4299,7 @@ export class RacingEngine {
             difficulty: isCoolDown ? 'easy' : this.aiDifficulty,
             gapToPlayerMeters: isCoolDown ? 0 : gapToPlayerMeters,
             openWorld: openWorldCollider,
+            referenceLap: isCoolDown ? null : this.getAiReferenceLapForCar(v.spec.id),
           });
           stepVehicleSubstep(
             v,
@@ -4503,6 +4584,22 @@ export class RacingEngine {
       if (pRec?.bestLapTimeSec !== null && pRec?.bestLapTimeSec !== undefined) {
         this.storedBestLap = pRec.bestLapTimeSec;
         saveBestLapRecord(pRec.bestLapTimeSec, this.getBestLapTrackKey());
+      }
+    }
+
+    if (raceResult.lapCompletedByPlayer) {
+      const pRec = this.session.racers.find((r) => r.isPlayer);
+      const committedRef = this.aiRefLapRecorder.commitLap({
+        trackId: this.getBestLapTrackKey(),
+        carSpecId: player.spec.id,
+        lapTimeSec: pRec?.lastLapTimeSec ?? 0,
+        maxAbsLateralOffset: this.getActiveTrack().trackHalfWidth * 0.72,
+      });
+      if (committedRef) {
+        const { saved } = saveAiReferenceLapIfFaster(committedRef);
+        if (saved) {
+          this.refreshActiveAiReferenceLaps();
+        }
       }
     }
 

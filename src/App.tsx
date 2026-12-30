@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { CAR_SPECS } from './sim/carSpecs';
 import { AiDifficulty, DrivingAssists } from './sim/vehiclePhysics';
+import { AiReferenceLapSummary } from './sim/aiReferenceLap';
 import { DEFAULT_TRACK_ID, TrackId } from './sim/track';
 import {
   GamePhase,
@@ -100,6 +101,7 @@ export default function App() {
     savedCount: 0,
     notice: null,
   });
+  const [aiReferenceLap, setAiReferenceLap] = useState<AiReferenceLapSummary | null>(null);
   const raceModeRef = useRef<RaceMode>('hungaroring');
   useEffect(() => {
     raceModeRef.current = raceMode;
@@ -147,6 +149,7 @@ export default function App() {
         onStartLightsChange: (lights) => setStartLights(lights),
         onPreloadProgress: (progress) => setPreloadProgress(progress),
         onLineRecordStateChange: (st) => setLineRecordState(st),
+        onAiReferenceLapChange: (summary) => setAiReferenceLap(summary),
       },
       autostart,
     );
@@ -325,6 +328,25 @@ export default function App() {
     engineRef.current?.dismissSavedLinePanel();
   }, []);
 
+  const handleExportAiReferenceLap = useCallback(() => {
+    const engine = engineRef.current;
+    if (!engine) return;
+    const json = engine.exportAiReferenceLapJson();
+    const summary = engine.getAiReferenceLapSummary();
+    if (!json || !summary) return;
+    const blob = new Blob([json], { type: 'application/json' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `apex-ai-ref-${summary.trackId}-${summary.carSpecId}.json`;
+    a.click();
+    URL.revokeObjectURL(url);
+  }, []);
+
+  const handleDeleteAiReferenceLap = useCallback(() => {
+    engineRef.current?.deleteActiveAiReferenceLap();
+  }, []);
+
   const handleEnterPhotoMode = useCallback(() => {
     setPhotoDistance(6.0);
     setPhotoFov(42);
@@ -441,6 +463,9 @@ export default function App() {
           lineRecordState={lineRecordState}
           onResetCustomLine={handleResetCustomLine}
           onDismissSavedLine={handleDismissSavedLine}
+          aiReferenceLap={aiReferenceLap}
+          onExportAiReferenceLap={handleExportAiReferenceLap}
+          onDeleteAiReferenceLap={handleDeleteAiReferenceLap}
           assists={assists}
           onCycleCamera={handleCycleCamera}
           onLookBack={handleLookBack}

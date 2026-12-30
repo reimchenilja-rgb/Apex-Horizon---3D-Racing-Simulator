@@ -1,5 +1,11 @@
 import { CarSpec, evaluateTorqueCurve } from './carSpecs';
 import {
+  AiReferenceLap,
+  sampleAiRefBrake,
+  sampleAiRefLateralOffset,
+  sampleAiRefSpeedMs,
+} from './aiReferenceLap';
+import {
   RaceTrack,
   RUNOFF_HALF_WIDTH,
   SurfaceType,
@@ -278,6 +284,8 @@ export const AI_DIFFICULTY_CONFIG: Record<
     profileUtilization: number;
     /** Legacy alias kept equal to profileUtilization for callers/telemetry. */
     paceMult: number;
+    /** Speed multiplier applied to a recorded player reference lap (capped by the two-pass physics solver). */
+    referenceLapSpeedScale: number;
     /** Extra braking-point lead in meters (0 on Pro for exact physics braking point). */
     brakeLeadExtraM: number;
     lineNoiseScale: number;
@@ -288,6 +296,7 @@ export const AI_DIFFICULTY_CONFIG: Record<
     label: 'Leicht',
     profileUtilization: 0.85,
     paceMult: 0.84,
+    referenceLapSpeedScale: 0.92,
     brakeLeadExtraM: 8.5,
     lineNoiseScale: 1.45,
     overtakeLookaheadBonusM: -4,
@@ -296,6 +305,7 @@ export const AI_DIFFICULTY_CONFIG: Record<
     label: 'Mittel',
     profileUtilization: 0.925,
     paceMult: 0.92,
+    referenceLapSpeedScale: 0.98,
     brakeLeadExtraM: 4.0,
     lineNoiseScale: 1.0,
     overtakeLookaheadBonusM: 2,
@@ -304,6 +314,7 @@ export const AI_DIFFICULTY_CONFIG: Record<
     label: 'Profi',
     profileUtilization: 0.97,
     paceMult: 0.995,
+    referenceLapSpeedScale: 1.03,
     brakeLeadExtraM: 0.0,
     lineNoiseScale: 0.45,
     overtakeLookaheadBonusM: 8,
@@ -315,6 +326,10 @@ export interface AiControlOptions {
   difficulty?: AiDifficulty;
   gapToPlayerMeters?: number; // + ahead of player, - behind player
   openWorld?: OpenWorldCollider;
+  /** Optional recorded player reference lap ("Drive-to-Train") for the active track. */
+  referenceLap?: AiReferenceLap | null;
+  /** Optional override for the reference-lap speed multiplier (defaults to difficulty tier). */
+  referenceLapSpeedScale?: number;
 }
 
 export interface AiDriverProfile {
@@ -2497,6 +2512,15 @@ export function computeAiControls(
   const impAmp = profile.imperfectionAmp ?? 0.018;
   const brakeBiasM = profile.brakeBiasM ?? 0;
   const aggression = Math.max(0.2, Math.min(1.0, profile.aggression ?? 0.75));
+  const rawRefLap = options?.referenceLap ?? null;
+  const refLap =
+    rawRefLap &&
+    rawRefLap.sampleCount >= 32 &&
+    rawRefLap.lateralOffset.length === rawRefLap.sampleCount &&
+    rawRefLap.speedMs.length === rawRefLap.sampleCount &&
+    rawRefLap.brake.length === rawRefLap.sampleCount
+      ? rawRefLap
+      : null;
 
   const currSample = track.sampleAt(ai.trackT);
   const fx = Math.sin(ai.heading);
@@ -2653,11 +2677,29 @@ export function computeAiControls(
     profile.personality === 'apex' ? 1.04 : profile.personality === 'latebraker' ? 0.94 : 0.95;
   const prefWeight =
     profile.personality === 'latebraker' ? 1.0 : profile.personality === 'smooth' ? 0.92 : 0.86;
-  const baseLine =
-    targetSample.idealLaneOffset * idealMult +
-    profile.preferredLane * laneSpreadWeight * prefWeight +
-    styleCornerBias +
-    humanLineVar;
+  let baseLine: number;
+  if (refLap) {
+    // Smooth spatial blend along the recorded player line so steering never zigzags
+    const refLatLook = sampleAiRefLateralOffset(refLap, lookT);
+    const refLatAhead = sampleAiRefLateralOffset(
+      refLap,
+      (lookT + 8.0 / track.totalLength) % 1,
+    );
+    const refLatSmooth = Math.max(
+      -maxLaneOffset,
+      Math.min(maxLaneOffset, refLatLook * 0.72 + refLatAhead * 0.28),
+    );
+    baseLine =
+      refLatSmooth +
+      profile.preferredLane * laneSpreadWeight * 0.25 +
+      humanLineVar * 0.35;
+  } else {
+    baseLine =
+      targetSample.idealLaneOffset * idealMult +
+      profile.preferredLane * laneSpreadWeight * prefWeight +
+      styleCornerBias +
+      humanLineVar;
+  }
 
   let desiredLane = ai.lateralOffset * (1 - launchBlend) + baseLine * launchBlend;
 
@@ -3025,7 +3067,10 @@ export function computeAiControls(
 
   // When forced off the optimal racing line (e.g. overtaking/side-by-side outside), tighten speed
   // proportionally to sqrt(racingLineK / centerlineK) and smoothly add braking lead so the car never washes wide.
-  const offIdealDist = Math.abs(ai.lateralOffset - currSample.idealLaneOffset);
+  const nominalLaneCurr = refLap
+    ? Math.max(-maxLaneOffset, Math.min(maxLaneOffset, sampleAiRefLateralOffset(refLap, ai.trackT)))
+    : currSample.idealLaneOffset;
+  const offIdealDist = Math.abs(ai.lateralOffset - nominalLaneCurr);
   const offIdealBlend = Math.max(
     Math.max(0, Math.min(1, (offIdealDist - 1.9) / 2.6)),
     activePassManeuver || hasSideBySide ? 0.72 : 0,
@@ -3109,18 +3154,45 @@ export function computeAiControls(
 
   const safetyMult = surfaceSpeedMult * wideLineTrim * understeerTrim;
 
-  // Braking envelope target (exact physical ceiling for upcoming corner/apex, plus traffic cap)
-  let vBrakeTarget = vBackRaw * effUtil * safetyMult;
-  if (trafficSpeedCap < vBrakeTarget) {
-    vBrakeTarget = trafficSpeedCap;
+  // Braking & acceleration targets:
+  // If a recorded player reference lap is present, track its scaled speed curve (e.g. Easy 0.92 / Medium 0.98 / Pro 1.03)
+  // while strictly capping against the true two-pass physics envelope so AI never flies off-track.
+  let vBrakeTarget: number;
+  let vAccelTarget: number;
+  let refSpeedSlopeDrop = 0;
+  let refBrakeAhead = 0;
+  if (refLap) {
+    const refScale = Math.max(
+      0.5,
+      Math.min(1.25, options?.referenceLapSpeedScale ?? diffCfg.referenceLapSpeedScale),
+    );
+    const refSpeedCurr = sampleAiRefSpeedMs(refLap, ai.trackT);
+    const refSpeedAhead = sampleAiRefSpeedMs(refLap, tBrakeLook);
+    const refSpeedSlopeAhead = sampleAiRefSpeedMs(refLap, tSlopeLook);
+    refSpeedSlopeDrop = refSpeedCurr - refSpeedSlopeAhead;
+    refBrakeAhead = sampleAiRefBrake(refLap, tBrakeLook);
+    const refPaceMult = refScale * profile.paceFactor * offLineScale;
+    const physBrakeCeiling = vBackRaw * 0.985 * safetyMult;
+    const refBrakeDesired = Math.max(4.0, Math.min(refSpeedCurr, refSpeedAhead) * refPaceMult) * safetyMult;
+    const refAccelDesired = Math.max(4.0, refSpeedCurr * refPaceMult) * safetyMult;
+    vBrakeTarget = Math.min(refBrakeDesired, physBrakeCeiling);
+    vAccelTarget = Math.min(vBrakeTarget, refAccelDesired);
+  } else {
+    // Braking envelope target (exact physical ceiling for upcoming corner/apex, plus traffic cap)
+    vBrakeTarget = vBackRaw * effUtil * safetyMult;
+
+    // Acceleration target: Pro runs full throttle (including slipstream) right up to the exact braking envelope,
+    // while Medium/Easy smoothly follow their scaled forward-backward profile without phantom straight-line braking.
+    vAccelTarget =
+      diffCfg.profileUtilization >= 0.98
+        ? vBrakeTarget
+        : Math.min(vBrakeTarget, vProfRaw * effUtil * safetyMult);
   }
 
-  // Acceleration target: Pro runs full throttle (including slipstream) right up to the exact braking envelope,
-  // while Medium/Easy smoothly follow their scaled forward-backward profile without phantom straight-line braking.
-  let vAccelTarget =
-    diffCfg.profileUtilization >= 0.98
-      ? vBrakeTarget
-      : Math.min(vBrakeTarget, vProfRaw * effUtil * safetyMult);
+  const trafficCapped = trafficSpeedCap < vBrakeTarget;
+  if (trafficCapped) {
+    vBrakeTarget = trafficSpeedCap;
+  }
   if (trafficSpeedCap < vAccelTarget) {
     vAccelTarget = trafficSpeedCap;
   }
@@ -3130,8 +3202,10 @@ export function computeAiControls(
   let brake = 0;
   const brakeOverspeed = ai.speedMs - vBrakeTarget;
   const accelDeficit = vAccelTarget - ai.speedMs;
-  const inBrakingZone = vBackSlopeDrop > 0.65 && ai.speedMs > vBrakeTarget - 0.8;
-  const urgentSlowdown = inBrakingZone || trafficSpeedCap < vBackRaw * effUtil || washingWide || offTrack;
+  const inBrakingZone =
+    (vBackSlopeDrop > 0.65 || (refLap !== null && (refSpeedSlopeDrop > 0.65 || refBrakeAhead > 0.25))) &&
+    ai.speedMs > vBrakeTarget - 0.8;
+  const urgentSlowdown = inBrakingZone || trafficCapped || washingWide || offTrack;
   const brakeDeadband = urgentSlowdown ? 0.10 : 0.68;
 
   if (brakeOverspeed > brakeDeadband) {
