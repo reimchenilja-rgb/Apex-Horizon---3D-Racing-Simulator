@@ -2610,6 +2610,8 @@ test('Racing AI: smooth cornering/braking without excessive brake chatter and di
     const v = createVehicleState(`style-${profile.personality}`, CAR_SPECS[0], g.x, g.y, g.z, g.headingRad, false);
     let brakeFlips = 0;
     let prevBrk = false;
+    let prevT = v.trackT;
+    let laps = 0;
     const latTrace: number[] = [];
     for (let s = 0; s < 2400; s++) {
       const c = computeAiControls(v, profile, tr, [v], { dt: 1 / 60, difficulty: 'pro', gapToPlayerMeters: 0 });
@@ -2617,17 +2619,22 @@ test('Racing AI: smooth cornering/braking without excessive brake chatter and di
       if (brk !== prevBrk) brakeFlips++;
       prevBrk = brk;
       stepVehiclePhysics(v, c, tr, defaultAssists, 1 / 60);
+      let dtP = v.trackT - prevT;
+      if (dtP < -0.5) dtP += 1;
+      if (dtP > 0.5) dtP -= 1;
+      laps += dtP;
+      prevT = v.trackT;
       if (s % 40 === 0) latTrace.push(v.lateralOffset);
     }
-    return { brakeFlips, latTrace };
+    return { brakeFlips, flipsPerLap: brakeFlips / Math.max(0.5, laps), latTrace };
   };
 
   const apex = runStyle({ name: 'Apex', personality: 'apex', paceFactor: 1.0, preferredLane: -1.6, aggression: 0.8, brakeBiasM: -2.0, imperfectionAmp: 0.014, seed: 1.1 });
   const late = runStyle({ name: 'Late', personality: 'latebraker', paceFactor: 1.0, preferredLane: 1.7, aggression: 0.92, brakeBiasM: -5.0, imperfectionAmp: 0.022, seed: 2.7 });
   const smooth = runStyle({ name: 'Smooth', personality: 'smooth', paceFactor: 1.0, preferredLane: 0.1, aggression: 0.65, brakeBiasM: 2.5, imperfectionAmp: 0.012, seed: 4.3 });
 
-  assert.ok(apex.brakeFlips < 45, `Expected smooth braking without mid-corner chatter, got ${apex.brakeFlips} transitions`);
-  assert.ok(smooth.brakeFlips < 45, `Expected smooth driver minimal brake chatter, got ${smooth.brakeFlips} transitions`);
+  assert.ok(apex.flipsPerLap < 38, `Expected smooth braking without mid-corner chatter, got ${apex.flipsPerLap.toFixed(1)} flips/lap`);
+  assert.ok(smooth.flipsPerLap < 38, `Expected smooth driver minimal brake chatter, got ${smooth.flipsPerLap.toFixed(1)} flips/lap`);
 
   let meanAbsDiff = 0;
   for (let i = 0; i < apex.latTrace.length; i++) {
@@ -2715,4 +2722,99 @@ test('Racing AI: wall-scrape unhook and reverse recovery steers nose away from b
   assert.ok(recoveryCtrl !== null, 'Expected low-speed wall-scraping AI to trigger reverse unhook recovery');
   // At right wall (+lateralOffset) facing forward, positive steer while reversing pivots nose LEFT (toward track center)
   assert.ok(recoveryCtrl.steer > 0.5, `Expected reverse recovery steer > 0.5 to pivot nose away from right wall, got ${recoveryCtrl.steer}`);
+});
+
+test('Racing AI: realistic GT3 cornering pace, grip utilization, and clean track limits on Hungaroring & Spa', () => {
+  const circuits = [
+    { id: 'hungaroring' as const, anchor: { x: -222.0, z: 382.6 }, maxProLapSec: 118.0, minMedCornerKmh: 112.0 },
+    { id: 'spa' as const, anchor: { x: -91.82, z: -748.91 }, maxProLapSec: 149.0, minMedCornerKmh: 126.0 },
+  ];
+  const prof: AiDriverProfile = {
+    name: 'A. Weber',
+    personality: 'apex',
+    paceFactor: 1.0,
+    preferredLane: 0,
+    aggression: 0.8,
+    brakeBiasM: -2.0,
+    imperfectionAmp: 0.014,
+    seed: 1.1,
+  };
+
+  for (const c of circuits) {
+    const tr = createGlbCircuitTrack(c.id, GLB_CIRCUIT_CONTROL_POINTS[c.id], c.anchor);
+    const openMock = {
+      sampleGround: (x: number, z: number) => ({
+        surface: 'asphalt' as const,
+        groundY: tr.project(x, z, 0).groundY,
+        slopeX: 0,
+        slopeZ: 0,
+      }),
+      resolveCornerCollision: () => null,
+      getDistrictName: () => c.id.toUpperCase(),
+      enforceSplineBarrier: true,
+    };
+
+    const runLap = (difficulty: 'medium' | 'pro') => {
+      const g = tr.getGridTransform(0);
+      const v = createVehicleState(`corner-${c.id}-${difficulty}`, CAR_SPECS[0], g.x, g.y, g.z, g.headingRad, false);
+      v.trackT = g.t;
+      let prevT = v.trackT;
+      let prog = 0;
+      let lapSec = 999;
+      let maxAbsLat = 0;
+      let maxCornerG = 0;
+      let medSum = 0;
+      let medCount = 0;
+
+      for (let step = 0; step < 170 * 60; step++) {
+        const ctrl = computeAiControls(v, prof, tr, [v], { dt: 1 / 60, difficulty, openWorld: openMock });
+        stepVehiclePhysics(v, ctrl, tr, defaultAssists, 1 / 60, openMock);
+        let dtP = v.trackT - prevT;
+        if (dtP < -0.5) dtP += 1;
+        if (dtP > 0.5) dtP -= 1;
+        prog += dtP;
+        prevT = v.trackT;
+        if (step > 120) {
+          maxAbsLat = Math.max(maxAbsLat, Math.abs(v.lateralOffset));
+          const absK = Math.abs(tr.sampleAt(v.trackT).curvature);
+          if (absK > 0.004) {
+            maxCornerG = Math.max(maxCornerG, (v.speedMs * v.speedMs * absK) / 9.81);
+          }
+          if (absK >= 0.008 && absK < 0.015) {
+            medSum += v.speedKmh;
+            medCount++;
+          }
+        }
+        if (prog >= 1.0) {
+          lapSec = step / 60;
+          break;
+        }
+      }
+      return { lapSec, maxAbsLat, maxCornerG, medCornerKmh: medCount > 0 ? medSum / medCount : 0 };
+    };
+
+    const med = runLap('medium');
+    const pro = runLap('pro');
+
+    assert.ok(
+      pro.lapSec < c.maxProLapSec,
+      `${c.id} Pro AI lap too slow: ${pro.lapSec.toFixed(1)}s (expected < ${c.maxProLapSec}s)`,
+    );
+    assert.ok(
+      pro.medCornerKmh > c.minMedCornerKmh,
+      `${c.id} Pro AI medium-corner speed too low: ${pro.medCornerKmh.toFixed(1)} km/h (expected > ${c.minMedCornerKmh})`,
+    );
+    assert.ok(
+      pro.maxCornerG > 1.70,
+      `${c.id} Pro AI under-utilizes tire lateral grip: max ${pro.maxCornerG.toFixed(2)}G (expected > 1.70G)`,
+    );
+    assert.ok(
+      pro.maxAbsLat < 4.5,
+      `${c.id} Pro AI should stay cleanly inside corridor on solo lap (maxAbsLat=${pro.maxAbsLat.toFixed(2)}m)`,
+    );
+    assert.ok(
+      pro.lapSec < med.lapSec - 3.5,
+      `${c.id} Pro (${pro.lapSec.toFixed(1)}s) should clearly beat Medium (${med.lapSec.toFixed(1)}s)`,
+    );
+  }
 });
