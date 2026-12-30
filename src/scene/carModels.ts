@@ -49,11 +49,11 @@ export const PLAYER_PAINTS: readonly PlayerPaintPreset[] = [
     label: 'Rosso Corsa',
     swatch: '#c80e1c',
     paintHex: 0xc80e1c,
-    metalness: 0.24,
-    roughness: 0.18,
-    clearcoat: 1.0,
-    clearcoatRoughness: 0.05,
-    envMapIntensity: 1.12,
+    metalness: 0.20,
+    roughness: 0.24,
+    clearcoat: 0.82,
+    clearcoatRoughness: 0.115,
+    envMapIntensity: 0.82,
     lumRef: 168,
   },
   {
@@ -61,11 +61,11 @@ export const PLAYER_PAINTS: readonly PlayerPaintPreset[] = [
     label: 'Giallo Modena',
     swatch: '#eab308',
     paintHex: 0xebb40c,
-    metalness: 0.20,
-    roughness: 0.19,
-    clearcoat: 1.0,
-    clearcoatRoughness: 0.055,
-    envMapIntensity: 1.04,
+    metalness: 0.18,
+    roughness: 0.24,
+    clearcoat: 0.80,
+    clearcoatRoughness: 0.12,
+    envMapIntensity: 0.78,
     lumRef: 168,
   },
   {
@@ -73,11 +73,11 @@ export const PLAYER_PAINTS: readonly PlayerPaintPreset[] = [
     label: 'Arancio Borealis',
     swatch: '#f97316',
     paintHex: 0xf46812,
-    metalness: 0.28,
-    roughness: 0.17,
-    clearcoat: 1.0,
-    clearcoatRoughness: 0.05,
-    envMapIntensity: 1.10,
+    metalness: 0.24,
+    roughness: 0.23,
+    clearcoat: 0.82,
+    clearcoatRoughness: 0.11,
+    envMapIntensity: 0.82,
     lumRef: 168,
   },
   {
@@ -85,11 +85,11 @@ export const PLAYER_PAINTS: readonly PlayerPaintPreset[] = [
     label: 'Verde Mantis',
     swatch: '#65d41b',
     paintHex: 0x62cf18,
-    metalness: 0.26,
-    roughness: 0.17,
-    clearcoat: 1.0,
-    clearcoatRoughness: 0.05,
-    envMapIntensity: 1.10,
+    metalness: 0.24,
+    roughness: 0.23,
+    clearcoat: 0.82,
+    clearcoatRoughness: 0.11,
+    envMapIntensity: 0.82,
     lumRef: 168,
   },
   {
@@ -97,11 +97,11 @@ export const PLAYER_PAINTS: readonly PlayerPaintPreset[] = [
     label: 'Verde Scuro',
     swatch: '#0f5c3a',
     paintHex: 0x0f5c3a,
-    metalness: 0.30,
-    roughness: 0.17,
-    clearcoat: 1.0,
-    clearcoatRoughness: 0.048,
-    envMapIntensity: 1.14,
+    metalness: 0.28,
+    roughness: 0.22,
+    clearcoat: 0.84,
+    clearcoatRoughness: 0.105,
+    envMapIntensity: 0.86,
     lumRef: 166,
   },
   {
@@ -109,11 +109,11 @@ export const PLAYER_PAINTS: readonly PlayerPaintPreset[] = [
     label: 'Verde Ermes Teal',
     swatch: '#0d9488',
     paintHex: 0x0d9488,
-    metalness: 0.36,
-    roughness: 0.16,
-    clearcoat: 1.0,
-    clearcoatRoughness: 0.048,
-    envMapIntensity: 1.15,
+    metalness: 0.34,
+    roughness: 0.21,
+    clearcoat: 0.84,
+    clearcoatRoughness: 0.105,
+    envMapIntensity: 0.86,
     lumRef: 166,
   },
   {
@@ -121,11 +121,11 @@ export const PLAYER_PAINTS: readonly PlayerPaintPreset[] = [
     label: 'Azzurro California',
     swatch: '#0ea5e9',
     paintHex: 0x0ea5e9,
-    metalness: 0.32,
-    roughness: 0.16,
-    clearcoat: 1.0,
-    clearcoatRoughness: 0.05,
-    envMapIntensity: 1.12,
+    metalness: 0.30,
+    roughness: 0.21,
+    clearcoat: 0.84,
+    clearcoatRoughness: 0.105,
+    envMapIntensity: 0.84,
     lumRef: 166,
   },
   {
@@ -133,11 +133,11 @@ export const PLAYER_PAINTS: readonly PlayerPaintPreset[] = [
     label: 'Blu Corsa',
     swatch: '#1456c4',
     paintHex: 0x1556c6,
-    metalness: 0.34,
-    roughness: 0.17,
-    clearcoat: 1.0,
-    clearcoatRoughness: 0.048,
-    envMapIntensity: 1.15,
+    metalness: 0.32,
+    roughness: 0.22,
+    clearcoat: 0.84,
+    clearcoatRoughness: 0.105,
+    envMapIntensity: 0.86,
     lumRef: 166,
   },
   {
@@ -145,11 +145,11 @@ export const PLAYER_PAINTS: readonly PlayerPaintPreset[] = [
     label: 'Viola Parsifae',
     swatch: '#6d28d9',
     paintHex: 0x6b28d4,
-    metalness: 0.38,
-    roughness: 0.15,
-    clearcoat: 1.0,
-    clearcoatRoughness: 0.042,
-    envMapIntensity: 1.18,
+    metalness: 0.36,
+    roughness: 0.20,
+    clearcoat: 0.86,
+    clearcoatRoughness: 0.095,
+    envMapIntensity: 0.88,
     lumRef: 166,
   },
   {
@@ -157,11 +157,11 @@ export const PLAYER_PAINTS: readonly PlayerPaintPreset[] = [
     label: 'Rubystar Neo',
     swatch: '#be185d',
     paintHex: 0xbc185c,
-    metalness: 0.30,
-    roughness: 0.17,
-    clearcoat: 1.0,
-    clearcoatRoughness: 0.05,
-    envMapIntensity: 1.12,
+    metalness: 0.28,
+    roughness: 0.22,
+    clearcoat: 0.84,
+    clearcoatRoughness: 0.105,
+    envMapIntensity: 0.84,
     lumRef: 168,
   },
   {
@@ -169,11 +169,11 @@ export const PLAYER_PAINTS: readonly PlayerPaintPreset[] = [
     label: 'Oro Chiaro',
     swatch: '#ca8a04',
     paintHex: 0xc9921c,
-    metalness: 0.48,
-    roughness: 0.19,
-    clearcoat: 1.0,
-    clearcoatRoughness: 0.05,
-    envMapIntensity: 1.16,
+    metalness: 0.44,
+    roughness: 0.24,
+    clearcoat: 0.84,
+    clearcoatRoughness: 0.105,
+    envMapIntensity: 0.86,
     lumRef: 168,
   },
   {
@@ -181,11 +181,11 @@ export const PLAYER_PAINTS: readonly PlayerPaintPreset[] = [
     label: 'Perlweiß',
     swatch: '#f2f5fa',
     paintHex: 0xf2f5fa,
-    metalness: 0.16,
-    roughness: 0.20,
-    clearcoat: 1.0,
-    clearcoatRoughness: 0.06,
-    envMapIntensity: 0.98,
+    metalness: 0.14,
+    roughness: 0.25,
+    clearcoat: 0.78,
+    clearcoatRoughness: 0.125,
+    envMapIntensity: 0.74,
     lumRef: 158,
   },
   {
@@ -193,11 +193,11 @@ export const PLAYER_PAINTS: readonly PlayerPaintPreset[] = [
     label: 'Grigio Titanio',
     swatch: '#5b6472',
     paintHex: 0x5c6574,
-    metalness: 0.42,
-    roughness: 0.18,
-    clearcoat: 1.0,
-    clearcoatRoughness: 0.048,
-    envMapIntensity: 1.16,
+    metalness: 0.40,
+    roughness: 0.23,
+    clearcoat: 0.84,
+    clearcoatRoughness: 0.105,
+    envMapIntensity: 0.86,
     lumRef: 166,
   },
   {
@@ -205,11 +205,11 @@ export const PLAYER_PAINTS: readonly PlayerPaintPreset[] = [
     label: 'Nero Daytona',
     swatch: '#1c202a',
     paintHex: 0x202530,
-    metalness: 0.36,
-    roughness: 0.15,
-    clearcoat: 1.0,
-    clearcoatRoughness: 0.04,
-    envMapIntensity: 1.18,
+    metalness: 0.34,
+    roughness: 0.20,
+    clearcoat: 0.86,
+    clearcoatRoughness: 0.095,
+    envMapIntensity: 0.88,
     lumRef: 168,
   },
   {
@@ -217,11 +217,11 @@ export const PLAYER_PAINTS: readonly PlayerPaintPreset[] = [
     label: 'Original',
     swatch: '#94a3b8',
     paintHex: null,
-    metalness: 0.24,
-    roughness: 0.20,
-    clearcoat: 1.0,
-    clearcoatRoughness: 0.055,
-    envMapIntensity: 1.08,
+    metalness: 0.22,
+    roughness: 0.25,
+    clearcoat: 0.82,
+    clearcoatRoughness: 0.115,
+    envMapIntensity: 0.80,
     lumRef: 168,
   },
 ];
@@ -399,11 +399,11 @@ export const CAR_CONFIGS: Record<CarModelKey, CarModelConfig> = {
     livePaintMaterials: ['mat_220'],
     recolorOpts: { lumMin: 74, lumMax: 222, satMax: 0.24 },
     paintFinishScale: {
-      clearcoatScale: 1.0,
-      clearcoatRoughnessMin: 0.045,
-      envMapScale: 1.0,
-      roughnessMin: 0.17,
-      specularIntensity: 0.92,
+      clearcoatScale: 0.94,
+      clearcoatRoughnessMin: 0.12,
+      envMapScale: 0.90,
+      roughnessMin: 0.24,
+      specularIntensity: 0.64,
     },
     hiddenMaterials: ['mat_36', 'mat_57'],
     // ONLY mat_220 is actual painted body/wing livery (VISTA AF Corse #54)
@@ -2523,16 +2523,16 @@ export async function loadCarModelRig(
             targetMat.depthWrite = true;
             frontAuxMats.push(targetMat);
           } else if (matIsGlass && !shouldHide) {
-            targetMat.roughness = 0.03;
-            targetMat.metalness = 0.14;
+            targetMat.roughness = 0.06;
+            targetMat.metalness = 0.12;
             if (targetMat instanceof THREE.MeshPhysicalMaterial) {
-              targetMat.ior = 1.54;
-              targetMat.reflectivity = 1.0;
-              targetMat.specularIntensity = 1.0;
-              targetMat.clearcoat = 1.0;
-              targetMat.clearcoatRoughness = 0.03;
+              targetMat.ior = 1.52;
+              targetMat.reflectivity = 0.85;
+              targetMat.specularIntensity = 0.76;
+              targetMat.clearcoat = 0.55;
+              targetMat.clearcoatRoughness = 0.075;
             }
-            targetMat.envMapIntensity = 1.65;
+            targetMat.envMapIntensity = 1.15;
             if (!targetMat.map) {
               targetMat.color.setHex(0x14202c);
             }
@@ -2573,16 +2573,16 @@ export async function loadCarModelRig(
             targetMat.envMapIntensity = 0.35;
           } else if (matIsPaint) {
             if (targetMat instanceof THREE.MeshPhysicalMaterial) {
-              targetMat.clearcoat = 1.0;
-              targetMat.clearcoatRoughness = 0.05;
-              targetMat.specularIntensity = 0.90;
+              targetMat.clearcoat = 0.82;
+              targetMat.clearcoatRoughness = 0.11;
+              targetMat.specularIntensity = 0.68;
               const flakeNormal = getSharedMetallicFlakeNormalMap();
               if (flakeNormal && !targetMat.normalMap) {
                 targetMat.normalMap = flakeNormal;
                 targetMat.normalScale.set(0.055, 0.055);
               }
             }
-            targetMat.envMapIntensity = 1.12;
+            targetMat.envMapIntensity = 0.82;
           } else if (!matIsAlphaDecal && targetMat instanceof THREE.MeshPhysicalMaterial) {
             // Strip stray glTF clearcoat from non-paint/non-glass/non-carbon trim unless override sets it
             targetMat.clearcoat = 0.0;
@@ -3445,10 +3445,10 @@ export async function loadCarModelRig(
       const finalClearcoat = preset.clearcoat * (pf?.clearcoatScale ?? 1.0);
       const finalClearcoatRoughness = Math.max(
         preset.clearcoatRoughness,
-        pf?.clearcoatRoughnessMin ?? 0.05,
+        pf?.clearcoatRoughnessMin ?? 0.10,
       );
       const finalEnvMapIntensity = preset.envMapIntensity * (pf?.envMapScale ?? 1.0);
-      const finalSpecularIntensity = pf?.specularIntensity ?? 0.90;
+      const finalSpecularIntensity = Math.min(pf?.specularIntensity ?? 0.72, 0.76);
       let strippedMaps = false;
       if (pf?.stripRoughnessMap && (entry.mat.roughnessMap || entry.mat.metalnessMap)) {
         entry.mat.roughnessMap = null;

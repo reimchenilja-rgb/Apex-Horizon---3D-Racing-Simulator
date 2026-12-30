@@ -41,19 +41,19 @@ export const TIME_OF_DAY_PRESETS: Record<TimeOfDayMode, TimeOfDayPreset> = {
     shortLabel: 'DAY',
     sunDir: SUN_DIRECTION.clone(),
     sunColor: 0xfff0d6,
-    sunIntensity: 2.50,
+    sunIntensity: 2.12,
     hemiSky: 0x8fb8f0,
     hemiGround: 0x302d28,
-    hemiIntensity: 0.38,
+    hemiIntensity: 0.42,
     rimColor: 0xa2c8ff,
     rimIntensity: 0.12,
     backgroundColor: 0x8fb8e6,
     fogColor: 0xa6c4e2,
     fogDensity: 0.00058,
-    exposure: 1.01,
-    envIntensity: 0.65,
-    bloomStrength: 0.08,
-    bloomThreshold: 1.42,
+    exposure: 0.99,
+    envIntensity: 0.54,
+    bloomStrength: 0.055,
+    bloomThreshold: 1.68,
     headlightIntensity: 0.04,
     goldenFactor: 0.0,
     overcastFactor: 0.0,
@@ -65,19 +65,19 @@ export const TIME_OF_DAY_PRESETS: Record<TimeOfDayMode, TimeOfDayPreset> = {
     shortLabel: 'GOLDEN HOUR',
     sunDir: new THREE.Vector3(92, 22, 48).normalize(),
     sunColor: 0xffb46e,
-    sunIntensity: 2.35,
+    sunIntensity: 2.00,
     hemiSky: 0xe2a07c,
     hemiGround: 0x362820,
-    hemiIntensity: 0.44,
+    hemiIntensity: 0.46,
     rimColor: 0x6f90c6,
     rimIntensity: 0.15,
     backgroundColor: 0xc97f58,
     fogColor: 0xc98a68,
     fogDensity: 0.00070,
-    exposure: 1.00,
-    envIntensity: 0.78,
-    bloomStrength: 0.11,
-    bloomThreshold: 1.32,
+    exposure: 0.99,
+    envIntensity: 0.68,
+    bloomStrength: 0.085,
+    bloomThreshold: 1.62,
     headlightIntensity: 1.55,
     goldenFactor: 1.0,
     overcastFactor: 0.0,
@@ -100,8 +100,8 @@ export const TIME_OF_DAY_PRESETS: Record<TimeOfDayMode, TimeOfDayPreset> = {
     fogDensity: 0.00075,
     exposure: 1.06,
     envIntensity: 1.38,
-    bloomStrength: 0.10,
-    bloomThreshold: 1.30,
+    bloomStrength: 0.075,
+    bloomThreshold: 1.60,
     headlightIntensity: 1.4,
     goldenFactor: 0.0,
     overcastFactor: 1.0,
@@ -257,8 +257,8 @@ const SKY_FRAG = /* glsl */ `
     float discEdge = mix(0.9991, 0.9988, uNightFactor);
     float discSoft = mix(0.99965, 0.99935, uNightFactor);
     float celestialDisc = smoothstep(discEdge, discSoft, sunDot);
-    vec3 sunColDay = mix(vec3(12.0, 9.5, 6.2), vec3(3.8, 3.1, 2.2), uEnvBake);
-    vec3 sunColGold = mix(vec3(4.2, 2.15, 0.88), vec3(2.8, 1.45, 0.62), uEnvBake);
+    vec3 sunColDay = mix(vec3(12.0, 9.5, 6.2), vec3(2.1, 1.75, 1.32), uEnvBake);
+    vec3 sunColGold = mix(vec3(4.2, 2.15, 0.88), vec3(1.95, 1.05, 0.48), uEnvBake);
     vec3 moonCol = vec3(2.8, 3.2, 4.1);
     vec3 discCol = mix(mix(sunColDay, sunColGold, uGoldenFactor), moonCol, uNightFactor) * celestialDisc;
 
@@ -406,9 +406,9 @@ export function bakeSkyEnvironment(
 
   if (mode === 'afternoon') {
     // Crisp solar highlight ribbon + subtle overhead cloud-deck strip for sculpted GT7 clearcoat lines
-    const sunBandGeo = new THREE.PlaneGeometry(12, 2.6);
+    const sunBandGeo = new THREE.PlaneGeometry(10, 2.2);
     const sunBandMat = new THREE.MeshBasicMaterial({
-      color: new THREE.Color(2.75, 2.42, 1.92),
+      color: new THREE.Color(1.75, 1.58, 1.32),
       side: THREE.DoubleSide,
     });
     const sunBand = new THREE.Mesh(sunBandGeo, sunBandMat);
@@ -419,7 +419,7 @@ export function bakeSkyEnvironment(
     // Overhead bright sky-cloud strip for flowing specular lines across roof, fenders & rear deck
     const skyRibbonGeo = new THREE.PlaneGeometry(22, 3.8);
     const skyRibbonMat = new THREE.MeshBasicMaterial({
-      color: new THREE.Color(1.48, 1.62, 1.82),
+      color: new THREE.Color(1.20, 1.32, 1.48),
       side: THREE.DoubleSide,
     });
     const skyRibbon = new THREE.Mesh(skyRibbonGeo, skyRibbonMat);
@@ -459,9 +459,9 @@ export function bakeSkyEnvironment(
     );
   } else if (mode === 'golden') {
     // Warm sunset solar-horizon ribbon
-    const bounceGeo = new THREE.PlaneGeometry(15, 2.8);
+    const bounceGeo = new THREE.PlaneGeometry(14, 2.6);
     const bounceMat = new THREE.MeshBasicMaterial({
-      color: new THREE.Color(2.35, 1.16, 0.52),
+      color: new THREE.Color(1.80, 0.94, 0.45),
       side: THREE.DoubleSide,
     });
     const card = new THREE.Mesh(bounceGeo, bounceMat);

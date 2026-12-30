@@ -481,9 +481,10 @@ export function buildProceduralCar(
       color: paintColor,
       metalness: 0.14,
       roughness: 0.28,
-      clearcoat: 0.92,
-      clearcoatRoughness: 0.08,
-      envMapIntensity: 0.62,
+      clearcoat: 0.78,
+      clearcoatRoughness: 0.13,
+      specularIntensity: 0.66,
+      envMapIntensity: 0.56,
     }),
   );
 

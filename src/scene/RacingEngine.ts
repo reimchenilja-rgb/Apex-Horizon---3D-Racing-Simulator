@@ -2246,9 +2246,16 @@ export class RacingEngine {
       return;
     }
     const preset = TIME_OF_DAY_PRESETS[this.timeOfDay];
-    const mult = this.gameSettings.bloomMode === 'strong' ? 1.55 : 1.0;
-    this.bloomPass.strength = preset.bloomStrength * mult;
-    this.bloomPass.threshold = preset.bloomThreshold;
+    if (this.photoMode && this.timeOfDay !== 'night') {
+      // Photo Mode: raise bloom threshold so crisp sunlit clearcoat highlights never halo/blow out bodywork
+      const photoMult = this.gameSettings.bloomMode === 'strong' ? 0.85 : 0.65;
+      this.bloomPass.strength = preset.bloomStrength * photoMult;
+      this.bloomPass.threshold = Math.max(preset.bloomThreshold + 0.65, 2.35);
+    } else {
+      const mult = this.gameSettings.bloomMode === 'strong' ? 1.35 : 1.0;
+      this.bloomPass.strength = preset.bloomStrength * mult;
+      this.bloomPass.threshold = preset.bloomThreshold;
+    }
     this.bloomPass.enabled = true;
   }
 
@@ -2410,9 +2417,11 @@ export class RacingEngine {
       for (const key of GLB_CIRCUIT_ORDER) {
         this.glbCircuitRacingLines[key]?.setVisible(false);
       }
+      this.syncBloomEnabled();
     } else {
       this.getActiveRacingLine()?.setVisible(this.racingLineEnabled);
       this.cameraInitialized = false;
+      this.syncBloomEnabled();
     }
   }
 
