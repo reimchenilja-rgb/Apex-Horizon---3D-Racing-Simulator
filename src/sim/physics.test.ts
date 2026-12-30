@@ -38,6 +38,8 @@ import {
   resolveCarToCarCollision,
   type CarCollisionContact,
   computeAiControls,
+  getAiSpeedProfile,
+  sampleAiSpeedProfile,
   updateVehicleSlipstreams,
   type AiDriverProfile,
   type DrivingAssists,
@@ -2816,5 +2818,62 @@ test('Racing AI: realistic GT3 cornering pace, grip utilization, and clean track
       pro.lapSec < med.lapSec - 3.5,
       `${c.id} Pro (${pro.lapSec.toFixed(1)}s) should clearly beat Medium (${med.lapSec.toFixed(1)}s)`,
     );
+  }
+});
+
+test('Racing AI: precomputed two-pass speed profile is deterministic, cached, cyclic across start/finish, and physics-spec sensitive', () => {
+  const hungaroring = createGlbCircuitTrack('hungaroring', GLB_CIRCUIT_CONTROL_POINTS.hungaroring, { x: -222.0, z: 382.6 });
+  const silverstone = createGlbCircuitTrack('silverstone', GLB_CIRCUIT_CONTROL_POINTS.silverstone, {
+    x: GLB_CIRCUIT_CONTROL_POINTS.silverstone[0].x,
+    z: GLB_CIRCUIT_CONTROL_POINTS.silverstone[0].z,
+  });
+
+  const ferrari = CAR_SPECS.find((c) => c.id === 'ferrari-296-gt3')!;
+  const supra = CAR_SPECS.find((c) => c.id === 'toyota-supra-gt300')!;
+  const rb22 = CAR_SPECS.find((c) => c.id === 'redbull-rb22-f1')!;
+
+  // Cache hit returns identical object reference
+  const p1 = getAiSpeedProfile(hungaroring, ferrari);
+  const p2 = getAiSpeedProfile(hungaroring, ferrari);
+  assert.strictEqual(p1, p2, 'Expected getAiSpeedProfile to return cached instance per (track, spec)');
+
+  for (const [name, tr] of [
+    ['hungaroring', hungaroring],
+    ['silverstone', silverstone],
+  ] as const) {
+    const pFer = getAiSpeedProfile(tr, ferrari);
+    const pSup = getAiSpeedProfile(tr, supra);
+    const pF1 = getAiSpeedProfile(tr, rb22);
+
+    let timeFer = 0;
+    let timeSup = 0;
+    let timeF1 = 0;
+    for (let i = 0; i < pFer.sampleCount; i++) {
+      assert.ok(Number.isFinite(pFer.vProfile[i]) && pFer.vProfile[i] > 5, `${name} sample ${i} must be finite > 5 m/s`);
+      assert.ok(
+        pFer.vProfile[i] <= pFer.vBackward[i] + 1e-4 && pFer.vBackward[i] <= pFer.vLatLimit[i] + 1e-4,
+        `${name} sample ${i} invariant vProfile <= vBackward <= vLatLimit violated`,
+      );
+      timeFer += pFer.ds / pFer.vProfile[i];
+      timeSup += pSup.ds / pSup.vProfile[i];
+      timeF1 += pF1.ds / pF1.vProfile[i];
+    }
+
+    // Cyclic continuity across Start/Finish wrap (sample N-1 -> sample 0)
+    const vLast = pFer.vProfile[pFer.sampleCount - 1];
+    const vFirst = pFer.vProfile[0];
+    const seamAccel = (vFirst * vFirst - vLast * vLast) / (2 * pFer.ds);
+    assert.ok(
+      seamAccel >= -28 && seamAccel <= 18,
+      `${name} cyclic wrap acceleration out of physical bounds: ${seamAccel.toFixed(2)} m/s^2`,
+    );
+
+    // Spec sensitivity: F1 faster than GT3 Ferrari faster than Supra GT300
+    assert.ok(timeF1 < timeFer - 10, `${name} expected RB22 (${timeF1.toFixed(1)}s) >> Ferrari (${timeFer.toFixed(1)}s)`);
+    assert.ok(timeFer < timeSup - 8, `${name} expected Ferrari (${timeFer.toFixed(1)}s) >> Supra (${timeSup.toFixed(1)}s)`);
+
+    // Cyclic sampler interpolation sanity
+    const sWrap = sampleAiSpeedProfile(pFer, 0.999);
+    assert.ok(Number.isFinite(sWrap.vProfile) && sWrap.vProfile <= sWrap.vBackward + 1e-3);
   }
 });

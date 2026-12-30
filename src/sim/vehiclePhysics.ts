@@ -274,48 +274,39 @@ export const AI_DIFFICULTY_CONFIG: Record<
   AiDifficulty,
   {
     label: string;
+    /** Primary utilization of the precomputed physics speed profile (single clean scaling axis, zero double-throttling). */
+    profileUtilization: number;
+    /** Legacy alias kept equal to profileUtilization for callers/telemetry. */
     paceMult: number;
-    cornerGripScale: number;
-    brakeDecelScale: number;
-    throttleExitScale: number;
+    /** Extra braking-point lead in meters (0 on Pro for exact physics braking point). */
+    brakeLeadExtraM: number;
     lineNoiseScale: number;
     overtakeLookaheadBonusM: number;
-    elasticityUp: number;
-    elasticityDown: number;
   }
 > = {
   easy: {
     label: 'Leicht',
+    profileUtilization: 0.84,
     paceMult: 0.84,
-    cornerGripScale: 0.69,
-    brakeDecelScale: 0.76,
-    throttleExitScale: 0.83,
+    brakeLeadExtraM: 8.5,
     lineNoiseScale: 1.45,
     overtakeLookaheadBonusM: -4,
-    elasticityUp: 0.0,
-    elasticityDown: 0.015,
   },
   medium: {
     label: 'Mittel',
-    paceMult: 0.93,
-    cornerGripScale: 0.81,
-    brakeDecelScale: 0.86,
-    throttleExitScale: 0.91,
+    profileUtilization: 0.92,
+    paceMult: 0.92,
+    brakeLeadExtraM: 4.0,
     lineNoiseScale: 1.0,
     overtakeLookaheadBonusM: 2,
-    elasticityUp: 0.008,
-    elasticityDown: 0.01,
   },
   pro: {
     label: 'Profi',
-    paceMult: 1.0,
-    cornerGripScale: 1.0,
-    brakeDecelScale: 1.0,
-    throttleExitScale: 1.0,
-    lineNoiseScale: 0.55,
+    profileUtilization: 0.995,
+    paceMult: 0.995,
+    brakeLeadExtraM: 0.0,
+    lineNoiseScale: 0.45,
     overtakeLookaheadBonusM: 8,
-    elasticityUp: 0.0,
-    elasticityDown: 0.0,
   },
 };
 
@@ -2040,11 +2031,458 @@ export function resolveCarToCarCollision(
 }
 
 /**
+ * Precomputed Assetto-Corsa-style forward-backward optimal speed profile along a RaceTrack's
+ * racing line for a specific CarSpec. Cached per (RaceTrack, CarSpec) with zero per-frame allocations.
+ */
+export interface AiSpeedProfile {
+  readonly sampleCount: number;
+  readonly totalLength: number;
+  readonly ds: number;
+  /** Pure steady-state lateral cornering speed limit per track sample (m/s). */
+  readonly vLatLimit: Float32Array;
+  /** Backward-only braking envelope per track sample (m/s) — max safe entry/corner speed. */
+  readonly vBackward: Float32Array;
+  /** Full forward-backward optimal speed profile per track sample (m/s), cyclically converged over 2 laps. */
+  readonly vProfile: Float32Array;
+  /** Estimated local braking deceleration along the backward envelope (m/s^2). */
+  readonly brakeDecel: Float32Array;
+}
+
+const aiSpeedProfileCache = new WeakMap<RaceTrack, WeakMap<CarSpec, AiSpeedProfile>>();
+
+function computeLoadSensitivity(loadN: number, nomLoadN: number): number {
+  const ratio = loadN / Math.max(1, nomLoadN);
+  return Math.max(
+    HANDLING_CONFIG.tires.loadSensitivityMin,
+    Math.min(
+      HANDLING_CONFIG.tires.loadSensitivityMax,
+      Math.pow(ratio, HANDLING_CONFIG.tires.loadSensitivityExp),
+    ),
+  );
+}
+
+/**
+ * Computes the deterministic Assetto-Corsa-style two-pass speed profile for (track, spec):
+ * 1. Base lateral cornering limit per sample from real tire grip (muBase), axle weight balance,
+ *    load sensitivity, aero downforce (downforceCoeff), and steering/ESC kinematics.
+ * 2. Forward pass (2 cyclic laps from slowest corner): engine torque across optimal gear,
+ *    RWD/AWD Kamm-circle traction, aero drag, rolling resistance, induced cornering drag & road slope.
+ * 3. Backward pass (2 cyclic laps from slowest corner): ABS/caliper braking force with dynamic
+ *    longitudinal weight transfer, local Kamm-circle lateral demand, aero downforce/drag & slope.
+ */
+function buildAiSpeedProfile(track: RaceTrack, spec: CarSpec): AiSpeedProfile {
+  const n = track.sampleCount;
+  const totalLength = track.totalLength;
+  const ds = totalLength / n;
+
+  const vLatLimit = new Float32Array(n);
+  const vForward = new Float32Array(n);
+  const vBackward = new Float32Array(n);
+  const vProfile = new Float32Array(n);
+  const brakeDecel = new Float32Array(n);
+  const absKArr = new Float32Array(n);
+
+  const mass = spec.massKg;
+  const staticWeight = mass * GRAVITY;
+  const nomLoad = staticWeight * 0.25;
+  const muBase = spec.tireGripPeak * HANDLING_CONFIG.tires.globalGripScale;
+  const aeroDragK =
+    0.5 *
+    HANDLING_CONFIG.aero.airDensity *
+    spec.dragCoeff *
+    HANDLING_CONFIG.aero.dragScale *
+    spec.frontalAreaM2;
+  const aeroDfK =
+    0.5 *
+    HANDLING_CONFIG.aero.airDensity *
+    (spec.downforceCoeff ?? 0.35) *
+    HANDLING_CONFIG.aero.downforceScale *
+    spec.frontalAreaM2;
+  const rollingForce = HANDLING_CONFIG.surfaces.asphalt.rollingResistance * staticWeight;
+  const frontBias = spec.frontWeightBias;
+  const rearBias = 1 - frontBias;
+  const aeroFrontBias = spec.aeroFrontBias;
+  const aeroRearBias = 1 - aeroFrontBias;
+  const understeerGrad =
+    (HANDLING_CONFIG.assists.escUndersteerGrad + 0.0022) * (1.68 / Math.max(1.2, spec.tireGripPeak));
+
+  // Physics-derived Pacejka operating points inside the ESC-clean, pre-saturation grip envelope:
+  // - Front: ascending-side slip (~0.120 rad) so Pure Pursuit retains positive cornering stiffness (never saturates past peak)
+  // - Rear: right at the progressive ESC rear-slip knee (~1.06x escRearSlipThresholdRad) so ESC never fights yaw mid-corner
+  const frontPacejkaLimit = pacejkaForce(
+    0.120,
+    spec.tireStiffnessB,
+    spec.tireShapeC,
+    1.0,
+    spec.tireCurvatureE,
+  );
+  const rearPacejkaLimit = pacejkaForce(
+    HANDLING_CONFIG.assists.escRearSlipThresholdRad * 1.06,
+    spec.tireStiffnessB * 1.05,
+    spec.tireShapeC,
+    1.0,
+    spec.tireCurvatureE,
+  );
+  // AWD routes 38% of corner-maintenance drive through front tires, trimming sustained front Kamm lateral reserve
+  const awdCornerBalance = spec.drivetrain === 'AWD' ? 0.90 : 1.0;
+  // Tight transient-tracking margin (4% headroom for tire relaxation 0.22m, yaw inertia & Pure Pursuit tracking)
+  const transientCornerFactor = 0.96;
+  // Slight brake execution margin (7% headroom for discrete step timing & ABS slip modulation)
+  const brakeExecutionFactor = 0.93;
+
+  // Determine exact rev-limited top speed in top gear vs spec.topSpeedKmh
+  const topGear = spec.gearRatios[spec.gearRatios.length - 1];
+  const revLimitedTopSpeed =
+    ((spec.maxRpm - 140) / 60 / (topGear * spec.finalDrive)) * (2 * Math.PI * spec.wheelRadiusM);
+  const maxSpeedMs = Math.min(122, spec.topSpeedKmh / 3.6, revLimitedTopSpeed);
+
+  // Real steady-state axle-balanced lateral acceleration at (v, absK, aLatGuess)
+  const computeLateralAccel = (v: number, absK: number, aLatGuess: number): number => {
+    const df = aeroDfK * v * v;
+    const frontAxleN = staticWeight * frontBias + df * aeroFrontBias;
+    const rearAxleN = staticWeight * rearBias + df * aeroRearBias;
+    const latTransfer = (mass * aLatGuess * spec.cgHeightM) / spec.trackWidthM;
+
+    // Conserve axle normal load across left/right transfer (avoid artificial load inflation from 400N floor)
+    const frontTransfer = Math.min(frontAxleN * 0.45, latTransfer * 0.48);
+    const rearTransfer = Math.min(rearAxleN * 0.45, latTransfer * 0.52);
+    const fl = Math.max(400, frontAxleN * 0.5 - frontTransfer);
+    const fr = frontAxleN * 0.5 + frontTransfer;
+    const rl = Math.max(400, rearAxleN * 0.5 - rearTransfer);
+    const rr = rearAxleN * 0.5 + rearTransfer;
+
+    const fFrontMax =
+      muBase *
+      frontPacejkaLimit *
+      (fl * computeLoadSensitivity(fl, nomLoad) + fr * computeLoadSensitivity(fr, nomLoad));
+    const fRearMax =
+      muBase *
+      spec.rearGripBias *
+      rearPacejkaLimit *
+      (rl * computeLoadSensitivity(rl, nomLoad) + rr * computeLoadSensitivity(rr, nomLoad));
+
+    // Steering angle projection reduces front lateral projection cos(delta) in tight hairpins
+    const steerEst = Math.min(
+      spec.maxSteerAngleRad,
+      Math.atan((spec.wheelbaseM * 1.08 + understeerGrad * v * v) * absK),
+    );
+    const cosSteer = Math.cos(steerEst);
+
+    // Yaw equilibrium requires front axle to carry frontBias share and rear axle to carry rearBias share
+    const aLatFront = (fFrontMax * cosSteer * awdCornerBalance) / (mass * frontBias);
+    const aLatRear = fRearMax / (mass * rearBias);
+    return Math.min(aLatFront, aLatRear) * transientCornerFactor;
+  };
+
+  // Optimal gear engine drive force at speed v (matching auto-transmission upshift thresholds)
+  const computeEngineDriveForce = (v: number): number => {
+    const wheelRpm = (Math.max(0.5, v) / (2 * Math.PI * spec.wheelRadiusM)) * 60;
+    const autoUpshiftRpm = spec.redlineRpm * HANDLING_CONFIG.drivetrain.autoUpshiftThrottleHigh;
+    const eff = HANDLING_CONFIG.drivetrain.drivetrainEfficiency;
+    let bestForce = 0;
+
+    for (let g = 0; g < spec.gearRatios.length; g++) {
+      const ratio = spec.gearRatios[g];
+      const rpm = wheelRpm * ratio * spec.finalDrive;
+      const isTopGear = g === spec.gearRatios.length - 1;
+      if (!isTopGear && rpm > autoUpshiftRpm) continue;
+      if (rpm >= spec.maxRpm - 140) {
+        const cutForce =
+          (spec.peakTorqueNm *
+            evaluateTorqueCurve(spec, spec.maxRpm) *
+            HANDLING_CONFIG.drivetrain.revLimiterCut *
+            ratio *
+            spec.finalDrive *
+            eff) /
+          spec.wheelRadiusM;
+        if (cutForce > bestForce) bestForce = cutForce;
+        continue;
+      }
+      const clampedRpm = Math.max(spec.idleRpm, Math.min(spec.maxRpm, rpm));
+      const torque = spec.peakTorqueNm * evaluateTorqueCurve(spec, clampedRpm);
+      const force = (torque * ratio * spec.finalDrive * eff) / spec.wheelRadiusM;
+      if (force > bestForce) bestForce = force;
+    }
+    return bestForce;
+  };
+
+  // Forward acceleration (m/s^2) at speed v, curvature absK, road slopeSin
+  const computeForwardAccel = (v: number, absK: number, slopeSin: number): number => {
+    const df = aeroDfK * v * v;
+    const drag = aeroDragK * v * v;
+    const engineForce = computeEngineDriveForce(v);
+    const aLat = v * v * absK;
+
+    // 2-step longitudinal weight transfer refinement
+    let aLongEst = Math.max(0, (engineForce - drag - rollingForce) / mass);
+    let actualDrive = engineForce;
+    for (let it = 0; it < 2; it++) {
+      const longTransfer = (mass * aLongEst * spec.cgHeightM) / spec.wheelbaseM;
+      const frontAxleN = Math.max(staticWeight * 0.18, staticWeight * frontBias + df * aeroFrontBias - longTransfer);
+      const rearAxleN = Math.max(staticWeight * 0.18, staticWeight * rearBias + df * aeroRearBias + longTransfer);
+      const fLs = computeLoadSensitivity(frontAxleN * 0.5, nomLoad);
+      const rLs = computeLoadSensitivity(rearAxleN * 0.5, nomLoad);
+      const peakF = frontAxleN * muBase * fLs;
+      const peakR = rearAxleN * muBase * spec.rearGripBias * rLs;
+
+      const fyF = mass * aLat * frontBias;
+      const fyR = mass * aLat * rearBias;
+      const kammF = Math.sqrt(Math.max(0.06, 1 - Math.min(0.96, fyF / Math.max(1, peakF)) ** 2));
+      const kammR = Math.sqrt(Math.max(0.06, 1 - Math.min(0.96, fyR / Math.max(1, peakR)) ** 2));
+
+      const tcsCap = HANDLING_CONFIG.assists.tcsMaxLongRatio;
+      if (spec.drivetrain === 'AWD') {
+        const tracF = peakF * tcsCap * kammF;
+        const tracR = peakR * tcsCap * kammR;
+        actualDrive = Math.min(engineForce * 0.38, tracF) + Math.min(engineForce * 0.62, tracR);
+      } else {
+        const tracR = peakR * tcsCap * kammR;
+        actualDrive = Math.min(engineForce, tracR);
+      }
+      aLongEst = Math.max(0, (actualDrive - drag - rollingForce) / mass);
+    }
+
+    // Induced cornering drag from front steered tire lateral force component (-Fy_f * sin(delta))
+    const steerEst =
+      absK > 0.001
+        ? Math.min(spec.maxSteerAngleRad, Math.atan((spec.wheelbaseM * 1.08 + understeerGrad * v * v) * absK))
+        : 0;
+    const inducedCornerDrag = mass * aLat * frontBias * Math.sin(steerEst);
+    const slopeForce = staticWeight * slopeSin;
+
+    return (actualDrive - drag - rollingForce - inducedCornerDrag - slopeForce) / mass;
+  };
+
+  // Maximum ABS + Kamm-circle + aero braking deceleration (m/s^2, positive value)
+  const computeBackwardDecel = (v: number, absK: number, brakeSlopeSin: number): number => {
+    const df = aeroDfK * v * v;
+    const drag = aeroDragK * v * v;
+    const aLat = v * v * absK;
+
+    const maxLock = Math.max(0.045, computeMaxSteerAngle(spec, v));
+    const steerEst =
+      absK > 0.001
+        ? Math.min(maxLock, Math.atan((spec.wheelbaseM * 1.08 + understeerGrad * v * v) * absK))
+        : 0;
+    const steerFrac = Math.min(1, steerEst / maxLock);
+    const frontAbsCap = HANDLING_CONFIG.braking.frontAbsCap - HANDLING_CONFIG.braking.frontAbsSteerReduce * steerFrac;
+    const rearAbsCap = HANDLING_CONFIG.braking.rearAbsCap - HANDLING_CONFIG.braking.rearAbsSteerReduce * steerFrac;
+
+    const reqFront = spec.maxBrakeForceN * HANDLING_CONFIG.braking.brakeForceScale * spec.brakeBiasFront;
+    const reqRear = spec.maxBrakeForceN * HANDLING_CONFIG.braking.brakeForceScale * (1 - spec.brakeBiasFront);
+
+    // 2-step longitudinal weight transfer refinement (braking shifts load forward onto front axle)
+    let aDecelEst = muBase * GRAVITY * 0.9;
+    let tireBrakeForce = 0;
+    for (let it = 0; it < 2; it++) {
+      const longTransfer = (mass * aDecelEst * spec.cgHeightM) / spec.wheelbaseM;
+      const frontAxleN = Math.max(staticWeight * 0.18, staticWeight * frontBias + df * aeroFrontBias + longTransfer);
+      const rearAxleN = Math.max(staticWeight * 0.18, staticWeight * rearBias + df * aeroRearBias - longTransfer);
+      const fLs = computeLoadSensitivity(frontAxleN * 0.5, nomLoad);
+      const rLs = computeLoadSensitivity(rearAxleN * 0.5, nomLoad);
+      const peakF = frontAxleN * muBase * fLs;
+      const peakR = rearAxleN * muBase * spec.rearGripBias * rLs;
+
+      const fyF = mass * aLat * frontBias;
+      const fyR = mass * aLat * rearBias;
+      const peakLatF = Math.max(1, peakF * frontPacejkaLimit);
+      const peakLatR = Math.max(1, peakR * rearPacejkaLimit);
+      const kammF = Math.sqrt(Math.max(0.02, 1 - Math.min(0.99, fyF / peakLatF) ** 2));
+      const kammR = Math.sqrt(Math.max(0.02, 1 - Math.min(0.99, fyR / peakLatR) ** 2));
+
+      const fBrake = Math.min(reqFront, peakF * frontAbsCap) * kammF;
+      const rBrake = Math.min(reqRear, peakR * rearAbsCap) * kammR;
+      tireBrakeForce = (fBrake + rBrake) * brakeExecutionFactor;
+      aDecelEst = (tireBrakeForce + drag + rollingForce) / mass;
+    }
+
+    const slopeHelp = staticWeight * brakeSlopeSin;
+    return Math.max(3.5, (tireBrakeForce + drag + rollingForce + slopeHelp) / mass);
+  };
+
+  // Vehicle yaw inertia & physical yaw-reversal authority for rapid S-chicane transitions (r_dot = v^2 * |dk/ds|)
+  const yawInertiaPerKg =
+    spec.wheelbaseM * spec.wheelbaseM * HANDLING_CONFIG.chassis.yawInertiaLongFactor +
+    spec.trackWidthM * spec.trackWidthM * HANDLING_CONFIG.chassis.yawInertiaLatFactor;
+  const lf = spec.wheelbaseM * rearBias;
+  // Sustainable yaw angular acceleration accounting for steering slew + tire relaxation during left-right reversal
+  const maxYawAccel =
+    ((muBase * GRAVITY * frontBias * frontPacejkaLimit * lf) / Math.max(0.5, yawInertiaPerKg)) * 0.155;
+
+  // Pass 0: Pure steady-state lateral cornering speed limit per sample
+  let minLatIdx = 0;
+  let minLatSpeed = Infinity;
+  for (let i = 0; i < n; i++) {
+    const s = track.samples[i];
+    const sPrev = track.samples[(i - 1 + n) % n];
+    const sNext = track.samples[(i + 1) % n];
+    const signedAbsK = Math.abs(s.racingLineCurvature);
+    const reversalK = Math.max(0, s.racingLineAbsCurvature - signedAbsK);
+    const absK = Math.min(
+      Math.max(signedAbsK, s.racingLineAbsCurvature * 1.10),
+      Math.max(signedAbsK, s.racingLineAbsCurvature * 0.96) + reversalK * 0.28,
+    );
+    absKArr[i] = absK;
+
+    // Extreme U-turn hairpin geometric factor (R < 23.8m where spline smoothing window understates peak apex curvature)
+    const hairpinFactor = absK > 0.042 ? Math.max(0.42, 1 - (absK - 0.042) * 14.0) : 1.0;
+
+    if (absK < 0.0008) {
+      vLatLimit[i] = maxSpeedMs;
+    } else {
+      let aLat = computeLateralAccel(28, absK, muBase * GRAVITY * 0.85) * hairpinFactor;
+      let v = Math.min(maxSpeedMs, Math.sqrt(aLat / absK));
+      for (let it = 0; it < 3; it++) {
+        aLat = computeLateralAccel(v, absK, Math.min(aLat * 1.15, v * v * absK)) * hairpinFactor;
+        v = Math.min(maxSpeedMs, Math.sqrt(aLat / absK));
+      }
+
+      // Physical yaw angular acceleration limit on rapid S-chicane curvature transitions (r_dot = v^2 * |dk/ds|)
+      const dkDs = Math.abs(sNext.racingLineCurvature - sPrev.racingLineCurvature) / (2 * ds);
+      if (dkDs > 0.00095 && (reversalK > 0.001 || Math.sign(sPrev.racingLineCurvature) !== Math.sign(sNext.racingLineCurvature))) {
+        const vYawCap = Math.sqrt(maxYawAccel / dkDs);
+        if (vYawCap < v) v = vYawCap;
+      }
+
+      // Check steering lock / ESC kinematic yaw-rate envelope
+      const maxLock = computeMaxSteerAngle(spec, v);
+      const maxEscCurv =
+        (Math.tan(maxLock) / (spec.wheelbaseM + HANDLING_CONFIG.assists.escUndersteerGrad * v * v)) *
+        HANDLING_CONFIG.assists.escYawRateMargin *
+        0.94;
+      if (absK > maxEscCurv && v > 8.0) {
+        let lo = 6.0;
+        let hi = v;
+        for (let b = 0; b < 6; b++) {
+          const mid = (lo + hi) * 0.5;
+          const mLock = computeMaxSteerAngle(spec, mid);
+          const mCurv =
+            (Math.tan(mLock) / (spec.wheelbaseM + HANDLING_CONFIG.assists.escUndersteerGrad * mid * mid)) *
+            HANDLING_CONFIG.assists.escYawRateMargin *
+            0.94;
+          if (absK > mCurv) hi = mid;
+          else lo = mid;
+        }
+        v = lo;
+      }
+
+      vLatLimit[i] = Math.max(7.5, Math.min(maxSpeedMs, v));
+    }
+
+    if (vLatLimit[i] < minLatSpeed) {
+      minLatSpeed = vLatLimit[i];
+      minLatIdx = i;
+    }
+  }
+
+  // Pass 1 (Forward): Engine + Kamm traction acceleration along track (2 cyclic laps from slowest corner)
+  vForward.set(vLatLimit);
+  for (let pass = 0; pass < 2; pass++) {
+    for (let step = 0; step < n; step++) {
+      const i = (minLatIdx + step) % n;
+      const iNext = (i + 1) % n;
+      const v0 = vForward[i];
+      if (v0 >= vLatLimit[iNext] && v0 >= vForward[iNext]) {
+        continue;
+      }
+      const slopeSin = Math.max(-0.18, Math.min(0.18, track.samples[i].ty));
+      const segAbsK = 0.5 * (absKArr[i] + absKArr[iNext]);
+      const a0 = computeForwardAccel(v0, segAbsK, slopeSin);
+      const vPredSq = Math.max(0, v0 * v0 + 2 * a0 * ds);
+      const vMid = 0.5 * (v0 + Math.min(vLatLimit[iNext], Math.sqrt(vPredSq)));
+      const aMid = computeForwardAccel(vMid, segAbsK, slopeSin);
+      const vNextSq = Math.max(16, v0 * v0 + 2 * aMid * ds);
+      const vNext = Math.min(vLatLimit[iNext], Math.sqrt(vNextSq));
+      if (vNext < vForward[iNext]) {
+        vForward[iNext] = vNext;
+      }
+    }
+  }
+
+  // Pass 2 (Backward): Latest-possible Kamm + aero braking envelope (2 cyclic laps from slowest corner)
+  vBackward.set(vLatLimit);
+  for (let pass = 0; pass < 2; pass++) {
+    for (let step = 0; step < n; step++) {
+      const iNext = (minLatIdx - step + n * 2) % n;
+      const i = (iNext - 1 + n) % n;
+      const vNext = vBackward[iNext];
+      // Include full downhill penalty, cap uphill bonus conservatively so flat-mesh mocks & bumps stay safe
+      const brakeSlopeSin = Math.max(-0.18, Math.min(0.03, track.samples[i].ty));
+      const segAbsK = 0.5 * (absKArr[i] + absKArr[iNext]);
+      const d0 = computeBackwardDecel(vNext, segAbsK, brakeSlopeSin);
+      const vEst = Math.min(maxSpeedMs, Math.sqrt(vNext * vNext + 2 * d0 * ds));
+      const vMid = 0.5 * (vNext + vEst);
+      const dMid = computeBackwardDecel(vMid, segAbsK, brakeSlopeSin);
+      const vPrev = Math.min(maxSpeedMs, Math.sqrt(vNext * vNext + 2 * dMid * ds));
+      brakeDecel[i] = dMid;
+      if (vPrev < vBackward[i]) {
+        vBackward[i] = vPrev;
+      }
+    }
+  }
+
+  for (let i = 0; i < n; i++) {
+    vProfile[i] = Math.min(vForward[i], vBackward[i]);
+  }
+
+  return {
+    sampleCount: n,
+    totalLength,
+    ds,
+    vLatLimit,
+    vBackward,
+    vProfile,
+    brakeDecel,
+  };
+}
+
+/**
+ * Returns the cached deterministic two-pass AI speed profile for a given RaceTrack and CarSpec.
+ */
+export function getAiSpeedProfile(track: RaceTrack, spec: CarSpec): AiSpeedProfile {
+  let bySpec = aiSpeedProfileCache.get(track);
+  if (!bySpec) {
+    bySpec = new WeakMap<CarSpec, AiSpeedProfile>();
+    aiSpeedProfileCache.set(track, bySpec);
+  }
+  let profile = bySpec.get(spec);
+  if (!profile) {
+    profile = buildAiSpeedProfile(track, spec);
+    bySpec.set(spec, profile);
+  }
+  return profile;
+}
+
+/** Zero-allocation cyclic linear interpolation on a Float32Array profile along trackT in [0, 1). */
+export function sampleProfileArray(arr: Float32Array, trackT: number): number {
+  const n = arr.length;
+  const wrapped = ((trackT % 1) + 1) % 1;
+  const fIdx = wrapped * n;
+  const i0 = Math.floor(fIdx) % n;
+  const i1 = (i0 + 1) % n;
+  const frac = fIdx - Math.floor(fIdx);
+  return arr[i0] + (arr[i1] - arr[i0]) * frac;
+}
+
+/** Convenience helper for tests/telemetry to sample all speed-profile channels at trackT. */
+export function sampleAiSpeedProfile(
+  profile: AiSpeedProfile,
+  trackT: number,
+): { vLatLimit: number; vBackward: number; vProfile: number; brakeDecel: number } {
+  return {
+    vLatLimit: sampleProfileArray(profile.vLatLimit, trackT),
+    vBackward: sampleProfileArray(profile.vBackward, trackT),
+    vProfile: sampleProfileArray(profile.vProfile, trackT),
+    brakeDecel: sampleProfileArray(profile.brakeDecel, trackT),
+  };
+}
+
+/**
  * Computes competitive, human-like GT3 AI driver inputs using speed- & curvature-adaptive
- * Pure Pursuit lookahead, multi-horizon physics braking with smooth throttle/coast/brake
- * modulation, multi-car lane-scoring overtaking & lateral avoidance, distinct driver styles
- * (personality + aggression + brakeBiasM), honest difficulty scaling without obvious
- * rubber-banding, and wall-scrape / anti-stuck recovery.
+ * Pure Pursuit lookahead, precomputed forward-backward physics speed profile with smooth
+ * throttle/coast/brake modulation, multi-car lane-scoring overtaking & lateral avoidance,
+ * distinct driver styles (personality + aggression + brakeBiasM), honest difficulty scaling
+ * without rubber-banding, and wall-scrape / anti-stuck recovery.
  */
 export function computeAiControls(
   ai: VehicleState,
@@ -2055,7 +2493,6 @@ export function computeAiControls(
 ): DriverControls {
   const dt = options?.dt ?? FIXED_DT;
   const diffCfg = AI_DIFFICULTY_CONFIG[options?.difficulty ?? 'medium'];
-  const gapToPlayer = options?.gapToPlayerMeters ?? 0;
   const seed = profile.seed ?? 0;
   const impAmp = profile.imperfectionAmp ?? 0.018;
   const brakeBiasM = profile.brakeBiasM ?? 0;
@@ -2556,21 +2993,8 @@ export function computeAiControls(
   const progExp = 1 + HANDLING_CONFIG.steering.highSpeedCurveExp * Math.min(1, ai.speedMs / 55);
   const steer = Math.sign(rawSteerNorm) * Math.pow(Math.abs(rawSteerNorm), 1 / progExp);
 
-  // 4. True car-physics multi-horizon cornering & Kamm-circle braking model (uses real racing-line radius + tire + aero)
-  const awdCornerTrim = ai.spec.drivetrain === 'AWD' ? 0.87 : 1.0;
-  // Loose-rear drift-biased cars (rearGripBias < 1.06, e.g. Supra 0.98) saturate rear slip earlier under ESC
-  const rearStabilityScale = Math.min(1.0, Math.pow(ai.spec.rearGripBias / 1.06, 1.8));
-  const personalityCornerBonus =
-    profile.personality === 'smooth' && localCurv > 0.004 && localCurv < 0.012
-      ? 1.015
-      : profile.personality === 'apex' && localCurv >= 0.009 && localCurv < 0.024
-        ? 1.012
-        : 1.0;
-  // Sustainable transient cornering acceleration (~87.5% of tire mu + skidpad-calibrated aero downforce)
-  const baseLatAccel =
-    Math.min(39.0, muBase * GRAVITY * 0.875 * awdCornerTrim * rearStabilityScale) *
-    diffCfg.cornerGripScale *
-    personalityCornerBonus;
+  // 4. Precomputed Assetto-Corsa-style forward-backward physics speed profile (O(1) lookup, zero allocations)
+  const speedProfile = getAiSpeedProfile(track, ai.spec);
   const aeroDownforcePerSpeedSq =
     (0.5 *
       HANDLING_CONFIG.aero.airDensity *
@@ -2579,124 +3003,79 @@ export function computeAiControls(
       ai.spec.frontalAreaM2) /
     (ai.spec.massKg * GRAVITY);
 
-  const humanBrakeVar = Math.sin(ai.trackT * Math.PI * 6 + seed) * impAmp * diffCfg.lineNoiseScale;
-  const brakeBiasScale = Math.max(0.92, Math.min(1.04, 1 - brakeBiasM * 0.010));
-
-  // Instantaneous Kamm-circle state (used ONLY for live trail-braking pedal modulation in Section 5,
-  // never to pollute straight-line braking distances for upcoming corners!)
-  const currAeroBoost = 1 + Math.min(0.45, aeroDownforcePerSpeedSq * ai.speedMs * ai.speedMs * 0.65);
-  const currGripAccel = muBase * GRAVITY * currAeroBoost * awdCornerTrim * rearStabilityScale;
+  // Instantaneous Kamm-circle state for live trail-braking pedal modulation in Section 5
+  const currAeroBoost = 1 + Math.min(0.65, aeroDownforcePerSpeedSq * ai.speedMs * ai.speedMs * 0.80);
+  const currGripAccel = muBase * GRAVITY * currAeroBoost;
   const currLatDemand = ai.speedMs * ai.speedMs * Math.max(currAbsK, ahead12AbsK * 0.75);
-  const kammLatFrac = Math.min(0.84, currLatDemand / Math.max(8.0, currGripAccel));
-  const kammBrakeScale = Math.sqrt(Math.max(0.30, 1 - kammLatFrac * kammLatFrac));
+  const kammLatFrac = Math.min(0.86, currLatDemand / Math.max(8.0, currGripAccel));
+  const kammBrakeScale = Math.sqrt(Math.max(0.28, 1 - kammLatFrac * kammLatFrac));
 
-  // Straight-line base braking deceleration (decoupled from current lateral G & AWD corner trim)
-  const brakeRearScale = 0.50 + 0.50 * rearStabilityScale;
-  const baseBrakeDecel = Math.max(
-    9.8,
-    Math.min(
-      34.5,
-      muBase *
-        GRAVITY *
-        0.88 *
-        brakeRearScale *
-        diffCfg.brakeDecelScale *
-        (brakeBiasScale + humanBrakeVar * 0.45),
-    ),
+  // Single honest profile-utilization scaling across Easy / Medium / Pro (zero double-throttling, zero rubberbanding)
+  const humanPaceVar = Math.sin(ai.trackT * Math.PI * 6 + seed) * impAmp * diffCfg.lineNoiseScale;
+  const personalityCornerBonus =
+    profile.personality === 'smooth' && localCurv > 0.004 && localCurv < 0.012
+      ? 1.012
+      : profile.personality === 'apex' && localCurv >= 0.009 && localCurv < 0.024
+        ? 1.010
+        : 1.0;
+  const effUtil = Math.max(
+    0.50,
+    Math.min(1.015, diffCfg.profileUtilization * profile.paceFactor * personalityCornerBonus * (1 + humanPaceVar * 0.32)),
   );
-  const brakeMarginM = Math.max(3.4, Math.min(7.2, 4.7 + brakeBiasM * 0.30));
-  const brakingHorizon = Math.max(115, (ai.speedMs * ai.speedMs) / (2 * Math.max(9.8, baseBrakeDecel * 0.85)) + 26);
-  const carTopSpeedMs = Math.min(118, ai.spec.topSpeedKmh / 3.6);
-  const straightTopSpeedMs = carTopSpeedMs * diffCfg.paceMult;
 
-  // Helper: compute physically sustainable cornering speed from actual racing-line curvature
-  // (corners governed cleanly by cornerGripScale; straights governed by paceMult — zero double-throttling)
-  const computeCornerSpeed = (absK: number): number => {
-    if (absK < 0.0012) return straightTopSpeedMs;
-    // Geometric steering-lock / yaw-rate safety taper strictly for extreme U-turn hairpins below R = 22.7m (absK > 0.044)
-    const hairpinTaper = absK > 0.044 ? Math.max(0.42, 1 - (absK - 0.044) * 14.0) : 1.0;
-    const v0Sq = (baseLatAccel * hairpinTaper) / absK;
-    // Skidpad-calibrated aero downforce grip boost (accounts for tire load sensitivity)
-    const aeroFactor = 1 + Math.min(0.42, aeroDownforcePerSpeedSq * v0Sq * 0.62);
-    const latAccel = baseLatAccel * aeroFactor * hairpinTaper;
-    return Math.min(straightTopSpeedMs, Math.sqrt(latAccel / absK));
-  };
+  // When forced off the optimal racing line (e.g. overtaking/side-by-side outside), tighten speed
+  // proportionally to sqrt(racingLineK / centerlineK) and smoothly add braking lead so the car never washes wide.
+  const offIdealDist = Math.abs(ai.lateralOffset - currSample.idealLaneOffset);
+  const offIdealBlend = Math.max(
+    Math.max(0, Math.min(1, (offIdealDist - 1.9) / 2.6)),
+    activePassManeuver || hasSideBySide ? 0.72 : 0,
+  );
+  const useAheadOffLine = activePassManeuver || hasSideBySide || offIdealBlend > 0.25;
+  const centerLocalK = Math.max(
+    Math.abs(currSample.curvature),
+    Math.abs(brake12.curvature) * 0.95,
+    useAheadOffLine ? Math.abs(entry28.curvature) * 0.92 : 0,
+  );
+  const rlLocalK = Math.max(
+    currAbsK,
+    ahead12AbsK * 0.95,
+    useAheadOffLine ? ahead28AbsK * 0.92 : 0,
+  );
+  let offLineScale = 1.0;
+  if (offIdealBlend > 0 && centerLocalK > rlLocalK + 0.0015 && rlLocalK > 0.002) {
+    const ratio = Math.sqrt(rlLocalK / centerLocalK);
+    offLineScale = 1 - offIdealBlend * (1 - ratio);
+  }
 
-  // Detect corner exit in ALL corners (including slow hairpins) once car is on its line and radius opens
+  // Exact braking-point actuation lead (just 1-2 physics steps of travel on Pro + personality brakeBiasM + difficulty margin)
+  const smoothOutsideBlend = Math.max(
+    0,
+    Math.min(1, (absLat - track.trackHalfWidth * 0.56) / Math.max(1.2, track.trackHalfWidth * 0.24)),
+  );
+  const offLineBrakeLeadM =
+    (offIdealBlend > 0 && offLineScale < 0.97 ? offIdealBlend * 7.5 : 0) +
+    smoothOutsideBlend * offIdealBlend * 4.5;
+  const brakeLeadM = Math.max(
+    0.8,
+    Math.min(20.0, 1.0 + ai.speedMs * 0.024 + diffCfg.brakeLeadExtraM + brakeBiasM * 0.30 + offLineBrakeLeadM),
+  );
+  const tBrakeLook = (ai.trackT + brakeLeadM / speedProfile.totalLength) % 1;
+  const vBackCurr = sampleProfileArray(speedProfile.vBackward, ai.trackT);
+  const vBackAhead = sampleProfileArray(speedProfile.vBackward, tBrakeLook);
+  const vProfCurr = sampleProfileArray(speedProfile.vProfile, ai.trackT);
+
+  // Detect corner exit once car is on its line and racing-line curvature is opening up
   const offTargetLine = Math.abs(ai.lateralOffset - ai.aiLaneOffset);
   const isExitingCorner =
     currAbsK > 0.0055 &&
     ahead12AbsK < currAbsK * 0.86 &&
     ahead28AbsK < currAbsK * 0.76 &&
     offTargetLine < 1.5;
-  const currReversalK = Math.max(0, currSample.racingLineAbsCurvature - Math.abs(currSample.racingLineCurvature));
-  const ahead12ReversalK = Math.max(0, brake12.racingLineAbsCurvature - Math.abs(brake12.racingLineCurvature));
-  const baseEffLocalK =
-    (isExitingCorner ? currAbsK * 0.50 + ahead12AbsK * 0.50 : Math.max(currAbsK, ahead12AbsK * 0.95)) +
-    Math.max(currReversalK, ahead12ReversalK) * 0.45;
-  // When forced off the optimal racing line (e.g. side-by-side/overtaking outside), the car cannot use
-  // the widened racing-line radius — blend toward the true local track curvature so it never washes wide.
-  const offIdealDist = Math.abs(ai.lateralOffset - currSample.idealLaneOffset);
-  const offIdealBlend = Math.max(0, Math.min(1, (offIdealDist - 1.4) / 2.6));
-  const centerLocalK = Math.max(Math.abs(currSample.curvature), Math.abs(brake12.curvature) * 0.95);
-  const effLocalK =
-    offIdealBlend > 0 && centerLocalK > baseEffLocalK
-      ? baseEffLocalK + (centerLocalK - baseEffLocalK) * offIdealBlend
-      : baseEffLocalK;
-  let vLimit = computeCornerSpeed(effLocalK);
 
-  // Backward path-integrated Kamm-circle braking profile up to brakingHorizon (zero allocations):
-  // Integrates true local aero downforce + local curvature Kamm friction circle at each segment
-  // along the braking zone so corner exits never prematurely cap braking for the next straight/corner.
-  const sampleCount = track.sampleCount;
-  const ds = track.totalLength / sampleCount;
-  const fIdx = ai.trackT * sampleCount;
-  const baseIdx = Math.floor(fIdx) % sampleCount;
-  const fracDist = (fIdx - Math.floor(fIdx)) * ds;
-  const maxLookSteps = Math.min(sampleCount - 1, Math.ceil((brakingHorizon + ds) / ds));
-  const offLineHorizonBlend = Math.max(offIdealBlend, activePassManeuver || hasSideBySide ? 0.65 : 0);
-  let vAllowed = straightTopSpeedMs;
-  for (let step = maxLookSteps; step >= 1; step--) {
-    const sAhead = track.samples[(baseIdx + step) % sampleCount];
-    const signedAbsK = Math.abs(sAhead.racingLineCurvature);
-    // Add yaw-reversal margin specifically for rapid S-chicanes where signed curvature flips across the window
-    const reversalK = Math.max(0, sAhead.racingLineAbsCurvature - signedAbsK);
-    let absK = Math.max(signedAbsK, sAhead.racingLineAbsCurvature * 0.96) + reversalK * 0.45;
-    const aheadDist = step * ds - fracDist;
-    if (offLineHorizonBlend > 0 && aheadDist < 55) {
-      const distW = offLineHorizonBlend * (1 - aheadDist / 55);
-      const centerK = Math.abs(sAhead.curvature);
-      if (centerK > absK) absK += (centerK - absK) * distW;
-    }
-    const vCorner = computeCornerSpeed(absK);
-    if (vCorner < vAllowed) vAllowed = vCorner;
-
-    const effCurr = Math.max(0, step * ds - fracDist - brakeMarginM);
-    const effPrev = Math.max(0, (step - 1) * ds - fracDist - brakeMarginM);
-    const segDist = effCurr - effPrev;
-    if (segDist > 0 && vAllowed < straightTopSpeedMs) {
-      const segAero = 1 + Math.min(0.24, aeroDownforcePerSpeedSq * vAllowed * vAllowed * 0.42);
-      const segGrip = muBase * GRAVITY * segAero * awdCornerTrim * rearStabilityScale;
-      const segLatDemand = vAllowed * vAllowed * absK;
-      const segKammFrac = Math.min(0.84, segLatDemand / Math.max(8.0, segGrip));
-      const segKammScale = Math.sqrt(Math.max(0.32, 1 - segKammFrac * segKammFrac));
-      const localDecel = Math.min(35.0, baseBrakeDecel * segAero * segKammScale);
-      vAllowed = Math.min(straightTopSpeedMs, Math.sqrt(vAllowed * vAllowed + 2 * localDecel * segDist));
-    }
-  }
-  if (vAllowed < vLimit) vLimit = vAllowed;
-
-  // Honest difficulty pace with zero rubber-banding on Pro and near-invisible long-range trim (>140m) on Easy/Medium
-  let packFactor = 1.0;
-  if (options?.gapToPlayerMeters !== undefined && (diffCfg.elasticityDown > 0 || diffCfg.elasticityUp > 0)) {
-    if (gapToPlayer > 140 && diffCfg.elasticityDown > 0) {
-      const t = Math.min(1, (gapToPlayer - 140) / 180);
-      packFactor = 1 - t * diffCfg.elasticityDown;
-    } else if (gapToPlayer < -140 && diffCfg.elasticityUp > 0) {
-      const t = Math.min(1, (-gapToPlayer - 140) / 180);
-      packFactor = 1 + t * diffCfg.elasticityUp;
-    }
-  }
+  const vBackRaw = Math.min(vBackCurr, vBackAhead) * offLineScale;
+  const vProfRaw = vProfCurr * offLineScale;
+  const tSlopeLook = (ai.trackT + Math.max(10.0, speedProfile.ds * 1.2) / speedProfile.totalLength) % 1;
+  const vBackSlopeDrop = vBackCurr - sampleProfileArray(speedProfile.vBackward, tSlopeLook);
 
   const surfaceSpeedMult = offTrack ? 0.56 : 1.0;
   // Relative-to-track-width edge trim: only trims if genuinely washing outward off the intended line near track edge
@@ -2717,40 +3096,70 @@ export function computeAiControls(
       )
     : 1.0;
 
-  let targetSpeed = vLimit * profile.paceFactor * packFactor * surfaceSpeedMult * wideLineTrim;
-
   // Real-driver understeer recovery: inside a corner, if steering is near full lock and the car is
-  // washing outward near the edge (or severely >2.1m off its target line), lift to restore front-axle bite
+  // washing outward near the outer half of the road, lift to restore front-axle bite
+  let understeerTrim = 1.0;
   const edgeUndersteer =
-    absLat > track.trackHalfWidth * 0.40 && offTargetLine > 0.85 && latVelOutward > 0.50;
-  const severeLineWash = offTargetLine > 2.1 && latVelAwayFromLine > 0.75;
+    absLat > track.trackHalfWidth * 0.50 && offTargetLine > 1.0 && latVelOutward > 0.55;
+  const severeLineWash = absLat > track.trackHalfWidth * 0.52 && offTargetLine > 2.4 && latVelAwayFromLine > 0.85;
   if (localCurv > 0.0055 && Math.abs(steer) > 0.88 && ai.speedMs > 13 && (edgeUndersteer || severeLineWash)) {
     const washRate = severeLineWash ? Math.max(latVelOutward, latVelAwayFromLine) : latVelOutward;
-    targetSpeed *= Math.max(0.72, 1 - Math.min(0.28, (washRate - 0.50) * 0.11));
+    understeerTrim = Math.max(0.76, 1 - Math.min(0.24, (washRate - 0.55) * 0.10));
   }
 
-  // Apply smooth traffic speed cap if boxed in behind a slower car
-  if (trafficSpeedCap < targetSpeed) {
-    targetSpeed = trafficSpeedCap;
+  const safetyMult = surfaceSpeedMult * wideLineTrim * understeerTrim;
+
+  // Braking envelope target (exact physical ceiling for upcoming corner/apex, plus traffic cap)
+  let vBrakeTarget = vBackRaw * effUtil * safetyMult;
+  if (trafficSpeedCap < vBrakeTarget) {
+    vBrakeTarget = trafficSpeedCap;
   }
 
-  // 5. Crisp 3-zone throttle / apex-hold / progressive Kamm-aware threshold-brake controller
+  // Acceleration target: Pro runs full throttle (including slipstream) right up to the exact braking envelope,
+  // while Medium/Easy smoothly follow their scaled forward-backward profile without phantom straight-line braking.
+  let vAccelTarget =
+    diffCfg.profileUtilization >= 0.98
+      ? vBrakeTarget
+      : Math.min(vBrakeTarget, vProfRaw * effUtil * safetyMult);
+  if (trafficSpeedCap < vAccelTarget) {
+    vAccelTarget = trafficSpeedCap;
+  }
+
+  // 5. Crisp zero-chatter throttle / coast / Kamm-aware threshold-brake controller
   let throttle = 0;
   let brake = 0;
-  const speedDiff = targetSpeed - ai.speedMs;
+  const brakeOverspeed = ai.speedMs - vBrakeTarget;
+  const accelDeficit = vAccelTarget - ai.speedMs;
+  const inBrakingZone = vBackSlopeDrop > 0.65 && ai.speedMs > vBrakeTarget - 0.8;
+  const urgentSlowdown = inBrakingZone || trafficSpeedCap < vBackRaw * effUtil || washingWide || offTrack;
+  const brakeDeadband = urgentSlowdown ? 0.10 : 0.68;
 
-  if (speedDiff > 0.08) {
-    // Crisp throttle application on corner exits (reaches full power cleanly without lagging)
-    // Scale straight-line max throttle gently by difficulty paceMult so Easy/Medium differ smoothly without double-throttling corners
-    const straightThrottleCap = Math.min(1.0, diffCfg.paceMult + 0.03);
-    throttle = Math.min(straightThrottleCap, 0.62 + (speedDiff - 0.08) * 0.42);
-    // Corner-exit discipline scaled by difficulty (and subtle AWD front-axle Kamm protection at high steer)
-    if (Math.abs(steer) > 0.45 && !isExitingCorner) {
-      const steerFrac = Math.min(1, (Math.abs(steer) - 0.45) / 0.55);
-      throttle *= diffCfg.throttleExitScale + (1 - diffCfg.throttleExitScale) * (1 - steerFrac);
-      if (ai.spec.drivetrain === 'AWD' && Math.abs(steer) > 0.68) {
-        throttle *= 1 - 0.16 * steerFrac;
+  if (brakeOverspeed > brakeDeadband) {
+    // Smooth C0-continuous progressive threshold braking right at the exact braking point
+    const overspeed = brakeOverspeed - brakeDeadband;
+    brake = Math.min(1, overspeed * (inBrakingZone ? 1.15 : 0.88));
+    // Kamm-circle trail-braking guard: modulate brake under high lateral G in fast sweepers so rear axle never snaps loose
+    // (ABS already protects lower-speed tight corners via steering-aware rearAbsSteerReduce)
+    if (ai.speedMs > 36 && kammLatFrac > 0.60 && absLat < track.trackHalfWidth * 0.70) {
+      const kammBrakeCap = Math.max(0.48, kammBrakeScale * 1.12);
+      if (brake > kammBrakeCap && brakeOverspeed < 6.5) {
+        brake = kammBrakeCap;
       }
+    }
+    if (Math.abs(steer) > 0.62 && brakeOverspeed < 2.6 && absLat < track.trackHalfWidth * 0.64) {
+      const steerFrac = Math.min(1, (Math.abs(steer) - 0.62) / 0.38);
+      brake *= 1 - 0.22 * steerFrac;
+    } else if (washingWide && Math.abs(steer) > 0.78 && !offTrack) {
+      // Preserve front lateral grip while decelerating back from outer asphalt edge
+      brake = Math.min(brake, 0.72);
+    }
+  } else if (accelDeficit > 0.08) {
+    // Crisp throttle application tracking the precomputed forward-backward profile (no double-throttling)
+    throttle = Math.min(1.0, 0.60 + (accelDeficit - 0.08) * 0.44);
+    // Subtle AWD front-axle Kamm protection at deep steering lock
+    if (ai.spec.drivetrain === 'AWD' && !isExitingCorner && Math.abs(steer) > 0.72) {
+      const steerFrac = Math.min(1, (Math.abs(steer) - 0.72) / 0.28);
+      throttle *= 1 - 0.14 * steerFrac;
     }
     // Gentle rear-slip guard (AI already runs with TCS/ESC, so only trim genuine oversteer slides)
     const absRearSlip = Math.abs(ai.rearSlipAngleRad);
@@ -2759,32 +3168,13 @@ export function computeAiControls(
     }
     // Prevent mid-corner full-throttle front-axle unload while already near steering limit
     if (!isExitingCorner && Math.abs(steer) > 0.88 && localCurv > 0.015) {
-      throttle *= 0.78;
+      throttle *= 0.80;
     }
-  } else if (speedDiff >= -0.62) {
-    // Apex-hold maintenance throttle band (holds speed through induced corner drag without dead coasting)
-    const coastT = (speedDiff + 0.62) / 0.70; // 0 at -0.62, 1 at +0.08
-    throttle = coastT * 0.62;
+  } else if (accelDeficit >= -0.60) {
+    // Smooth apex-hold maintenance throttle band (zero brake chatter mid-corner or on straights)
+    const coastT = (accelDeficit + 0.60) / 0.68; // 0 at -0.60, 1 at +0.08
+    throttle = coastT * 0.60;
     brake = 0;
-  } else {
-    // Smooth C0-continuous progressive threshold braking (zero step-jump chatter at -0.62 m/s)
-    const overspeed = -speedDiff - 0.62;
-    brake = Math.min(1, overspeed * 0.95);
-    // Kamm-circle trail-braking guard: modulate brake under high lateral G so rear axle never snaps loose
-    // in high-speed sweepers (e.g., Silverstone Chapel/Stowe entry)
-    if (kammLatFrac > 0.45 && absLat < track.trackHalfWidth * 0.70) {
-      const kammBrakeCap = Math.max(0.42, kammBrakeScale * 1.08);
-      if (brake > kammBrakeCap && speedDiff > -6.0) {
-        brake = kammBrakeCap;
-      }
-    }
-    if (Math.abs(steer) > 0.58 && speedDiff > -2.4 && absLat < track.trackHalfWidth * 0.64) {
-      const steerFrac = Math.min(1, (Math.abs(steer) - 0.58) / 0.42);
-      brake *= 1 - 0.24 * steerFrac;
-    } else if (washingWide && Math.abs(steer) > 0.78 && !offTrack) {
-      // Preserve front lateral grip while decelerating back from outer asphalt edge (avoid Kamm lock-slide)
-      brake = Math.min(brake, 0.72);
-    }
   }
 
   if (isWallWedged) {
