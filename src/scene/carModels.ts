@@ -3375,7 +3375,7 @@ export async function loadCarModelRig(
   // 5. Vehicle-Dimension-Scaled Underbody AO + Soft Penumbra + 4 Tire Contact Footprints
   const scaledCarW = Math.max(1.72, Math.min(2.38, size.x * scale));
   const scaledCarL = Math.max(3.95, Math.min(5.25, size.z * scale));
-  const shadowGeo = new THREE.PlaneGeometry(scaledCarW * 1.12, scaledCarL * 1.06);
+  const shadowGeo = new THREE.PlaneGeometry(scaledCarW * 1.18, scaledCarL * 1.12);
   shadowGeo.rotateX(-Math.PI / 2);
   const shadowMat = new THREE.MeshBasicMaterial({
     map: contactShadowMap,

@@ -544,8 +544,8 @@ function createAsphaltMicroDetailTexture(maxAnisotropy: number): THREE.DataTextu
       const mid = sampleBilinear(gMid, 64, u, v);
       const fine = sampleBilinear(gFine, 128, u, v);
       const grit = rand();
-      // Subtle aggregate heightfield combining crisp stone flecks & bituminous patches
-      const h = Math.max(0, Math.min(1, macro * 0.22 + mid * 0.26 + fine * 0.26 + grit * 0.26));
+      // Multi-scale aggregate heightfield combining mid-frequency tarmac undulation & fine stone flecks
+      const h = Math.max(0, Math.min(1, macro * 0.24 + mid * 0.34 + fine * 0.24 + grit * 0.18));
       height[y * size + x] = h;
     }
   }
@@ -562,9 +562,9 @@ function createAsphaltMicroDetailTexture(maxAnisotropy: number): THREE.DataTextu
       const hU = height[yUp * size + x];
       const hD = height[yDn * size + x];
 
-      const nx = Math.max(-1, Math.min(1, (hL - hR) * 2.6));
-      const ny = Math.max(-1, Math.min(1, (hU - hD) * 2.6));
-      const rough = Math.max(0, Math.min(1, 0.28 + h * 0.56));
+      const nx = Math.max(-1, Math.min(1, (hL - hR) * 3.6));
+      const ny = Math.max(-1, Math.min(1, (hU - hD) * 3.6));
+      const rough = Math.max(0, Math.min(1, 0.20 + h * 0.68));
       const idx = (y * size + x) * 4;
       data[idx] = Math.round(h * 255);
       data[idx + 1] = Math.round(rough * 255);
@@ -619,30 +619,32 @@ varying vec3 vAsphaltWorldPos;`,
       .replace(
         '#include <color_fragment>',
         `#include <color_fragment>
-vec4 asphFine = texture2D(uAsphDetail, vAsphaltWorldPos.xz * 0.28);
-float asphMacro = texture2D(uAsphDetail, vAsphaltWorldPos.xz * 0.055).r;
-vec2 asphPatchUv = mat2(0.80, -0.60, 0.60, 0.80) * (vAsphaltWorldPos.xz * 0.014);
+vec4 asphFine = texture2D(uAsphDetail, vAsphaltWorldPos.xz * 0.34);
+vec4 asphMid = texture2D(uAsphDetail, mat2(0.76, -0.65, 0.65, 0.76) * (vAsphaltWorldPos.xz * 0.095));
+float asphMacro = texture2D(uAsphDetail, vAsphaltWorldPos.xz * 0.042).r;
+vec2 asphPatchUv = mat2(0.80, -0.60, 0.60, 0.80) * (vAsphaltWorldPos.xz * 0.015);
 float asphPatch = texture2D(uAsphDetail, asphPatchUv).r;
 float asphTar = texture2D(uAsphDetail, mat2(0.62, 0.78, -0.78, 0.62) * (vAsphaltWorldPos.xz * 0.036)).g;
-float asphGrain = mix(asphFine.r, asphMacro, 0.26);
-vec3 asphTone = mix(vec3(0.94, 0.95, 0.99), vec3(1.04, 1.01, 0.97), asphPatch);
-float asphWear = mix(0.94, 1.05, asphTar);
-diffuseColor.rgb *= mix(0.72, 1.09, asphGrain) * asphTone * asphWear;`,
+float asphGrain = mix(asphFine.r, asphMid.r, 0.38);
+asphGrain = mix(asphGrain, asphMacro, 0.22);
+vec3 asphTone = mix(vec3(0.93, 0.95, 0.99), vec3(1.04, 1.01, 0.96), asphPatch);
+float asphWear = mix(0.92, 1.06, asphTar);
+diffuseColor.rgb *= mix(0.74, 1.10, asphGrain) * asphTone * asphWear;`,
       )
       .replace(
         '#include <roughnessmap_fragment>',
         `#include <roughnessmap_fragment>
-roughnessFactor = clamp(roughnessFactor + (asphFine.g - 0.5) * 0.36 - (1.0 - asphMacro) * 0.09 + (asphPatch - 0.5) * 0.14 - (0.5 - asphTar) * 0.06, 0.36, 0.94);`,
+roughnessFactor = clamp(roughnessFactor + (asphFine.g - 0.5) * 0.34 + (asphMid.g - 0.5) * 0.22 - (1.0 - asphMacro) * 0.10 + (asphPatch - 0.5) * 0.16 - (0.5 - asphTar) * 0.08, 0.32, 0.92);`,
       )
       .replace(
         '#include <normal_fragment_maps>',
         `#include <normal_fragment_maps>
-vec2 asphN = asphFine.ba * 2.0 - 1.0;
-normal = normalize(normal + (viewMatrix * vec4(asphN.x, 0.0, asphN.y, 0.0)).xyz * 0.42);
+vec2 asphN = (asphFine.ba * 2.0 - 1.0) * 0.40 + (asphMid.ba * 2.0 - 1.0) * 0.13;
+normal = normalize(normal + (viewMatrix * vec4(asphN.x, 0.0, asphN.y, 0.0)).xyz);
 float asphNdotV = clamp(abs(dot(normal, normalize(vViewPosition))), 0.0, 1.0);
 float asphGraze = pow(1.0 - asphNdotV, 3.0);
-roughnessFactor = clamp(roughnessFactor - asphGraze * (0.24 + 0.12 * asphTar), 0.24, 0.94);
-metalnessFactor = clamp(metalnessFactor + asphGraze * 0.07 * (0.55 + 0.45 * asphTar), 0.0, 0.28);`,
+roughnessFactor = clamp(roughnessFactor - asphGraze * (0.22 + 0.10 * asphTar), 0.28, 0.92);
+metalnessFactor = clamp(metalnessFactor + asphGraze * 0.065 * (0.52 + 0.48 * asphTar), 0.0, 0.26);`,
       );
   };
   mat.needsUpdate = true;
@@ -682,24 +684,24 @@ varying vec3 vCurbWorldPos;`,
       .replace(
         '#include <color_fragment>',
         `#include <color_fragment>
-vec4 curbFine = texture2D(uCurbDetail, vCurbWorldPos.xz * 0.42);
-float curbScuff = texture2D(uCurbDetail, mat2(0.75, -0.66, 0.66, 0.75) * (vCurbWorldPos.xz * 0.09)).r;
-float curbWeath = mix(0.84, 1.06, curbFine.r) * mix(0.88, 1.03, curbScuff);
+vec4 curbFine = texture2D(uCurbDetail, vCurbWorldPos.xz * 0.48);
+vec4 curbMid = texture2D(uCurbDetail, mat2(0.75, -0.66, 0.66, 0.75) * (vCurbWorldPos.xz * 0.13));
+float curbWeath = mix(0.84, 1.07, curbFine.r) * mix(0.88, 1.04, curbMid.r);
 diffuseColor.rgb *= curbWeath;`,
       )
       .replace(
         '#include <roughnessmap_fragment>',
         `#include <roughnessmap_fragment>
-roughnessFactor = clamp(roughnessFactor + (curbFine.g - 0.5) * 0.28 + (curbScuff - 0.5) * 0.10, 0.42, 0.96);`,
+roughnessFactor = clamp(roughnessFactor + (curbFine.g - 0.5) * 0.30 + (curbMid.g - 0.5) * 0.16, 0.36, 0.94);`,
       )
       .replace(
         '#include <normal_fragment_maps>',
         `#include <normal_fragment_maps>
-vec2 curbN = curbFine.ba * 2.0 - 1.0;
-normal = normalize(normal + (viewMatrix * vec4(curbN.x, 0.0, curbN.y, 0.0)).xyz * 0.18);
+vec2 curbN = (curbFine.ba * 2.0 - 1.0) * 0.32 + (curbMid.ba * 2.0 - 1.0) * 0.16;
+normal = normalize(normal + (viewMatrix * vec4(curbN.x, 0.0, curbN.y, 0.0)).xyz);
 float curbNdotV = clamp(abs(dot(normal, normalize(vViewPosition))), 0.0, 1.0);
-float curbGraze = pow(1.0 - curbNdotV, 3.0);
-roughnessFactor = clamp(roughnessFactor - curbGraze * 0.18, 0.34, 0.96);`,
+float curbGraze = pow(1.0 - curbNdotV, 2.8);
+roughnessFactor = clamp(roughnessFactor - curbGraze * 0.24, 0.26, 0.94);`,
       );
   };
   mat.needsUpdate = true;
@@ -1352,10 +1354,10 @@ export function createGlbCircuitWorld(
   function applyTimeOfDay(mode: TimeOfDayMode): void {
     currentMode = mode;
     const rough =
-      mode === 'night' ? 0.52 : mode === 'overcast' ? 0.66 : mode === 'golden' ? 0.68 : 0.74;
+      mode === 'night' ? 0.48 : mode === 'overcast' ? 0.62 : mode === 'golden' ? 0.62 : 0.68;
     const envInt =
-      mode === 'night' ? 1.24 : mode === 'overcast' ? 1.02 : mode === 'golden' ? 0.94 : 0.80;
-    const metal = mode === 'night' ? 0.14 : mode === 'overcast' ? 0.06 : mode === 'golden' ? 0.06 : 0.04;
+      mode === 'night' ? 1.24 : mode === 'overcast' ? 1.02 : mode === 'golden' ? 1.02 : 0.92;
+    const metal = mode === 'night' ? 0.14 : mode === 'overcast' ? 0.06 : mode === 'golden' ? 0.07 : 0.05;
     for (const m of roadMats) {
       if (!m.roughnessMap) m.roughness = rough;
       m.metalness = metal;
@@ -2060,16 +2062,19 @@ export function createGlbCircuitWorld(
               }
               if (isSecondaryAsphalt) {
                 m.color.setRGB(0.55, 0.55, 0.57);
+              } else if (circuitId === 'hungaroring' && /^drs_floor_a_01\.001_(76|14|46|78)$/.test(mName)) {
+                // Ground chalky bright Hungaroring tarmac slightly so directional sunlight & micro-sheen read cleanly
+                m.color.setRGB(0.84, 0.85, 0.88);
               } else if (circuitId === 'silverstone' && /^asphalt\.001$/i.test(mName)) {
                 // Ground chalky light-grey Silverstone tarmac toward crisp GT7 British dark slate asphalt
                 m.color.setRGB(0.68, 0.70, 0.73);
               } else if (circuitId === 'silverstone' && /^asph_pitlane\.001$/i.test(mName)) {
                 m.color.setRGB(0.64, 0.65, 0.67);
               }
-              if (isPrimaryAsphalt) {
+              if (isPrimaryAsphalt || (role === 'asphalt' && !isGrooveDecal && !isLineMarking)) {
                 attachWorldSpaceAsphaltDetail(m, asphaltDetailTex);
               } else if (role === 'curb') {
-                m.envMapIntensity = 0.85;
+                m.envMapIntensity = 0.92;
                 attachWorldSpaceCurbDetail(m, asphaltDetailTex);
               }
               if (isGrooveDecal && !isHungaroringCrackDecal) {

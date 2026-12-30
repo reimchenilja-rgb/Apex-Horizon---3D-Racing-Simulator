@@ -659,11 +659,11 @@ export function buildTrackWorld(
       color: 0xffffff,
       map: textures.asphaltMap,
       normalMap: textures.asphaltNormal,
-      normalScale: new THREE.Vector2(0.24, 0.24),
+      normalScale: new THREE.Vector2(0.36, 0.36),
       roughnessMap: textures.asphaltRoughness,
       roughness: 1.0, // Driven by asphaltRoughness map (~0.34 rubber sheen .. ~0.92 aggregate)
       metalness: 0.06,
-      envMapIntensity: 0.48,
+      envMapIntensity: 0.62,
       side: THREE.DoubleSide,
     }),
   );
@@ -696,9 +696,11 @@ export function buildTrackWorld(
       color: 0xffffff,
       map: textures.curbMap,
       normalMap: textures.curbNormal,
-      normalScale: new THREE.Vector2(0.34, 0.34),
-      roughness: 0.78,
+      normalScale: new THREE.Vector2(0.46, 0.46),
+      roughnessMap: textures.curbRoughness,
+      roughness: 1.0,
       metalness: 0.04,
+      envMapIntensity: 0.72,
       side: THREE.FrontSide,
     }),
   );

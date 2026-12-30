@@ -19,7 +19,7 @@ interface ParticleSlot {
   emissive: number;
 }
 
-const MAX_PARTICLES = 120;
+const MAX_PARTICLES = 180;
 const MAX_SKID_QUADS = 360;
 const SKID_FADE_SEC = 14.0;
 
@@ -364,14 +364,16 @@ export class RacingEffectsPool {
     vy: number,
     vz: number,
     hexColor: number,
+    intensity = 0.72,
   ): void {
     const idx = this.particleCursor;
     this.particleCursor = (this.particleCursor + 1) % MAX_PARTICLES;
     const slot = this.particles[idx];
+    const k = Math.max(0.25, Math.min(1.0, intensity));
 
     slot.active = true;
     slot.age = 0;
-    slot.maxAge = 0.52 + Math.random() * 0.32;
+    slot.maxAge = (0.54 + Math.random() * 0.34) * (0.82 + 0.32 * k);
     slot.px = x;
     slot.py = y;
     slot.pz = z;
@@ -379,10 +381,10 @@ export class RacingEffectsPool {
     slot.vy = vy;
     slot.vz = vz;
     slot.rot = Math.random() * Math.PI * 2;
-    slot.rotVel = (Math.random() - 0.5) * 1.4;
-    slot.sizeStart = 0.44 + Math.random() * 0.14;
-    slot.sizeEnd = 1.35 + Math.random() * 0.52;
-    slot.peakAlpha = 0.22 + Math.random() * 0.09;
+    slot.rotVel = (Math.random() - 0.5) * 1.5;
+    slot.sizeStart = (0.38 + Math.random() * 0.14) * (0.78 + 0.38 * k);
+    slot.sizeEnd = (1.30 + Math.random() * 0.56) * (0.76 + 0.44 * k);
+    slot.peakAlpha = (0.20 + Math.random() * 0.10) * (0.62 + 0.78 * k);
     slot.emissive = 0.0;
 
     this._color.setHex(hexColor);

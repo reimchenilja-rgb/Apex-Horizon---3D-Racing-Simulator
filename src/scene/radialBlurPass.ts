@@ -7,20 +7,20 @@ import { ShaderPass } from 'three/addons/postprocessing/ShaderPass.js';
  */
 export const RADIAL_BLUR_CONFIG = {
   enabledByDefault: true,
-  startSpeedKmh: 165, // Ultra-minimal onset only at high racing speed
-  maxSpeedKmh: 310, // Full (still very subtle) peripheral intensity near top speed
-  maxStrengthChase: 0.008, // Ultra-minimal peripheral streak in chase cam
-  maxStrengthCockpit: 0.011, // Ultra-minimal peripheral streak in cockpit/hood cam
-  innerSharpRadius: 0.38, // Wide razor-sharp center around car & horizon
-  outerBlurRadius: 0.96, // Soft peripheral ramp only at extreme screen edges
-  smoothingRate: 7.0, // Framerate-independent exponential damping (1/s)
+  startSpeedKmh: 120, // Crisp onset at racing speeds; slow corners stay 100% sharp
+  maxSpeedKmh: 285, // Full subtle peripheral streak near top speed
+  maxStrengthChase: 0.026, // Clean peripheral speed streak in chase cam (car & center razor-sharp)
+  maxStrengthCockpit: 0.032, // Slightly more immersive edge streak in cockpit/hood cam
+  innerSharpRadius: 0.35, // Wide razor-sharp center around car & horizon
+  outerBlurRadius: 0.92, // Smooth peripheral ramp toward screen edges
+  smoothingRate: 7.5, // Framerate-independent exponential damping (1/s)
   camBlurMouseDeadzone: 1.85, // rad/s (~106°/s): gentle & normal mouse drags stay 100% razor sharp
   camBlurMouseFullSpeed: 6.2, // rad/s: strong sudden whip where AAA 180° shutter flick reaches cap
   camBlurMouseJerkThreshold: 7.5, // rad/s²: sudden acceleration threshold boosting crisp flick onset
   camBlurMouseMax: 0.0115, // Tasteful AAA 180° shutter cap (~1.15% screen width, never overdone)
   camBlurAttackRate: 34.0, // Instant onset on a sudden whip
   camBlurDecayRate: 26.0, // Snaps back sharp in <70ms once flick stops
-  samples: 7, // Fixed GPU tap count (6–8 samples for fluid FPS)
+  samples: 8, // Fixed GPU tap count (8 dithered taps = silky smooth, low fill-rate cost)
 } as const;
 
 const RADIAL_BLUR_SHADER = {
@@ -35,7 +35,8 @@ const RADIAL_BLUR_SHADER = {
     uOuterRadius: { value: RADIAL_BLUR_CONFIG.outerBlurRadius },
     // GT7 Filmic Color Grading, Vignette & Subtle Sun Lens Flare (single-pass, zero extra RT cost)
     uGradeEnabled: { value: 0.0 },
-    uVignetteStrength: { value: 0.18 },
+    uVignetteStrength: { value: 0.15 },
+    uSpeedRatio: { value: 0.0 },
     uSunScreenPos: { value: new THREE.Vector2(0.5, 0.5) },
     uSunFlareIntensity: { value: 0.0 },
     uSunFlareColor: { value: new THREE.Color(1.0, 0.88, 0.68) },
@@ -58,6 +59,7 @@ const RADIAL_BLUR_SHADER = {
     uniform float uOuterRadius;
     uniform float uGradeEnabled;
     uniform float uVignetteStrength;
+    uniform float uSpeedRatio;
     uniform vec2 uSunScreenPos;
     uniform float uSunFlareIntensity;
     uniform vec3 uSunFlareColor;
@@ -72,16 +74,20 @@ const RADIAL_BLUR_SHADER = {
     }
 
     vec3 applyGt7Grading(vec3 col) {
-      // Subtle cool shadow lift / clean neutral highlights / natural desaturation
+      // Subtle cinematic ACES-tuned motorsport color grade (linear-space safe, zero crushed blacks):
+      // cool-slate shadow depth, crisp warm sunlit highlights, gentle filmic S-curve contrast
       float luma = dot(col, vec3(0.2126, 0.7152, 0.0722));
-      float shadowMask = clamp(1.0 - smoothstep(0.05, 0.55, luma), 0.0, 1.0);
-      vec3 coolShift = vec3(0.96, 0.985, 1.03);
-      col *= mix(vec3(1.0), coolShift, shadowMask * 0.45);
-      // Natural motorsport saturation (~1.04 — preserves rich paint color & foliage without washed-out look)
-      col = mix(vec3(luma), col, 1.04);
-      // Subtle filmic micro-contrast punch around mid-grey without clipping highlights
-      col = col * (1.0 + 0.02 * smoothstep(0.25, 0.85, luma)) - vec3(0.010 * (1.0 - smoothstep(0.0, 0.35, luma)));
-      return max(col, vec3(0.0));
+      float shadowMask = clamp(1.0 - smoothstep(0.02, 0.30, luma), 0.0, 1.0);
+      float highlightMask = smoothstep(0.32, 1.10, luma);
+      vec3 coolShadow = vec3(0.955, 0.985, 1.035);
+      vec3 warmHigh = vec3(1.024, 1.006, 0.980);
+      col *= mix(vec3(1.0), coolShadow, shadowMask * 0.40);
+      col *= mix(vec3(1.0), warmHigh, highlightMask * 0.36);
+      // Natural motorsport saturation (~1.06 — keeps car paint rich without neon foliage)
+      col = mix(vec3(luma), col, 1.06);
+      // Multiplicative linear-space micro-contrast (deepens shadows smoothly without clipping to #000)
+      float contrastGain = mix(0.93, 1.045, smoothstep(0.03, 0.62, luma));
+      return max(col * contrastGain, vec3(0.0));
     }
 
     vec3 computeSunLensFlare(vec2 uv) {
@@ -144,9 +150,10 @@ const RADIAL_BLUR_SHADER = {
       if (uGradeEnabled > 0.5) {
         vec3 graded = applyGt7Grading(color.rgb);
         graded += computeSunLensFlare(vUv) * uSunFlareIntensity;
-        // Subtle broadcast lens vignette (~0.18 edge falloff)
-        vec2 vd = (vUv - vec2(0.5)) * vec2(1.15, 1.05);
-        float vig = 1.0 - smoothstep(0.42, 0.98, length(vd)) * uVignetteStrength;
+        // Subtle broadcast lens vignette gently tightening at high speed for speed-tunnel feel
+        vec2 vd = (vUv - vec2(0.5)) * vec2(1.14, 1.04);
+        float vigAmt = uVignetteStrength + clamp(uSpeedRatio, 0.0, 1.0) * 0.055;
+        float vig = 1.0 - smoothstep(0.42, 0.98, length(vd)) * vigAmt;
         color.rgb = graded * vig;
       }
 

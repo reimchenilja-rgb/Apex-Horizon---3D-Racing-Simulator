@@ -6,6 +6,7 @@ export interface ProceduralTextureSet {
   asphaltRoughness: THREE.CanvasTexture;
   curbMap: THREE.CanvasTexture;
   curbNormal: THREE.CanvasTexture;
+  curbRoughness: THREE.CanvasTexture;
   grassMap: THREE.CanvasTexture;
   terrainNormal: THREE.CanvasTexture;
   gravelMap: THREE.CanvasTexture;
@@ -228,7 +229,7 @@ export function createProceduralTextures(maxAnisotropy: number): ProceduralTextu
     }
   }
   const asphaltNormal = configureTexture(
-    heightFieldToNormalCanvas(asphaltHeightSmooth, nSize, nSize, 1.35),
+    heightFieldToNormalCanvas(asphaltHeightSmooth, nSize, nSize, 1.75),
     maxAnisotropy,
     false,
   );
@@ -293,10 +294,32 @@ export function createProceduralTextures(maxAnisotropy: number): ProceduralTextu
     }
   }
   const curbNormal = configureTexture(
-    heightFieldToNormalCanvas(curbHeight, cw, ch, 1.15),
+    heightFieldToNormalCanvas(curbHeight, cw, ch, 1.55),
     maxAnisotropy,
     false,
   );
+
+  // Curb Roughness Map (256x256: semi-matte painted concrete ~0.58 with rougher rubber-scuffed edge & joints ~0.88)
+  const [curbRoughCanvas, curbRoughCtx] = makeCanvas(cw, ch);
+  curbRoughCtx.fillStyle = '#9c9c9c'; // ~0.61 painted concrete
+  curbRoughCtx.fillRect(0, 0, cw, ch);
+  for (let i = 0; i < 3200; i++) {
+    const x = rand() * cw;
+    const y = rand() * ch;
+    const g = 128 + Math.floor(rand() * 76);
+    curbRoughCtx.fillStyle = `rgba(${g},${g},${g},0.35)`;
+    curbRoughCtx.fillRect(x, y, 2, 2);
+  }
+  const edgeScuffGrad = curbRoughCtx.createLinearGradient(0, 0, 56, 0);
+  edgeScuffGrad.addColorStop(0.0, 'rgba(224,224,224,0.72)');
+  edgeScuffGrad.addColorStop(1.0, 'rgba(224,224,224,0.0)');
+  curbRoughCtx.fillStyle = edgeScuffGrad;
+  curbRoughCtx.fillRect(0, 0, 56, ch);
+  curbRoughCtx.fillStyle = '#e0e0e0';
+  curbRoughCtx.fillRect(0, 0, cw, 3);
+  curbRoughCtx.fillRect(0, 127, cw, 3);
+  curbRoughCtx.fillRect(0, ch - 3, cw, 3);
+  const curbRoughness = configureTexture(curbRoughCanvas, maxAnisotropy, false);
 
   // 3. Light-Neutral Organic Alpine Grass/Moss/Soil Detail Map (512x512, seamless wrap)
   //    Multiplied by sunlit vertex colors so slopes stay naturally bright without muddy dark squares.
@@ -530,33 +553,33 @@ export function createProceduralTextures(maxAnisotropy: number): ProceduralTextu
 
   // Grounded ambient-occlusion underbody silhouette + 4 compact tire-contact pads
   shCtx.save();
-  // Soft outer penumbra (fades smoothly to 0 well inside canvas borders)
-  shCtx.filter = 'blur(22px)';
-  fillRoundRect(94, 58, 324, 396, 92, 'rgba(0, 0, 0, 0.30)');
-  // Dense underbody core (side-skirts, floor pan, splitter & diffuser cavity)
-  shCtx.filter = 'blur(11px)';
-  fillRoundRect(114, 78, 284, 356, 66, 'rgba(0, 0, 0, 0.72)');
-  // Tight center underfloor occlusion
-  shCtx.filter = 'blur(7px)';
-  fillRoundRect(142, 108, 228, 296, 48, 'rgba(0, 0, 0, 0.42)');
+  // Wide soft outer ambient-occlusion penumbra (fades smoothly to 0 well inside canvas borders)
+  shCtx.filter = 'blur(26px)';
+  fillRoundRect(82, 48, 348, 416, 102, 'rgba(0, 0, 0, 0.36)');
+  // Dense underbody AO core (side-skirts, floor pan, splitter & diffuser cavity)
+  shCtx.filter = 'blur(12px)';
+  fillRoundRect(108, 72, 296, 368, 68, 'rgba(0, 0, 0, 0.78)');
+  // Deep tight center underfloor occlusion
+  shCtx.filter = 'blur(6px)';
+  fillRoundRect(136, 102, 240, 308, 48, 'rgba(0, 0, 0, 0.56)');
   shCtx.filter = 'none';
   shCtx.restore();
 
   // 4 precise tire contact footprints (FL, FR, RL, RR) with sharp rubber-to-asphalt core
   const pads: ReadonlyArray<[number, number, number]> = [
-    [108, 128, 46],
-    [404, 128, 46],
-    [108, 384, 50],
-    [404, 384, 50],
+    [104, 126, 48],
+    [408, 126, 48],
+    [104, 386, 52],
+    [408, 386, 52],
   ];
   for (const [px, py, rad] of pads) {
     shCtx.save();
     shCtx.translate(px, py);
-    shCtx.scale(0.84, 1.48);
+    shCtx.scale(0.86, 1.50);
     const tg = shCtx.createRadialGradient(0, 0, 3, 0, 0, rad);
-    tg.addColorStop(0.0, 'rgba(0, 0, 0, 0.92)');
-    tg.addColorStop(0.42, 'rgba(0, 0, 0, 0.68)');
-    tg.addColorStop(0.75, 'rgba(0, 0, 0, 0.24)');
+    tg.addColorStop(0.0, 'rgba(0, 0, 0, 0.96)');
+    tg.addColorStop(0.45, 'rgba(0, 0, 0, 0.74)');
+    tg.addColorStop(0.76, 'rgba(0, 0, 0, 0.28)');
     tg.addColorStop(1.0, 'rgba(0, 0, 0, 0.0)');
     shCtx.fillStyle = tg;
     shCtx.beginPath();
@@ -1050,6 +1073,7 @@ export function createProceduralTextures(maxAnisotropy: number): ProceduralTextu
     asphaltRoughness,
     curbMap,
     curbNormal,
+    curbRoughness,
     grassMap,
     terrainNormal,
     gravelMap,
@@ -1086,6 +1110,7 @@ export function createProceduralTextures(maxAnisotropy: number): ProceduralTextu
     asphaltRoughness,
     curbMap,
     curbNormal,
+    curbRoughness,
     grassMap,
     terrainNormal,
     gravelMap,

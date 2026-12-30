@@ -41,17 +41,17 @@ export const TIME_OF_DAY_PRESETS: Record<TimeOfDayMode, TimeOfDayPreset> = {
     shortLabel: 'DAY',
     sunDir: SUN_DIRECTION.clone(),
     sunColor: 0xfff0d6,
-    sunIntensity: 2.35,
+    sunIntensity: 2.50,
     hemiSky: 0x8fb8f0,
     hemiGround: 0x302d28,
-    hemiIntensity: 0.42,
-    rimColor: 0x9ec5ff,
-    rimIntensity: 0.10,
+    hemiIntensity: 0.38,
+    rimColor: 0xa2c8ff,
+    rimIntensity: 0.12,
     backgroundColor: 0x8fb8e6,
     fogColor: 0xa6c4e2,
-    fogDensity: 0.00062,
-    exposure: 0.99,
-    envIntensity: 0.62,
+    fogDensity: 0.00058,
+    exposure: 1.01,
+    envIntensity: 0.65,
     bloomStrength: 0.08,
     bloomThreshold: 1.42,
     headlightIntensity: 0.04,
@@ -64,18 +64,18 @@ export const TIME_OF_DAY_PRESETS: Record<TimeOfDayMode, TimeOfDayPreset> = {
     label: 'Golden Hour',
     shortLabel: 'GOLDEN HOUR',
     sunDir: new THREE.Vector3(92, 22, 48).normalize(),
-    sunColor: 0xffb36e,
-    sunIntensity: 2.20,
+    sunColor: 0xffb46e,
+    sunIntensity: 2.35,
     hemiSky: 0xe2a07c,
-    hemiGround: 0x3b2c24,
-    hemiIntensity: 0.48,
+    hemiGround: 0x362820,
+    hemiIntensity: 0.44,
     rimColor: 0x6f90c6,
-    rimIntensity: 0.14,
+    rimIntensity: 0.15,
     backgroundColor: 0xc97f58,
     fogColor: 0xc98a68,
-    fogDensity: 0.00074,
-    exposure: 0.96,
-    envIntensity: 0.64,
+    fogDensity: 0.00070,
+    exposure: 1.00,
+    envIntensity: 0.78,
     bloomStrength: 0.11,
     bloomThreshold: 1.32,
     headlightIntensity: 1.55,
@@ -89,17 +89,17 @@ export const TIME_OF_DAY_PRESETS: Record<TimeOfDayMode, TimeOfDayPreset> = {
     shortLabel: 'OVERCAST',
     sunDir: new THREE.Vector3(64, 58, 36).normalize(),
     sunColor: 0xdde6f2,
-    sunIntensity: 1.25,
+    sunIntensity: 1.30,
     hemiSky: 0xc8d6e6,
-    hemiGround: 0x464a50,
-    hemiIntensity: 1.18,
+    hemiGround: 0x44484e,
+    hemiIntensity: 1.12,
     rimColor: 0xc2d0e0,
     rimIntensity: 0.24,
     backgroundColor: 0x9aa8b8,
     fogColor: 0x9aa8b8,
-    fogDensity: 0.00078,
-    exposure: 1.04,
-    envIntensity: 1.32,
+    fogDensity: 0.00075,
+    exposure: 1.06,
+    envIntensity: 1.38,
     bloomStrength: 0.10,
     bloomThreshold: 1.30,
     headlightIntensity: 1.4,
@@ -113,17 +113,17 @@ export const TIME_OF_DAY_PRESETS: Record<TimeOfDayMode, TimeOfDayPreset> = {
     shortLabel: 'NIGHT',
     sunDir: new THREE.Vector3(-68, 42, 54).normalize(),
     sunColor: 0x8bb0e8,
-    sunIntensity: 0.24,
+    sunIntensity: 0.26,
     hemiSky: 0x1d3154,
     hemiGround: 0x080c14,
     hemiIntensity: 0.22,
     rimColor: 0x6f95d4,
-    rimIntensity: 0.52,
+    rimIntensity: 0.54,
     backgroundColor: 0x050a14,
     fogColor: 0x101c30,
-    fogDensity: 0.00068,
-    exposure: 1.02,
-    envIntensity: 0.44,
+    fogDensity: 0.00066,
+    exposure: 1.04,
+    envIntensity: 0.50,
     bloomStrength: 0.24,
     bloomThreshold: 1.62,
     headlightIntensity: 4.6,
@@ -405,10 +405,10 @@ export function bakeSkyEnvironment(
   const extraDisposables: Array<{ dispose: () => void }> = [];
 
   if (mode === 'afternoon') {
-    // Crisp solar & bright horizon specular ribbon for GT7 clearcoat highlights
-    const sunBandGeo = new THREE.PlaneGeometry(11, 2.4);
+    // Crisp solar highlight ribbon + subtle overhead cloud-deck strip for sculpted GT7 clearcoat lines
+    const sunBandGeo = new THREE.PlaneGeometry(12, 2.6);
     const sunBandMat = new THREE.MeshBasicMaterial({
-      color: new THREE.Color(2.25, 1.98, 1.58),
+      color: new THREE.Color(2.75, 2.42, 1.92),
       side: THREE.DoubleSide,
     });
     const sunBand = new THREE.Mesh(sunBandGeo, sunBandMat);
@@ -416,22 +416,52 @@ export function bakeSkyEnvironment(
     sunBand.lookAt(0, 0, 0);
     envScene.add(sunBand);
 
+    // Overhead bright sky-cloud strip for flowing specular lines across roof, fenders & rear deck
+    const skyRibbonGeo = new THREE.PlaneGeometry(22, 3.8);
+    const skyRibbonMat = new THREE.MeshBasicMaterial({
+      color: new THREE.Color(1.48, 1.62, 1.82),
+      side: THREE.DoubleSide,
+    });
+    const skyRibbon = new THREE.Mesh(skyRibbonGeo, skyRibbonMat);
+    skyRibbon.position.set(-preset.sunDir.x * 4.5, 13.5, -preset.sunDir.z * 4.5);
+    skyRibbon.lookAt(0, 0, 0);
+    envScene.add(skyRibbon);
+
+    // Dark horizon collar (circuit grandstands/tree-line silhouette) for crisp automotive side-panel reflection split
+    const collarGeo = new THREE.CylinderGeometry(17.5, 17.5, 3.8, 32, 1, true);
+    const collarMat = new THREE.MeshBasicMaterial({
+      color: 0x1d232b,
+      side: THREE.BackSide,
+    });
+    const collar = new THREE.Mesh(collarGeo, collarMat);
+    collar.position.set(0, -1.5, 0);
+    envScene.add(collar);
+
     // Dark asphalt/ground bounce below horizon so curved lower bodywork reflects realistic road contrast instead of pale sky
     const groundGeo = new THREE.CircleGeometry(18, 24);
     groundGeo.rotateX(-Math.PI / 2);
     const groundMat = new THREE.MeshBasicMaterial({
-      color: 0x181c22,
+      color: 0x151920,
       side: THREE.DoubleSide,
     });
     const groundDisc = new THREE.Mesh(groundGeo, groundMat);
-    groundDisc.position.set(0, -6, 0);
+    groundDisc.position.set(0, -4.2, 0);
     envScene.add(groundDisc);
-    extraDisposables.push(sunBandGeo, sunBandMat, groundGeo, groundMat);
+    extraDisposables.push(
+      sunBandGeo,
+      sunBandMat,
+      skyRibbonGeo,
+      skyRibbonMat,
+      collarGeo,
+      collarMat,
+      groundGeo,
+      groundMat,
+    );
   } else if (mode === 'golden') {
     // Warm sunset solar-horizon ribbon
-    const bounceGeo = new THREE.PlaneGeometry(15, 2.6);
+    const bounceGeo = new THREE.PlaneGeometry(15, 2.8);
     const bounceMat = new THREE.MeshBasicMaterial({
-      color: new THREE.Color(1.95, 0.96, 0.44),
+      color: new THREE.Color(2.35, 1.16, 0.52),
       side: THREE.DoubleSide,
     });
     const card = new THREE.Mesh(bounceGeo, bounceMat);
@@ -440,39 +470,68 @@ export function bakeSkyEnvironment(
     envScene.add(card);
 
     // Cool twilight counter-horizon band on the opposite side for classic GT7 warm/cool bodywork contrast
-    const coolBandGeo = new THREE.PlaneGeometry(14, 2.2);
+    const coolBandGeo = new THREE.PlaneGeometry(15, 2.4);
     const coolBandMat = new THREE.MeshBasicMaterial({
-      color: new THREE.Color(0.58, 0.76, 1.12),
+      color: new THREE.Color(0.68, 0.88, 1.28),
       side: THREE.DoubleSide,
     });
     const coolCard = new THREE.Mesh(coolBandGeo, coolBandMat);
-    coolCard.position.set(-preset.sunDir.x * 14, 3.2, -preset.sunDir.z * 14);
+    coolCard.position.set(-preset.sunDir.x * 14, 3.6, -preset.sunDir.z * 14);
     coolCard.lookAt(0, 0, 0);
     envScene.add(coolCard);
+
+    // Dark trackside horizon collar for clearcoat contrast along lower doors & fenders
+    const collarGeo = new THREE.CylinderGeometry(17.5, 17.5, 3.6, 32, 1, true);
+    const collarMat = new THREE.MeshBasicMaterial({
+      color: 0x1b1716,
+      side: THREE.BackSide,
+    });
+    const collar = new THREE.Mesh(collarGeo, collarMat);
+    collar.position.set(0, -1.5, 0);
+    envScene.add(collar);
 
     // Dark warm-asphalt ground bounce below horizon so lower bodywork reflects realistic road contrast
     const groundGeo = new THREE.CircleGeometry(18, 24);
     groundGeo.rotateX(-Math.PI / 2);
     const groundMat = new THREE.MeshBasicMaterial({
-      color: 0x181412,
+      color: 0x161210,
       side: THREE.DoubleSide,
     });
     const groundDisc = new THREE.Mesh(groundGeo, groundMat);
-    groundDisc.position.set(0, -6, 0);
+    groundDisc.position.set(0, -4.2, 0);
     envScene.add(groundDisc);
-    extraDisposables.push(bounceGeo, bounceMat, coolBandGeo, coolBandMat, groundGeo, groundMat);
+    extraDisposables.push(
+      bounceGeo,
+      bounceMat,
+      coolBandGeo,
+      coolBandMat,
+      collarGeo,
+      collarMat,
+      groundGeo,
+      groundMat,
+    );
   } else if (mode === 'overcast') {
-    // Broad soft overhead skybox bounce for liquid-silver GT7 overcast clearcoat reflections
+    // Broad soft overhead skybox bounce + dark ground reflection split for liquid-silver GT7 overcast clearcoat
     const softGeo = new THREE.PlaneGeometry(24, 16);
     const softMat = new THREE.MeshBasicMaterial({
-      color: new THREE.Color(1.42, 1.48, 1.56),
+      color: new THREE.Color(1.52, 1.58, 1.66),
       side: THREE.DoubleSide,
     });
     const topCard = new THREE.Mesh(softGeo, softMat);
     topCard.position.set(0, 12, 0);
     topCard.lookAt(0, 0, 0);
     envScene.add(topCard);
-    extraDisposables.push(softGeo, softMat);
+
+    const groundGeo = new THREE.CircleGeometry(18, 24);
+    groundGeo.rotateX(-Math.PI / 2);
+    const groundMat = new THREE.MeshBasicMaterial({
+      color: 0x1b1f25,
+      side: THREE.DoubleSide,
+    });
+    const groundDisc = new THREE.Mesh(groundGeo, groundMat);
+    groundDisc.position.set(0, -4.2, 0);
+    envScene.add(groundDisc);
+    extraDisposables.push(softGeo, softMat, groundGeo, groundMat);
   } else if (mode === 'night') {
     // Deep dark tarmac ground disc below horizon for high-contrast night clearcoat reflections
     const groundGeo = new THREE.CircleGeometry(18, 24);

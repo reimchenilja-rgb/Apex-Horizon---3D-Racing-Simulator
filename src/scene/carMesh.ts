@@ -914,7 +914,7 @@ export function buildProceduralCar(
   }
 
   // 11. Grounded sculpted contact shadow disc (zero floating!)
-  const shadowGeo = trackGeo(new THREE.PlaneGeometry(2.60, 5.10));
+  const shadowGeo = trackGeo(new THREE.PlaneGeometry(2.74, 5.34));
   shadowGeo.rotateX(-Math.PI / 2);
   const shadowMat = trackMat(
     new THREE.MeshBasicMaterial({

@@ -631,12 +631,12 @@ export class RacingEngine {
       powerPreference: 'high-performance',
     });
     this.renderer.outputColorSpace = THREE.SRGBColorSpace;
-    this.renderer.toneMapping = THREE.AgXToneMapping ?? THREE.ACESFilmicToneMapping;
+    this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
     this.renderer.toneMappingExposure = defaultPreset.exposure;
     this.appliedPixelRatio = this.getEffectivePixelRatio();
     this.renderer.setPixelRatio(this.appliedPixelRatio);
     this.renderer.shadowMap.enabled = !this.isSoftwareGl;
-    this.renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+    this.renderer.shadowMap.type = THREE.PCFShadowMap;
     this.renderer.info.autoReset = false;
     this.renderer.setSize(container.clientWidth || window.innerWidth, container.clientHeight || window.innerHeight);
     this.renderer.domElement.style.display = 'block';
@@ -702,8 +702,8 @@ export class RacingEngine {
     this.sunLight.position.set(SUN_DIRECTION.x * 115, SUN_DIRECTION.y * 115, SUN_DIRECTION.z * 115);
     this.sunLight.castShadow = !this.isSoftwareGl && this.gameSettings.shadowQuality !== 'off';
     const isUltraShadow = this.performanceMode === 'ultra' && this.gameSettings.shadowQuality === 'high';
-    const initShadowRes = isUltraShadow ? 2048 : 1024;
-    const d = isUltraShadow ? 40 : 32;
+    const initShadowRes = isUltraShadow ? 2048 : 1536;
+    const d = isUltraShadow ? 40 : 28;
     this.sunLight.shadow.mapSize.width = initShadowRes;
     this.sunLight.shadow.mapSize.height = initShadowRes;
     this.sunLight.shadow.camera.near = 10;
@@ -712,9 +712,10 @@ export class RacingEngine {
     this.sunLight.shadow.camera.right = d;
     this.sunLight.shadow.camera.top = d;
     this.sunLight.shadow.camera.bottom = -d;
-    this.sunLight.shadow.bias = -0.0003;
-    this.sunLight.shadow.normalBias = 0.03;
-    this.sunLight.shadow.intensity = 0.86;
+    this.sunLight.shadow.bias = -0.00025;
+    this.sunLight.shadow.normalBias = 0.022;
+    this.sunLight.shadow.radius = 2.6;
+    this.sunLight.shadow.intensity = 0.90;
     this.scene.add(this.sunLight);
     this.scene.add(this.sunLight.target);
 
@@ -1981,7 +1982,7 @@ export class RacingEngine {
           cachedAiRig ??
           buildProceduralCar(aiSpec, this.textures.contactShadowMap, !this.isSoftwareGl);
         if (rig.contactShadowMat) {
-          rig.contactShadowMat.opacity = 0.78 * this.gameSettings.contactShadowIntensity;
+          rig.contactShadowMat.opacity = 0.88 * this.gameSettings.contactShadowIntensity;
         }
         syncCarRigToPhysics(rig, aiState);
         this.syncPoseSnapshot(aiState, true);
@@ -2022,7 +2023,7 @@ export class RacingEngine {
       cachedPlayerRig ??
       buildProceduralCar(playerSpec, this.textures.contactShadowMap, !this.isSoftwareGl);
     if (playerRig.contactShadowMat) {
-      playerRig.contactShadowMat.opacity = 0.78 * this.gameSettings.contactShadowIntensity;
+      playerRig.contactShadowMat.opacity = 0.88 * this.gameSettings.contactShadowIntensity;
     }
     if (!cachedPlayerRig && this.preloadDone) {
       void this.ensureCarModelLoaded(playerSpec.modelKey);
@@ -2262,8 +2263,8 @@ export class RacingEngine {
       this.sunLight.castShadow = cast;
       if (cast) {
         const res =
-          this.performanceMode === 'ultra' && next.shadowQuality === 'high' ? 2048 : 1024;
-        const d = res === 2048 ? 40 : 32;
+          this.performanceMode === 'ultra' && next.shadowQuality === 'high' ? 2048 : 1536;
+        const d = res === 2048 ? 40 : 28;
         if (this.sunLight.shadow.mapSize.width !== res || this.sunLight.shadow.camera.right !== d) {
           this.sunLight.shadow.mapSize.set(res, res);
           this.sunLight.shadow.camera.left = -d;
@@ -2280,7 +2281,7 @@ export class RacingEngine {
     }
 
     // 2. Contact shadow opacity across all active & cached rigs
-    const shOp = 0.78 * next.contactShadowIntensity;
+    const shOp = 0.88 * next.contactShadowIntensity;
     this.carRigs.forEach((rig) => {
       if (rig.contactShadowMat) rig.contactShadowMat.opacity = shOp;
     });
@@ -2338,8 +2339,8 @@ export class RacingEngine {
     if (this.performanceMode === mode) return;
     this.performanceMode = mode;
     this.syncBloomEnabled();
-    const res = mode === 'fps60' ? 1024 : 2048;
-    const d = mode === 'fps60' ? 32 : 40;
+    const res = mode === 'fps60' ? 1536 : 2048;
+    const d = mode === 'fps60' ? 28 : 40;
     this.sunLight.shadow.mapSize.set(res, res);
     this.sunLight.shadow.camera.left = -d;
     this.sunLight.shadow.camera.right = d;
@@ -2517,7 +2518,7 @@ export class RacingEngine {
       cachedRig ??
       buildProceduralCar(nextSpec, this.textures.contactShadowMap, !this.isSoftwareGl);
     if (nextRig.contactShadowMat) {
-      nextRig.contactShadowMat.opacity = 0.78 * this.gameSettings.contactShadowIntensity;
+      nextRig.contactShadowMat.opacity = 0.88 * this.gameSettings.contactShadowIntensity;
     }
 
     this.swapLiveCarRig(player.id, nextRig);
@@ -3107,7 +3108,8 @@ export class RacingEngine {
     const fovSpan = this.cameraMode === 'chase' ? 14 : this.cameraMode === 'cockpit' || this.cameraMode === 'dash' ? 8 : 12;
     const fovProgress = Math.min(1, Math.max(0, (this.camera.fov - baseFov) / fovSpan));
 
-    const blurScale = Math.max(0, Math.min(1, this.gameSettings.motionBlurIntensity));
+    const blurSetting = Math.max(0, Math.min(1, this.gameSettings.motionBlurIntensity));
+    const blurScale = blurSetting > 0.001 ? Math.pow(blurSetting, 0.52) : 0;
     const targetStrength =
       this.phase === 'playing' && this.motionBlurEnabled && blurScale > 0.001
         ? computeRadialBlurStrength(p.speedKmh, this.cameraMode, fovProgress) * blurScale
@@ -3150,22 +3152,28 @@ export class RacingEngine {
     }
 
     const hasCamBlur = Math.hypot(this.smoothedCamBlurX, this.smoothedCamBlurY) > 0.0005;
-    const gradeActive = this.phase !== 'title' && this.performanceMode !== 'fps60';
+    const gradeActive = this.phase !== 'title';
     if (!gradeActive && this.smoothedMotionBlur < 0.0005 && !hasCamBlur) {
       pass.uniforms.uStrength.value = 0;
       pass.uniforms.uCamBlurVel.value.set(0, 0);
       pass.uniforms.uGradeEnabled.value = 0;
+      pass.uniforms.uSpeedRatio.value = 0;
       pass.uniforms.uSunFlareIntensity.value = 0;
       pass.enabled = false;
       return;
     }
 
+    const speedNorm =
+      this.phase === 'playing'
+        ? Math.min(1, Math.max(0, (p.speedKmh - 110) / 185))
+        : 0;
     pass.enabled = true;
     pass.uniforms.uStrength.value = this.smoothedMotionBlur;
     pass.uniforms.uCamBlurVel.value.set(this.smoothedCamBlurX, this.smoothedCamBlurY);
     pass.uniforms.uAspect.value = this.camera.aspect;
     pass.uniforms.uGradeEnabled.value = gradeActive ? 1.0 : 0.0;
-    pass.uniforms.uVignetteStrength.value = 0.18;
+    pass.uniforms.uVignetteStrength.value = 0.15;
+    pass.uniforms.uSpeedRatio.value = speedNorm;
 
     // Compute subtle sun lens flare (screen-space dot + low-angle barrier occlusion)
     let targetFlare = 0;
@@ -4431,24 +4439,45 @@ export class RacingEngine {
           ribbonActive,
         );
 
-        if (emitSmokeNow && v.speedMs > 5) {
-          const strongDriftOrSpin =
-            isRear && (Math.abs(v.driftAngleDeg) > 10 || v.tireSlipIntensity > 0.45);
-          if (strongDriftOrSpin || (offroad && isRear && v.speedMs > 10)) {
+        if (emitSmokeNow && v.speedMs > 4.5) {
+          const driftMag = Math.abs(v.driftAngleDeg);
+          const rearSlide =
+            isRear &&
+            (driftMag > 7.5 ||
+              v.tireSlipIntensity > 0.32 ||
+              (v.wheelSpinIntensity > 0.35 && v.speedKmh > 15));
+          const brakeLockSmoke =
+            v.surface === 'asphalt' &&
+            v.brakeApplied > 0.72 &&
+            v.speedKmh > 55 &&
+            (skidding || v.wheelLockIntensity > 0.16 || v.tireSlipIntensity > 0.25);
+          const offroadDust = offroad && isRear && v.speedMs > 10;
+
+          if (rearSlide || brakeLockSmoke || offroadDust) {
             const dustColor =
               v.surface === 'gravel'
-                ? 0x6f675b
+                ? 0x736a5e
                 : v.surface === 'grass'
                   ? 0x5d5b4e
-                  : 0xd8dde6;
+                  : 0xe2e6ee;
+            const smokeIntensity = offroadDust
+              ? Math.min(1, 0.45 + v.speedMs / 55)
+              : Math.min(
+                  1,
+                  Math.max(
+                    rearSlide ? Math.max((driftMag - 5) / 22, v.tireSlipIntensity * 1.15, v.wheelSpinIntensity * 0.9) : 0,
+                    brakeLockSmoke ? Math.max(0.38, v.wheelLockIntensity * 1.1, v.tireSlipIntensity * 0.95) : 0,
+                  ),
+                );
             this.effects.emitSmoke(
               wx,
-              v.y + 0.20,
+              v.y + 0.18,
               wz,
-              -v.vx * 0.14 + (Math.random() - 0.5) * 0.9,
-              0.48 + Math.random() * 0.38,
-              -v.vz * 0.14 + (Math.random() - 0.5) * 0.9,
+              -v.vx * 0.12 + (Math.random() - 0.5) * 0.85,
+              0.44 + Math.random() * 0.36 + smokeIntensity * 0.22,
+              -v.vz * 0.12 + (Math.random() - 0.5) * 0.85,
               dustColor,
+              smokeIntensity,
             );
           }
         }
