@@ -111,6 +111,8 @@ export interface TrackSample {
   rx: number; // unit right normal X (horizontal)
   rz: number; // unit right normal Z (horizontal)
   curvature: number; // signed rad/m (+ right turn, - left turn)
+  racingLineCurvature: number; // signed rad/m along the actual racing line (idealLaneOffset)
+  racingLineAbsCurvature: number; // smoothed unsigned |rad/m| along racing line (S-chicane safe)
   recommendedSpeedMs: number; // target speed for AI / braking indicator
   idealLaneOffset: number; // optimal outside-apex-outside racing line offset (meters, + right)
   hasLeftCurb: boolean;
@@ -338,6 +340,8 @@ export class RaceTrack {
         rx,
         rz,
         curvature,
+        racingLineCurvature: curvature,
+        racingLineAbsCurvature: Math.abs(curvature),
         recommendedSpeedMs: 75,
         idealLaneOffset: 0,
         hasLeftCurb: false,
@@ -391,37 +395,91 @@ export class RaceTrack {
 
     // Compute optimal outside-apex-outside racing line (exact centerline when useExactLine is set)
     const useExactLine = Boolean(options?.useExactLine);
-    const maxIdealOffset = options?.maxIdealLaneOffset ?? 4.8;
-    const idealScale = options?.maxIdealLaneOffset !== undefined ? 0.42 : 1.0;
+    const maxIdealOffset = Math.min(options?.maxIdealLaneOffset ?? 4.8, this.trackHalfWidth * 0.45);
+    const rlHalfWin = curvHalfWin;
     if (useExactLine) {
       for (let i = 0; i < sampleCount; i++) {
         samples[i].idealLaneOffset = 0;
+        // Balanced ~10m triangular smoothing: preserves true apex sharpness without 1-sample GPS kinks
+        let sAcc = 0;
+        let absAcc = 0;
+        let sW = 0;
+        for (let k = -rlHalfWin; k <= rlHalfWin; k++) {
+          const w = rlHalfWin + 1 - Math.abs(k);
+          const rv = rawCurv[(i + k + sampleCount) % sampleCount];
+          sAcc += rv * w;
+          absAcc += Math.abs(rv) * w;
+          sW += w;
+        }
+        samples[i].racingLineCurvature = sAcc / sW;
+        samples[i].racingLineAbsCurvature = absAcc / sW;
       }
     } else {
-      const rawLanes = new Float32Array(sampleCount);
-      for (let i = 0; i < sampleCount; i++) {
-        const k0 = smoothCurv[i];
-        const kAhead = smoothCurv[(i + 12) % sampleCount];
-        const kBehind = smoothCurv[(i - 10 + sampleCount) % sampleCount];
-        const raw = (k0 * 210 - (kAhead - k0) * 110 - (kBehind - k0) * 75) * idealScale;
-        rawLanes[i] = Math.max(-maxIdealOffset, Math.min(maxIdealOffset, raw));
-      }
-      let laneBufA = rawLanes;
-      let laneBufB = new Float32Array(sampleCount);
-      for (let pass = 0; pass < 2; pass++) {
+      // Biharmonic minimum-curvature racing-line solver:
+      // Minimizes sum |kappa(s)|^2 inside [-maxIdealOffset, +maxIdealOffset], producing a true
+      // outside-apex-outside arc that strictly widens corner radii and straight-lines S-chicanes.
+      const off = new Float64Array(sampleCount);
+      const nextOff = new Float64Array(sampleCount);
+      const px = new Float64Array(sampleCount);
+      const pz = new Float64Array(sampleCount);
+      const iters = isGlbCircuit ? 120 : 90;
+      for (let iter = 0; iter < iters; iter++) {
         for (let i = 0; i < sampleCount; i++) {
-          let sum = 0;
-          for (let k = -5; k <= 5; k++) {
-            sum += laneBufA[(i + k + sampleCount) % sampleCount];
-          }
-          laneBufB[i] = sum / 11;
+          const s = samples[i];
+          px[i] = s.x + s.rx * off[i];
+          pz[i] = s.z + s.rz * off[i];
         }
-        const tmp = laneBufA;
-        laneBufA = laneBufB;
-        laneBufB = tmp;
+        for (let i = 0; i < sampleCount; i++) {
+          const im2 = (i - 2 + sampleCount) % sampleCount;
+          const im1 = (i - 1 + sampleCount) % sampleCount;
+          const ip1 = (i + 1) % sampleCount;
+          const ip2 = (i + 2) % sampleCount;
+          const gx = -(px[im2] - 4 * px[im1] + 6 * px[i] - 4 * px[ip1] + px[ip2]);
+          const gz = -(pz[im2] - 4 * pz[im1] + 6 * pz[i] - 4 * pz[ip1] + pz[ip2]);
+          const s = samples[i];
+          const delta = (gx * s.rx + gz * s.rz) * 0.055;
+          nextOff[i] = Math.max(-maxIdealOffset, Math.min(maxIdealOffset, off[i] + delta));
+        }
+        off.set(nextOff);
       }
       for (let i = 0; i < sampleCount; i++) {
-        samples[i].idealLaneOffset = laneBufA[i];
+        samples[i].idealLaneOffset = off[i];
+      }
+
+      // Compute true signed & unsigned curvature along the offset racing line P_rl(s)
+      const rlX = new Float32Array(sampleCount);
+      const rlZ = new Float32Array(sampleCount);
+      for (let i = 0; i < sampleCount; i++) {
+        const s = samples[i];
+        rlX[i] = s.x + s.rx * s.idealLaneOffset;
+        rlZ[i] = s.z + s.rz * s.idealLaneOffset;
+      }
+      const rlRawCurv = new Float32Array(sampleCount);
+      for (let i = 0; i < sampleCount; i++) {
+        const prevIdx = (i - 1 + sampleCount) % sampleCount;
+        const nextIdx = (i + 1) % sampleCount;
+        const v1x = rlX[i] - rlX[prevIdx];
+        const v1z = rlZ[i] - rlZ[prevIdx];
+        const v2x = rlX[nextIdx] - rlX[i];
+        const v2z = rlZ[nextIdx] - rlZ[i];
+        const segLen = 0.5 * (Math.hypot(v1x, v1z) + Math.hypot(v2x, v2z)) || ds;
+        const crossY = v1x * v2z - v1z * v2x;
+        const dotXZ = v1x * v2x + v1z * v2z;
+        rlRawCurv[i] = Math.atan2(crossY, dotXZ) / segLen;
+      }
+      for (let i = 0; i < sampleCount; i++) {
+        let acc = 0;
+        let absAcc = 0;
+        let wSum = 0;
+        for (let k = -rlHalfWin; k <= rlHalfWin; k++) {
+          const w = rlHalfWin + 1 - Math.abs(k);
+          const rv = rlRawCurv[(i + k + sampleCount) % sampleCount];
+          acc += rv * w;
+          absAcc += Math.abs(rv) * w;
+          wSum += w;
+        }
+        samples[i].racingLineCurvature = acc / wSum;
+        samples[i].racingLineAbsCurvature = absAcc / wSum;
       }
     }
 
@@ -429,7 +487,9 @@ export class RaceTrack {
     const maxLatAccel = isGlbCircuit ? 13.0 : 13.6; // m/s^2 sustainable GT3 cornering inside Kamm circle
     const rawSpeed = new Float32Array(sampleCount);
     for (let i = 0; i < sampleCount; i++) {
-      const absK = isGlbCircuit ? Math.max(Math.abs(smoothCurv[i]), speedAbsCurv[i]) : Math.abs(smoothCurv[i]);
+      const absK = isGlbCircuit
+        ? Math.max(Math.abs(samples[i].racingLineCurvature), samples[i].racingLineAbsCurvature)
+        : Math.abs(samples[i].racingLineCurvature);
       rawSpeed[i] = absK > 0.0015 ? Math.min(84, Math.sqrt(maxLatAccel / absK)) : 84;
     }
     // Backward braking propagation (2 passes for closed loop)
@@ -481,6 +541,8 @@ export class RaceTrack {
       rx: -tz / hLen,
       rz: tx / hLen,
       curvature: s0.curvature + (s1.curvature - s0.curvature) * a,
+      racingLineCurvature: s0.racingLineCurvature + (s1.racingLineCurvature - s0.racingLineCurvature) * a,
+      racingLineAbsCurvature: s0.racingLineAbsCurvature + (s1.racingLineAbsCurvature - s0.racingLineAbsCurvature) * a,
       recommendedSpeedMs: s0.recommendedSpeedMs + (s1.recommendedSpeedMs - s0.recommendedSpeedMs) * a,
       idealLaneOffset: s0.idealLaneOffset + (s1.idealLaneOffset - s0.idealLaneOffset) * a,
       hasLeftCurb: s0.hasLeftCurb || s1.hasLeftCurb,
