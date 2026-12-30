@@ -709,6 +709,7 @@ const GLB_TRACK_META: Record<
     barrierHalfWidth: number;
     fallbackId: TrackId;
     useExactLine?: boolean;
+    maxIdealLaneOffset?: number;
   }
 > = {
   hungaroring: {
@@ -721,7 +722,8 @@ const GLB_TRACK_META: Record<
     trackHalfWidth: 8.5,
     barrierHalfWidth: 16.0,
     fallbackId: 'alpine-gp',
-    useExactLine: true,
+    useExactLine: false,
+    maxIdealLaneOffset: 2.0,
   },
   spa: {
     name: 'Spa-Francorchamps',
@@ -803,7 +805,7 @@ export function createGlbCircuitTrack(
     options ??
       (meta.useExactLine
         ? { useExactLine: true }
-        : { maxIdealLaneOffset: Math.min(2.8, meta.trackHalfWidth * 0.32) }),
+        : { maxIdealLaneOffset: meta.maxIdealLaneOffset ?? Math.min(2.8, meta.trackHalfWidth * 0.32) }),
   );
 }
 

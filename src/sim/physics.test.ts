@@ -2,7 +2,14 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import * as THREE from 'three';
 import { CAR_SPECS, evaluateTorqueCurve } from './carSpecs';
-import { createGlbCircuitTrack, RaceTrack, RUNOFF_HALF_WIDTH, TRACK_HALF_WIDTH, TRACK_PRESETS } from './track';
+import {
+  createGlbCircuitTrack,
+  isExactGlbCircuitLine,
+  RaceTrack,
+  RUNOFF_HALF_WIDTH,
+  TRACK_HALF_WIDTH,
+  TRACK_PRESETS,
+} from './track';
 import { GLB_CIRCUIT_CONTROL_POINTS } from './glbCircuitLines';
 import { formatCustomLineJson, RECORD_SAMPLE_SPACING_M } from './customTrackLines';
 import { DEFAULT_GAME_SETTINGS, GAME_SETTINGS_COUNT, loadGameSettings, SETTINGS_STORAGE_KEY } from './gameSettings';
@@ -1777,18 +1784,35 @@ test('Perfected standard recorded circuits (spa, hungaroring, imola) form seamle
       Math.abs(Math.atan2(v1x * v2z - v1z * v2x, v1x * v2x + v1z * v2z)) * (180 / Math.PI);
     assert.ok(seamDeg < 15, `${c.id} seam kink too sharp: ${seamDeg.toFixed(2)}°`);
 
-    // Default createGlbCircuitTrack must honor useExactLine (idealLaneOffset === 0 everywhere)
+    // Default createGlbCircuitTrack must honor exact line where enabled (spa, imola)
+    // and bounded out-in-out ideal line inside track corridor where enabled (hungaroring)
     const tr = createGlbCircuitTrack(c.id, pts, c.anchor);
+    const exactLine = isExactGlbCircuitLine(c.id);
     assert.ok(
       tr.totalLength >= c.minLen && tr.totalLength <= c.maxLen,
       `${c.id} length ${tr.totalLength.toFixed(1)}m outside [${c.minLen}..${c.maxLen}]`,
     );
     let minRecSpeed = Infinity;
     let maxRecSpeed = 0;
+    let maxAbsIdealOffset = 0;
     for (const s of tr.samples) {
-      assert.equal(s.idealLaneOffset, 0, `${c.id} standard recorded line must keep idealLaneOffset === 0`);
+      if (exactLine) {
+        assert.equal(s.idealLaneOffset, 0, `${c.id} standard recorded line must keep idealLaneOffset === 0`);
+      } else {
+        assert.ok(
+          Math.abs(s.idealLaneOffset) <= 2.05 && Math.abs(s.idealLaneOffset) < tr.trackHalfWidth * 0.35,
+          `${c.id} out-in-out idealLaneOffset (${s.idealLaneOffset.toFixed(2)}m) must stay safely inside corridor`,
+        );
+      }
+      maxAbsIdealOffset = Math.max(maxAbsIdealOffset, Math.abs(s.idealLaneOffset));
       minRecSpeed = Math.min(minRecSpeed, s.recommendedSpeedMs);
       maxRecSpeed = Math.max(maxRecSpeed, s.recommendedSpeedMs);
+    }
+    if (!exactLine) {
+      assert.ok(
+        maxAbsIdealOffset >= 1.2,
+        `${c.id} expected active out-in-out racing line (maxAbsIdealOffset=${maxAbsIdealOffset.toFixed(2)}m)`,
+      );
     }
     assert.ok(maxRecSpeed >= 75, `${c.id} expected full-throttle straight speed >= 75 m/s, got ${maxRecSpeed.toFixed(1)}`);
     assert.ok(minRecSpeed <= 42, `${c.id} expected tight-corner braking speed <= 42 m/s, got ${minRecSpeed.toFixed(1)}`);
