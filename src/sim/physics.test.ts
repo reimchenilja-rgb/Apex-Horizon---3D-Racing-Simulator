@@ -2523,3 +2523,196 @@ test('VehicleState telemetry fields: defaults, revLimiterActive, shiftCutActive,
   assert.equal(car.impactKind, 'car');
   assert.equal(other.impactKind, 'car');
 });
+
+test('Racing AI: clean corner overtaking and multi-car lateral avoidance without rear-ending', () => {
+  const tr = new RaceTrack(360, 'alpine-gp');
+  const s0 = tr.sampleAt(0.11);
+  const s1 = tr.sampleAt(0.11 + 22 / tr.totalLength);
+  const ai = createVehicleState('ai-pass', CAR_SPECS[0], s0.x, s0.y, s0.z, Math.atan2(s0.tx, s0.tz), false);
+  const slow = createVehicleState('slow-player', CAR_SPECS[2], s1.x, s1.y, s1.z, Math.atan2(s1.tx, s1.tz), true);
+  ai.trackT = s0.t;
+  slow.trackT = s1.t;
+  ai.vx = s0.tx * 34;
+  ai.vz = s0.tz * 34;
+  slow.vx = s1.tx * 16;
+  slow.vz = s1.tz * 16;
+
+  let passed = false;
+  let maxImpact = 0;
+  for (let k = 0; k < 360; k++) {
+    const cAi = computeAiControls(
+      ai,
+      { name: 'A. Weber', personality: 'apex', paceFactor: 1.0, preferredLane: -1.5, aggression: 0.85 },
+      tr,
+      [ai, slow],
+      { dt: 1 / 60, difficulty: 'pro' },
+    );
+    const cSlow = computeAiControls(
+      slow,
+      { name: 'Slow', personality: 'smooth', paceFactor: 0.55, preferredLane: 0, aggression: 0.5 },
+      tr,
+      [slow],
+      { dt: 1 / 60, difficulty: 'easy' },
+    );
+    stepVehiclePhysics(ai, cAi, tr, defaultAssists, 1 / 60);
+    stepVehiclePhysics(slow, cSlow, tr, defaultAssists, 1 / 60);
+    maxImpact = Math.max(maxImpact, resolveCarToCarCollision(ai, slow));
+    if (ai.trackT > slow.trackT + 0.005 && ai.trackT < 0.5) {
+      passed = true;
+      break;
+    }
+  }
+  assert.ok(passed, 'Expected AI to cleanly overtake slower car through medium corner');
+  assert.ok(maxImpact < 0.05, `Expected clean corner pass without rear-end collision (maxImpact=${maxImpact.toFixed(3)})`);
+
+  // Multi-car lane selection: blocker ahead at center (lat=0, 12m), second rival occupying left (-3.4m, 14m) -> must choose RIGHT (+1)
+  const st = tr.sampleAt(0.01);
+  const stBlk = tr.sampleAt(0.01 + 12 / tr.totalLength);
+  const stLeft = tr.sampleAt(0.01 + 14 / tr.totalLength);
+  const chaser = createVehicleState('multi-ai', CAR_SPECS[0], st.x, st.y, st.z, Math.atan2(st.tx, st.tz), false);
+  const blk = createVehicleState('multi-blk', CAR_SPECS[2], stBlk.x, stBlk.y, stBlk.z, Math.atan2(stBlk.tx, stBlk.tz), false);
+  const leftCar = createVehicleState(
+    'multi-left',
+    CAR_SPECS[1],
+    stLeft.x + stLeft.rx * -3.4,
+    stLeft.y,
+    stLeft.z + stLeft.rz * -3.4,
+    Math.atan2(stLeft.tx, stLeft.tz),
+    false,
+  );
+  chaser.trackT = st.t;
+  blk.trackT = stBlk.t;
+  leftCar.trackT = stLeft.t;
+  blk.lateralOffset = 0;
+  leftCar.lateralOffset = -3.4;
+  chaser.vx = st.tx * 36;
+  chaser.vz = st.tz * 36;
+  chaser.speedMs = 36;
+  blk.vx = stBlk.tx * 18;
+  blk.vz = stBlk.tz * 18;
+  leftCar.vx = stLeft.tx * 22;
+  leftCar.vz = stLeft.tz * 22;
+
+  computeAiControls(
+    chaser,
+    { name: 'Chaser', personality: 'apex', paceFactor: 1.0, preferredLane: -0.5, aggression: 0.85 },
+    tr,
+    [chaser, blk, leftCar],
+    { dt: 1 / 60, difficulty: 'pro' },
+  );
+  assert.equal(chaser.aiPassSide, 1, 'Expected AI to choose open RIGHT lane when LEFT lane is occupied by a second car');
+});
+
+test('Racing AI: smooth cornering/braking without excessive brake chatter and distinct driver styles', () => {
+  const tr = new RaceTrack(360, 'alpine-gp');
+  const runStyle = (profile: AiDriverProfile) => {
+    const g = tr.getGridTransform(0);
+    const v = createVehicleState(`style-${profile.personality}`, CAR_SPECS[0], g.x, g.y, g.z, g.headingRad, false);
+    let brakeFlips = 0;
+    let prevBrk = false;
+    const latTrace: number[] = [];
+    for (let s = 0; s < 2400; s++) {
+      const c = computeAiControls(v, profile, tr, [v], { dt: 1 / 60, difficulty: 'pro', gapToPlayerMeters: 0 });
+      const brk = c.brake > 0.08;
+      if (brk !== prevBrk) brakeFlips++;
+      prevBrk = brk;
+      stepVehiclePhysics(v, c, tr, defaultAssists, 1 / 60);
+      if (s % 40 === 0) latTrace.push(v.lateralOffset);
+    }
+    return { brakeFlips, latTrace };
+  };
+
+  const apex = runStyle({ name: 'Apex', personality: 'apex', paceFactor: 1.0, preferredLane: -1.6, aggression: 0.8, brakeBiasM: -2.0, imperfectionAmp: 0.014, seed: 1.1 });
+  const late = runStyle({ name: 'Late', personality: 'latebraker', paceFactor: 1.0, preferredLane: 1.7, aggression: 0.92, brakeBiasM: -5.0, imperfectionAmp: 0.022, seed: 2.7 });
+  const smooth = runStyle({ name: 'Smooth', personality: 'smooth', paceFactor: 1.0, preferredLane: 0.1, aggression: 0.65, brakeBiasM: 2.5, imperfectionAmp: 0.012, seed: 4.3 });
+
+  assert.ok(apex.brakeFlips < 45, `Expected smooth braking without mid-corner chatter, got ${apex.brakeFlips} transitions`);
+  assert.ok(smooth.brakeFlips < 45, `Expected smooth driver minimal brake chatter, got ${smooth.brakeFlips} transitions`);
+
+  let meanAbsDiff = 0;
+  for (let i = 0; i < apex.latTrace.length; i++) {
+    meanAbsDiff += Math.abs(apex.latTrace[i] - late.latTrace[i]);
+  }
+  meanAbsDiff /= apex.latTrace.length;
+  assert.ok(meanAbsDiff > 0.8, `Expected distinct driving lines between apex and latebraker (mean diff=${meanAbsDiff.toFixed(2)}m)`);
+});
+
+test('Racing AI: fair difficulty scaling (easy < medium < pro) without obvious rubberbanding', () => {
+  const tr = new RaceTrack(360, 'alpine-gp');
+  const measurePace = (difficulty: 'easy' | 'medium' | 'pro', gapToPlayerMeters: number) => {
+    const g = tr.getGridTransform(0);
+    const v = createVehicleState(`pace-${difficulty}`, CAR_SPECS[0], g.x, g.y, g.z, g.headingRad, false);
+    let speedSum = 0;
+    for (let s = 0; s < 2400; s++) {
+      const c = computeAiControls(
+        v,
+        { name: 'AI', personality: 'apex', paceFactor: 1.0, preferredLane: 0, aggression: 0.8 },
+        tr,
+        [v],
+        { dt: 1 / 60, difficulty, gapToPlayerMeters },
+      );
+      stepVehiclePhysics(v, c, tr, defaultAssists, 1 / 60);
+      speedSum += v.speedKmh;
+    }
+    return speedSum / 2400;
+  };
+
+  const easy = measurePace('easy', 0);
+  const medium = measurePace('medium', 0);
+  const pro = measurePace('pro', 0);
+  const proBehind = measurePace('pro', -250);
+  const proAhead = measurePace('pro', 250);
+  const medBehind = measurePace('medium', -250);
+
+  assert.ok(medium > easy + 4.5, `Expected Medium (${medium.toFixed(1)}) clearly faster than Easy (${easy.toFixed(1)})`);
+  assert.ok(pro > medium + 3.0, `Expected Pro (${pro.toFixed(1)}) clearly faster than Medium (${medium.toFixed(1)})`);
+  assert.ok(
+    Math.abs(proBehind - pro) < 0.05 && Math.abs(proAhead - pro) < 0.05,
+    `Expected Pro AI to have zero rubberbanding (neutral=${pro.toFixed(2)}, behind=${proBehind.toFixed(2)}, ahead=${proAhead.toFixed(2)})`,
+  );
+  assert.ok(
+    Math.abs(medBehind - medium) / medium < 0.02,
+    `Expected Medium AI rubberbanding to remain imperceptible (<2%), got ${(((medBehind - medium) / medium) * 100).toFixed(2)}%`,
+  );
+});
+
+test('Racing AI: wall-scrape unhook and reverse recovery steers nose away from barrier', () => {
+  const tr = new RaceTrack(360, 'alpine-gp');
+  const s = tr.sampleAt(0.05);
+  // Place car pinned against right wall (+lateralOffset) facing slightly into wall
+  const ai = createVehicleState(
+    'wall-ai',
+    CAR_SPECS[0],
+    s.x + s.rx * (tr.trackHalfWidth + 1.8),
+    s.y,
+    s.z + s.rz * (tr.trackHalfWidth + 1.8),
+    Math.atan2(s.tx, s.tz),
+    false,
+  );
+  ai.trackT = s.t;
+  ai.lateralOffset = tr.trackHalfWidth + 1.8;
+  ai.wallScrapeIntensity = 0.7;
+  ai.speedMs = 3.0;
+  ai.speedKmh = 10.8;
+
+  let recoveryCtrl: { throttle: number; brake: number; steer: number } | null = null;
+  for (let i = 0; i < 80; i++) {
+    ai.wallScrapeIntensity = 0.7;
+    ai.speedMs = 3.0;
+    ai.speedKmh = 10.8;
+    const ctrl = computeAiControls(
+      ai,
+      { name: 'AI', personality: 'smooth', paceFactor: 1.0, preferredLane: 0, aggression: 0.6 },
+      tr,
+      [ai],
+      { dt: 1 / 60, difficulty: 'medium' },
+    );
+    if (ctrl.brake > 0.5 && ctrl.throttle === 0) {
+      recoveryCtrl = ctrl;
+      break;
+    }
+  }
+  assert.ok(recoveryCtrl !== null, 'Expected low-speed wall-scraping AI to trigger reverse unhook recovery');
+  // At right wall (+lateralOffset) facing forward, positive steer while reversing pivots nose LEFT (toward track center)
+  assert.ok(recoveryCtrl.steer > 0.5, `Expected reverse recovery steer > 0.5 to pivot nose away from right wall, got ${recoveryCtrl.steer}`);
+});
