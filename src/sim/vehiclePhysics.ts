@@ -286,7 +286,7 @@ export const AI_DIFFICULTY_CONFIG: Record<
 > = {
   easy: {
     label: 'Leicht',
-    profileUtilization: 0.84,
+    profileUtilization: 0.85,
     paceMult: 0.84,
     brakeLeadExtraM: 8.5,
     lineNoiseScale: 1.45,
@@ -294,7 +294,7 @@ export const AI_DIFFICULTY_CONFIG: Record<
   },
   medium: {
     label: 'Mittel',
-    profileUtilization: 0.92,
+    profileUtilization: 0.925,
     paceMult: 0.92,
     brakeLeadExtraM: 4.0,
     lineNoiseScale: 1.0,
@@ -302,7 +302,7 @@ export const AI_DIFFICULTY_CONFIG: Record<
   },
   pro: {
     label: 'Profi',
-    profileUtilization: 0.995,
+    profileUtilization: 0.97,
     paceMult: 0.995,
     brakeLeadExtraM: 0.0,
     lineNoiseScale: 0.45,
