@@ -729,7 +729,7 @@ export class RacingEngine {
     // 2 widened SpotLights keep full road coverage with lower per-pixel ALU cost & zero cabin light leak
     this.playerHeadlights = new THREE.Group();
     for (const side of [-0.66, 0.66]) {
-      const spot = new THREE.SpotLight(0xeef5ff, 0, 240, Math.PI * 0.24, 0.96, 0.82);
+      const spot = new THREE.SpotLight(0xeef5ff, 0, 220, Math.PI * 0.24, 0.98, 1.35);
       spot.position.set(side, 0.84, 2.34);
       spot.target.position.set(side * 2.2, -0.18, 92);
       spot.castShadow = false;
@@ -745,7 +745,7 @@ export class RacingEngine {
 
     // Twin rear-facing crimson SpotLights behind the left & right taillights (zero center trunk/plate hotspot)
     for (const side of [-0.62, 0.62]) {
-      const tailSpot = new THREE.SpotLight(0xff1018, 0, 12.5, Math.PI * 0.42, 0.94, 1.35);
+      const tailSpot = new THREE.SpotLight(0xff1018, 0, 11.5, Math.PI * 0.42, 0.96, 1.6);
       tailSpot.position.set(side, 0.62, -2.14);
       tailSpot.target.position.set(side * 1.25, -0.35, -10.5);
       tailSpot.castShadow = false;
@@ -764,7 +764,7 @@ export class RacingEngine {
     for (let i = 0; i < 2; i++) {
       const group = new THREE.Group();
       group.visible = true;
-      const spot = new THREE.SpotLight(0xeef5ff, 0, 105, Math.PI * 0.26, 0.88, 0.55);
+      const spot = new THREE.SpotLight(0xeef5ff, 0, 95, Math.PI * 0.24, 0.94, 1.25);
       spot.position.set(0, 0.64, 2.16);
       spot.target.position.set(0, -0.06, 48);
       spot.castShadow = false;
@@ -1844,7 +1844,7 @@ export class RacingEngine {
     if (this.isGlbCircuitMode()) {
       const world = this.getActiveGlbCircuitWorld();
       const anchors = world && world.isReady() ? world.getNightLightAnchors() : null;
-      const poolInt = this.timeOfDay === 'night' ? 11.5 : this.timeOfDay === 'golden' ? 9.0 : 0;
+      const poolInt = this.timeOfDay === 'night' ? 6.5 : this.timeOfDay === 'golden' ? 6.5 : 0;
       if (!anchors || anchors.length === 0 || poolInt <= 0 || lightCount === 0) {
         for (let i = 0; i < lightCount; i++) {
           this.venueNightLights[i].intensity = 0;
@@ -2246,11 +2246,17 @@ export class RacingEngine {
       return;
     }
     const preset = TIME_OF_DAY_PRESETS[this.timeOfDay];
-    if (this.photoMode && this.timeOfDay !== 'night') {
-      // Photo Mode: raise bloom threshold so crisp sunlit clearcoat highlights never halo/blow out bodywork
-      const photoMult = this.gameSettings.bloomMode === 'strong' ? 0.85 : 0.65;
-      this.bloomPass.strength = preset.bloomStrength * photoMult;
-      this.bloomPass.threshold = Math.max(preset.bloomThreshold + 0.65, 2.35);
+    if (this.photoMode) {
+      // Photo Mode: raise bloom threshold & dampen strength so headlights/asphalt/clearcoat never halo or wash out
+      if (this.timeOfDay === 'night') {
+        const photoMult = this.gameSettings.bloomMode === 'strong' ? 0.72 : 0.55;
+        this.bloomPass.strength = preset.bloomStrength * photoMult;
+        this.bloomPass.threshold = Math.max(preset.bloomThreshold + 0.45, 2.50);
+      } else {
+        const photoMult = this.gameSettings.bloomMode === 'strong' ? 0.85 : 0.65;
+        this.bloomPass.strength = preset.bloomStrength * photoMult;
+        this.bloomPass.threshold = Math.max(preset.bloomThreshold + 0.65, 2.35);
+      }
     } else {
       const mult = this.gameSettings.bloomMode === 'strong' ? 1.35 : 1.0;
       this.bloomPass.strength = preset.bloomStrength * mult;
@@ -2855,10 +2861,7 @@ export class RacingEngine {
 
     this.renderer.toneMappingExposure = preset.exposure;
     this.scene.environmentIntensity = preset.envIntensity;
-    if (this.bloomPass) {
-      this.bloomPass.strength = preset.bloomStrength;
-      this.bloomPass.threshold = preset.bloomThreshold;
-    }
+    this.syncBloomEnabled();
 
     this.syncHeadlightBeamStyle();
 
@@ -2927,7 +2930,7 @@ export class RacingEngine {
     }
 
     const nightBeamMult =
-      this.timeOfDay === 'night' && this.phase !== 'title' ? 2.15 : 1.0;
+      this.timeOfDay === 'night' && this.phase !== 'title' ? 1.25 : 1.0;
     for (let i = 0; i < this.headlightSpots.length; i++) {
       const scale = this.headlightSpotScales[i] ?? 1.0;
       const spot = this.headlightSpots[i];
@@ -2996,7 +2999,7 @@ export class RacingEngine {
         aiHl.spot.color.setHex(aiSpec.beamColor);
         aiHl.spot.intensity =
           this.timeOfDay === 'night'
-            ? preset.headlightIntensity * 1.15
+            ? preset.headlightIntensity * 0.85
             : preset.headlightIntensity * 0.72;
       } else {
         aiHl.spot.intensity = 0;
@@ -3038,7 +3041,7 @@ export class RacingEngine {
       aiHl.spot.color.setHex(aiCfg.headlightSpec.beamColor);
       aiHl.spot.intensity =
         this.timeOfDay === 'night'
-          ? preset.headlightIntensity * 1.15
+          ? preset.headlightIntensity * 0.85
           : preset.headlightIntensity * 0.72;
       aiHl.group.position.copy(pose.renderPos);
       aiHl.group.rotation.set(pose.renderRoadPitch, pose.renderYaw, 0, 'YXZ');
@@ -3055,7 +3058,7 @@ export class RacingEngine {
     if (this.phase === 'title') {
       tailIntensity = 0;
     } else if (this.timeOfDay === 'night') {
-      tailIntensity = braking ? 6.8 : 3.4;
+      tailIntensity = braking ? 3.8 : 1.75;
     } else if (this.timeOfDay === 'golden') {
       tailIntensity = braking ? 2.4 : 0.85;
     }
@@ -3066,7 +3069,7 @@ export class RacingEngine {
       this.phase !== 'title' &&
       this.timeOfDay === 'night' &&
       (this.cameraMode === 'dash' || this.cameraMode === 'cockpit')
-        ? 0.38
+        ? 0.28
         : 0;
     const flameActive = Boolean(p && p.backfirePulse > 0.18 && p.spec.modelKey !== 'porsche');
     this.playerBackfireLight.intensity =

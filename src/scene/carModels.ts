@@ -3841,7 +3841,7 @@ export async function loadCarModelRig(
 
   const setHeadlights = (mode: TimeOfDayMode, _isPlayer: boolean): void => {
     // AgX-stable deep crimson taillights & rain-light baseline at night (brake pedal boosts further)
-    const tailBase = mode === 'night' ? 2.15 : mode === 'golden' ? 1.65 : 1.35;
+    const tailBase = mode === 'night' ? 1.55 : mode === 'golden' ? 1.45 : 1.25;
     for (let i = 0; i < brakeLightMats.length; i++) {
       const bm = brakeLightMats[i];
       bm.emissive.setHex(GT7_BRAKE_EMISSIVE_HEX);
@@ -3849,7 +3849,7 @@ export async function loadCarModelRig(
       bm.emissiveIntensity = tailBase;
     }
     // Subtle 24h endurance door number-plate backlight at night
-    const plateGlow = mode === 'night' ? 0.65 : mode === 'golden' ? 0.22 : 0.0;
+    const plateGlow = mode === 'night' ? 0.40 : mode === 'golden' ? 0.20 : 0.0;
     for (let i = 0; i < numberPlateMats.length; i++) {
       numberPlateMats[i].emissiveIntensity = plateGlow;
     }
@@ -3857,15 +3857,15 @@ export async function loadCarModelRig(
       return;
     }
     const mainIntensity =
-      mode === 'night' ? 2.4 : mode === 'golden' ? 3.1 : mode === 'overcast' ? 1.9 : 0.75;
+      mode === 'night' ? 1.45 : mode === 'golden' ? 2.1 : mode === 'overcast' ? 1.6 : 0.75;
     const isBmwGrille = config.path.includes('bmw_m_hybrid');
     const auxIntensity =
       mode === 'night'
-        ? 1.85
+        ? 1.05
         : mode === 'golden'
-          ? 2.2
+          ? 1.55
           : mode === 'overcast'
-            ? 1.1
+            ? 0.95
             : isBmwGrille
               ? 0.45
               : 0.0;

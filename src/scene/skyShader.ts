@@ -116,17 +116,17 @@ export const TIME_OF_DAY_PRESETS: Record<TimeOfDayMode, TimeOfDayPreset> = {
     sunIntensity: 0.26,
     hemiSky: 0x1d3154,
     hemiGround: 0x080c14,
-    hemiIntensity: 0.22,
+    hemiIntensity: 0.26,
     rimColor: 0x6f95d4,
-    rimIntensity: 0.54,
+    rimIntensity: 0.52,
     backgroundColor: 0x050a14,
     fogColor: 0x101c30,
     fogDensity: 0.00066,
-    exposure: 1.04,
-    envIntensity: 0.50,
-    bloomStrength: 0.24,
-    bloomThreshold: 1.62,
-    headlightIntensity: 4.6,
+    exposure: 0.96,
+    envIntensity: 0.36,
+    bloomStrength: 0.18,
+    bloomThreshold: 2.05,
+    headlightIntensity: 1.95,
     goldenFactor: 0.0,
     overcastFactor: 0.0,
     nightFactor: 1.0,
@@ -544,14 +544,14 @@ export function bakeSkyEnvironment(
     groundDisc.position.set(0, -6, 0);
     envScene.add(groundDisc);
 
-    // Crisp overhead trackside floodlight strips for high-contrast GT7 night bodywork & glass glints
-    const stripGeo = new THREE.PlaneGeometry(9.0, 0.65);
+    // Crisp overhead trackside floodlight strips for balanced GT7 night bodywork & glass glints (no hood blowout)
+    const stripGeo = new THREE.PlaneGeometry(9.0, 0.55);
     const warmStripMat = new THREE.MeshBasicMaterial({
-      color: new THREE.Color(1.95, 1.72, 1.38),
+      color: new THREE.Color(1.05, 0.92, 0.74),
       side: THREE.DoubleSide,
     });
     const coolStripMat = new THREE.MeshBasicMaterial({
-      color: new THREE.Color(1.35, 1.68, 2.25),
+      color: new THREE.Color(0.72, 0.90, 1.22),
       side: THREE.DoubleSide,
     });
     const placements: Array<{ pos: [number, number, number]; mat: THREE.MeshBasicMaterial }> = [
