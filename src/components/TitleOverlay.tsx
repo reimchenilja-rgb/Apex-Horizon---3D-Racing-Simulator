@@ -5,6 +5,7 @@ import {
   Cloud,
   Lock,
   Moon,
+  Route,
   SlidersHorizontal,
   Sun,
   Sunset,
@@ -36,6 +37,7 @@ interface TitleOverlayProps {
   bestLapSec: number | null;
   preloadDone?: boolean;
   settingsOpen?: boolean;
+  hasCustomIdealLine?: boolean;
   onSetTitleStep: (step: 'track' | 'car') => void;
   onSelectLanguage: (lang: LanguageCode) => void;
   onSelectCar: (id: string) => void;
@@ -45,6 +47,7 @@ interface TitleOverlayProps {
   onSelectTimeOfDay: (mode: TimeOfDayMode) => void;
   onOrbitTitleCamera: (dYaw: number, dPitch: number, dDist: number) => void;
   onOpenSettings: () => void;
+  onOpenLineEditor?: () => void;
   onStart: () => void;
 }
 
@@ -91,6 +94,7 @@ export const TitleOverlay: React.FC<TitleOverlayProps> = ({
   bestLapSec,
   preloadDone = true,
   settingsOpen = false,
+  hasCustomIdealLine = false,
   onSetTitleStep,
   onSelectLanguage,
   onSelectCar,
@@ -100,6 +104,7 @@ export const TitleOverlay: React.FC<TitleOverlayProps> = ({
   onSelectTimeOfDay,
   onOrbitTitleCamera,
   onOpenSettings,
+  onOpenLineEditor,
   onStart,
 }) => {
   const t = TRANSLATIONS[language];
@@ -188,6 +193,9 @@ export const TitleOverlay: React.FC<TitleOverlayProps> = ({
         } else if (e.code === 'KeyO') {
           e.preventDefault();
           onOpenSettings();
+        } else if (e.code === 'KeyL' && onOpenLineEditor) {
+          e.preventDefault();
+          onOpenLineEditor();
         }
       } else {
         if (e.code === 'ArrowLeft') {
@@ -398,6 +406,25 @@ export const TitleOverlay: React.FC<TitleOverlayProps> = ({
               );
             })}
           </div>
+
+          {onOpenLineEditor && (
+            <button
+              type="button"
+              data-testid="title-ideal-line-editor"
+              onClick={(e) => {
+                e.currentTarget.blur();
+                onOpenLineEditor();
+              }}
+              className="settings-action-btn glass-pill rounded-md px-3.5 py-1.5 flex items-center gap-2 text-[10.5px] font-mono-tech font-semibold uppercase tracking-[0.14em] text-white/80 hover:bg-white/[0.06] cursor-pointer"
+              title="2D Ideallinien-Editor [L]"
+            >
+              <Route className="w-3.5 h-3.5 text-[#34d399]" />
+              <span className="hidden sm:inline">Ideallinie</span>
+              {hasCustomIdealLine && (
+                <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 shadow-[0_0_8px_rgba(52,211,153,0.9)]" />
+              )}
+            </button>
+          )}
 
           <button
             type="button"

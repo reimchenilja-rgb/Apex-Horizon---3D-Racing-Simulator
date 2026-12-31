@@ -23,11 +23,11 @@ export type AudioCameraMode = 'chase' | 'cockpit' | 'dash' | 'hood' | 'bumper';
 export type AudioSurfaceKind = 'asphalt' | 'curb' | 'gravel' | 'grass';
 export type AudioImpactKind = 'wall' | 'car' | 'none';
 
-export const AI_AUDIO_VOICE_COUNT = 3;
+export const AI_AUDIO_VOICE_COUNT = 4;
 export const IMPACT_MIN_SPEED_MS = 2.5;
 const IMPACT_COOLDOWN_SEC = 0.14;
 const SPEED_OF_SOUND_MS = 343.0;
-const AI_MAX_AUDIBLE_DIST_M = 72.0;
+export const AI_MAX_AUDIBLE_DIST_M = 95.0;
 
 export interface AiAudioVehicleSample {
   active: boolean;
@@ -38,6 +38,7 @@ export interface AiAudioVehicleSample {
   rpm: number;
   maxRpm: number;
   speedKmh: number;
+  throttle?: number;
   modelKey: CarModelKey;
   soundProfile?: SoundProfileId;
 }
@@ -89,12 +90,14 @@ export interface AudioFrameInput extends AudioContinuousExtra {
   modelKey?: CarModelKey;
   slipstreamFactor?: number;
   cameraMode?: AudioCameraMode;
-  /** Listener (player vehicle) world pose & velocity for 0-GC AI proximity/Doppler audio. */
+  /** Listener (active camera) world pose, velocity & right-axis for 0-GC AI proximity/Doppler audio. */
   listenerX?: number;
   listenerZ?: number;
   listenerVx?: number;
   listenerVz?: number;
   listenerHeading?: number;
+  listenerRightX?: number;
+  listenerRightZ?: number;
   /** Pre-allocated nearest AI rival slots (length up to AI_AUDIO_VOICE_COUNT). */
   aiVehicles?: readonly AiAudioVehicleSample[];
   aiVehicleCount?: number;
@@ -130,6 +133,48 @@ export function computeDopplerPitchRatio(
   const clampedRadial = Math.max(-110, Math.min(110, vRadial * proximityBlend));
   const raw = SPEED_OF_SOUND_MS / (SPEED_OF_SOUND_MS + clampedRadial);
   return Math.max(0.72, Math.min(1.38, raw));
+}
+
+/**
+ * Smooth distance roll-off for pooled AI opponent voices.
+ * Strong presence within wheel-to-wheel range (3–25 m) fading smoothly to 0 at `maxDistM`.
+ */
+export function computeAiDistanceAttenuation(
+  distM: number,
+  maxDistM = AI_MAX_AUDIBLE_DIST_M,
+): number {
+  if (!Number.isFinite(distM) || distM < 0 || maxDistM <= 0 || distM >= maxDistM) return 0;
+  const distFrac = 1 - distM / maxDistM;
+  const invRolloff = 1 / (1 + Math.pow(distM / 18.0, 1.65));
+  return Math.max(0, Math.min(1, distFrac * invRolloff));
+}
+
+/**
+ * Camera-relative stereo pan in [-0.82, 0.82] using the active camera's right vector.
+ * Smoothly blends near zero distance to prevent abrupt L/R snapping on close overtakes.
+ */
+export function computeAiStereoPan(
+  dx: number,
+  dz: number,
+  rightX: number,
+  rightZ: number,
+  distM: number,
+): number {
+  if (!Number.isFinite(distM) || distM <= 1e-4) return 0;
+  const lateral = (dx * rightX + dz * rightZ) / Math.max(2.6, distM);
+  return Math.max(-0.82, Math.min(0.82, lateral * 0.82));
+}
+
+/**
+ * Aerodynamic pass-by / tire-rush whoosh intensity for close high-speed overtakes.
+ */
+export function computeAiWhooshGain(distM: number, relSpeedMs: number): number {
+  if (!Number.isFinite(distM) || !Number.isFinite(relSpeedMs) || distM >= 26 || relSpeedMs < 5) {
+    return 0;
+  }
+  const prox = Math.max(0, 1 - distM / 26);
+  const speedNorm = Math.max(0, Math.min(1, (relSpeedMs - 5) / 42));
+  return prox * prox * speedNorm * 0.28;
 }
 
 type SampleLayerKey = 'idle' | 'low' | 'mid' | 'high';
@@ -204,6 +249,9 @@ interface AiProximityVoice {
   harmGain: GainNode;
   filter: BiquadFilterNode;
   gain: GainNode;
+  whooshSrc: AudioBufferSourceNode | null;
+  whooshFilter: BiquadFilterNode | null;
+  whooshGain: GainNode | null;
   panner: StereoPannerNode | null;
   currentWave: EngineWaveKind | null;
 }
@@ -1130,6 +1178,32 @@ export class RacingAudioEngine {
         }
       }
 
+      let whooshSrc: AudioBufferSourceNode | null = null;
+      let whooshFilter: BiquadFilterNode | null = null;
+      let whooshGain: GainNode | null = null;
+      if (this.noiseBuffer) {
+        whooshSrc = ctx.createBufferSource();
+        whooshSrc.buffer = this.noiseBuffer;
+        whooshSrc.loop = true;
+
+        whooshFilter = ctx.createBiquadFilter();
+        whooshFilter.type = 'bandpass';
+        whooshFilter.frequency.value = 520;
+        whooshFilter.Q.value = 1.25;
+
+        whooshGain = ctx.createGain();
+        whooshGain.gain.value = 0;
+
+        whooshSrc.connect(whooshFilter);
+        whooshFilter.connect(whooshGain);
+        if (panner) {
+          whooshGain.connect(panner);
+        } else {
+          whooshGain.connect(this.cameraFilter);
+        }
+        whooshSrc.start(0, (i * 0.43) % 1.8);
+      }
+
       oscMain.connect(filter);
       oscHarm.connect(harmGain);
       harmGain.connect(filter);
@@ -1150,6 +1224,9 @@ export class RacingAudioEngine {
         harmGain,
         filter,
         gain,
+        whooshSrc,
+        whooshFilter,
+        whooshGain,
         panner,
         currentWave: defaultAiWave ? (this.waves.v8 ? 'v8' : 'v6') : null,
       });
@@ -1211,6 +1288,26 @@ export class RacingAudioEngine {
     this.smoothedWallScrape = 0;
     for (let i = 0; i < this.aiVoices.length; i++) {
       this.aiVoices[i].gain.gain.setTargetAtTime(0, now, 0.05);
+      this.aiVoices[i].whooshGain?.gain.setTargetAtTime(0, now, 0.05);
+    }
+  }
+
+  /** Immediately silences and recenters all pooled AI voices (e.g. on race restart or track switch). */
+  resetAiVoices(): void {
+    if (!this.ctx) return;
+    const now = this.ctx.currentTime;
+    for (let i = 0; i < this.aiVoices.length; i++) {
+      const v = this.aiVoices[i];
+      v.gain.gain.cancelScheduledValues(now);
+      v.gain.gain.setValueAtTime(0, now);
+      if (v.whooshGain) {
+        v.whooshGain.gain.cancelScheduledValues(now);
+        v.whooshGain.gain.setValueAtTime(0, now);
+      }
+      if (v.panner) {
+        v.panner.pan.cancelScheduledValues(now);
+        v.panner.pan.setValueAtTime(0, now);
+      }
     }
   }
 
@@ -1830,24 +1927,40 @@ export class RacingAudioEngine {
 
     const aiList = input.aiVehicles;
     const activeCount = Math.min(voiceCount, Math.max(0, input.aiVehicleCount ?? 0));
+    if (!this.active || this.muted || this.pageHidden || !aiList || activeCount === 0) {
+      for (let i = 0; i < voiceCount; i++) {
+        this.aiVoices[i].gain.gain.setTargetAtTime(0, now, 0.04);
+        this.aiVoices[i].whooshGain?.gain.setTargetAtTime(0, now, 0.04);
+      }
+      return;
+    }
+
     const listenerX = input.listenerX ?? 0;
     const listenerZ = input.listenerZ ?? 0;
     const listenerVx = input.listenerVx ?? 0;
     const listenerVz = input.listenerVz ?? 0;
     const listenerHeading = input.listenerHeading ?? 0;
-    // Right-handed Y-up: forward = (sinH, 0, cosH) -> right = forward x up = (-cosH, 0, sinH)
-    const rightX = -Math.cos(listenerHeading);
-    const rightZ = Math.sin(listenerHeading);
+    // Prefer active camera right vector; fall back to heading-derived right vector
+    const rightX =
+      typeof input.listenerRightX === 'number' && Number.isFinite(input.listenerRightX)
+        ? input.listenerRightX
+        : -Math.cos(listenerHeading);
+    const rightZ =
+      typeof input.listenerRightZ === 'number' && Number.isFinite(input.listenerRightZ)
+        ? input.listenerRightZ
+        : Math.sin(listenerHeading);
 
     for (let i = 0; i < voiceCount; i++) {
       const voice = this.aiVoices[i];
-      if (!aiList || i >= activeCount) {
+      if (i >= activeCount) {
         voice.gain.gain.setTargetAtTime(0, now, 0.05);
+        voice.whooshGain?.gain.setTargetAtTime(0, now, 0.05);
         continue;
       }
       const ai = aiList[i];
       if (!ai || !ai.active) {
         voice.gain.gain.setTargetAtTime(0, now, 0.05);
+        voice.whooshGain?.gain.setTargetAtTime(0, now, 0.05);
         continue;
       }
 
@@ -1855,8 +1968,9 @@ export class RacingAudioEngine {
       const dz = ai.z - listenerZ;
       const distSq = dx * dx + dz * dz;
       const maxDistSq = AI_MAX_AUDIBLE_DIST_M * AI_MAX_AUDIBLE_DIST_M;
-      if (distSq >= maxDistSq) {
+      if (!Number.isFinite(distSq) || distSq >= maxDistSq) {
         voice.gain.gain.setTargetAtTime(0, now, 0.05);
+        voice.whooshGain?.gain.setTargetAtTime(0, now, 0.05);
         continue;
       }
 
@@ -1878,9 +1992,10 @@ export class RacingAudioEngine {
       const aiPitchNorm = profile.isElectric
         ? Math.max(0, Math.min(1, ai.speedKmh / (profile.evRefSpeedKmh ?? 345)))
         : Math.max(0, Math.min(1, ai.rpm / Math.max(1000, ai.maxRpm)));
+      const aiThrottle = Math.max(0, Math.min(1, ai.throttle ?? 0.65));
 
       const baseFreq = profile.isElectric
-        ? (profile.whineMin * 0.55 + aiPitchNorm * profile.whineSpan * 0.55) * doppler
+        ? (profile.whineMin * 0.58 + aiPitchNorm * profile.whineSpan * 0.58) * doppler
         : (profile.baseMin + aiPitchNorm * profile.baseSpan) * doppler;
 
       voice.oscMain.frequency.setTargetAtTime(Math.max(24, baseFreq), now, 0.03);
@@ -1892,24 +2007,34 @@ export class RacingAudioEngine {
 
       // Distance rolloff + atmospheric air-absorption lowpass
       const distFrac = Math.max(0, 1 - dist / AI_MAX_AUDIBLE_DIST_M);
-      const attenuation = distFrac / (1 + (dist / 12) * (dist / 12));
+      const attenuation = computeAiDistanceAttenuation(dist, AI_MAX_AUDIBLE_DIST_M);
       const airCutoff = Math.max(
-        340,
-        (profile.filterMin + aiPitchNorm * profile.filterSpan * 0.72) * (0.34 + 0.66 * distFrac),
+        380,
+        (profile.filterMin + aiPitchNorm * profile.filterSpan * 0.78 + aiThrottle * 420) *
+          (0.32 + 0.68 * distFrac),
       );
-      voice.filter.frequency.setTargetAtTime(airCutoff, now, 0.05);
+      voice.filter.frequency.setTargetAtTime(airCutoff, now, 0.045);
 
-      const levelScale = profile.isElectric ? 0.14 : 0.24;
+      const levelScale = profile.isElectric ? 0.26 : 0.44;
+      const loadFactor = 0.52 + 0.28 * aiPitchNorm + 0.20 * aiThrottle;
       voice.gain.gain.setTargetAtTime(
-        attenuation * levelScale * (0.45 + 0.55 * aiPitchNorm) * extFactor,
+        attenuation * levelScale * loadFactor * extFactor,
         now,
-        0.04,
+        0.035,
       );
+
+      // Aerodynamic pass-by / tire-rush whoosh on close high-speed overtakes
+      if (voice.whooshGain && voice.whooshFilter) {
+        const relSpeed = Math.hypot(rvx, rvz);
+        const whooshLevel = computeAiWhooshGain(dist, relSpeed) * extFactor;
+        voice.whooshGain.gain.setTargetAtTime(whooshLevel, now, 0.04);
+        const whooshFreq = Math.max(260, Math.min(2200, (380 + relSpeed * 22) * doppler));
+        voice.whooshFilter.frequency.setTargetAtTime(whooshFreq, now, 0.04);
+      }
 
       if (voice.panner) {
-        const lateral = (dx * rightX + dz * rightZ) / Math.max(3.0, dist);
-        const pan = Math.max(-0.72, Math.min(0.72, lateral * 0.68));
-        voice.panner.pan.setTargetAtTime(pan, now, 0.045);
+        const pan = computeAiStereoPan(dx, dz, rightX, rightZ, dist);
+        voice.panner.pan.setTargetAtTime(pan, now, 0.04);
       }
     }
   }
@@ -2236,6 +2361,10 @@ export class RacingAudioEngine {
         v.harmGain.disconnect();
         v.filter.disconnect();
         v.gain.disconnect();
+        v.whooshSrc?.stop();
+        v.whooshSrc?.disconnect();
+        v.whooshFilter?.disconnect();
+        v.whooshGain?.disconnect();
         v.panner?.disconnect();
       } catch {
         // Ignore already-stopped nodes

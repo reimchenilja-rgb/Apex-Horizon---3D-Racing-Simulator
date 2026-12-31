@@ -99,6 +99,8 @@ export function snapControlPointsToRoadAsphalt(
   const n = points.length;
   if (n < 3) return points.map((p) => ({ ...p }));
   const out: Vec3[] = [];
+  const moved = new Uint8Array(n);
+  let anyMoved = false;
   for (let i = 0; i < n; i++) {
     const prev = points[(i - 1 + n) % n];
     const curr = points[i];
@@ -109,15 +111,75 @@ export function snapControlPointsToRoadAsphalt(
     const rx = -tz / hLen;
     const rz = tx / hLen;
     const snapped = snapFn(curr.x, curr.z, curr.y, rx, rz);
-    if (snapped && Math.hypot(snapped.x - curr.x, snapped.z - curr.z) <= 14.0) {
+    const snapDist = snapped ? Math.hypot(snapped.x - curr.x, snapped.z - curr.z) : Infinity;
+    if (snapped && snapDist <= 14.0) {
       out.push({
         x: Number(snapped.x.toFixed(2)),
         y: Number(snapped.y.toFixed(2)),
         z: Number(snapped.z.toFixed(2)),
       });
+      if (snapDist > 0.25) {
+        moved[i] = 1;
+        anyMoved = true;
+      }
     } else {
       out.push({ ...curr });
     }
   }
+
+  // Feather single-point sideways snaps locally into ±2 neighbors (XZ only, Y intact)
+  // so curb/seam snaps never produce razor-sharp sawtooth spikes on GLB circuits.
+  if (anyMoved) {
+    const origX = new Float64Array(n);
+    const origZ = new Float64Array(n);
+    const inZone = new Uint8Array(n);
+    for (let i = 0; i < n; i++) {
+      origX[i] = out[i].x;
+      origZ[i] = out[i].z;
+      if (moved[i]) {
+        for (let k = -2; k <= 2; k++) {
+          inZone[(i + k + n) % n] = 1;
+        }
+      }
+    }
+    const maxFeatherDisp = 2.5;
+    const applyPass = (weight: number) => {
+      const nextX = new Float64Array(n);
+      const nextZ = new Float64Array(n);
+      for (let i = 0; i < n; i++) {
+        if (!inZone[i]) {
+          nextX[i] = out[i].x;
+          nextZ[i] = out[i].z;
+          continue;
+        }
+        const p = out[(i - 1 + n) % n];
+        const c = out[i];
+        const q = out[(i + 1) % n];
+        let nx = c.x + weight * (0.5 * (p.x + q.x) - c.x);
+        let nz = c.z + weight * (0.5 * (p.z + q.z) - c.z);
+        const dx = nx - origX[i];
+        const dz = nz - origZ[i];
+        const dist = Math.hypot(dx, dz);
+        if (dist > maxFeatherDisp) {
+          const s = maxFeatherDisp / dist;
+          nx = origX[i] + dx * s;
+          nz = origZ[i] + dz * s;
+        }
+        nextX[i] = nx;
+        nextZ[i] = nz;
+      }
+      for (let i = 0; i < n; i++) {
+        if (inZone[i]) {
+          out[i].x = Number(nextX[i].toFixed(2));
+          out[i].z = Number(nextZ[i].toFixed(2));
+        }
+      }
+    };
+    for (let pass = 0; pass < 2; pass++) {
+      applyPass(0.5);
+      applyPass(-0.46);
+    }
+  }
+
   return out;
 }

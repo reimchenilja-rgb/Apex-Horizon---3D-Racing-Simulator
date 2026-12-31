@@ -412,6 +412,7 @@ export interface GlbCircuitWorldHandle {
     hasGroundAt: (x: number, z: number, refY?: number) => boolean;
     getMinTrackY: () => number;
     snapPointToRoadAsphalt: (x: number, z: number, hintY: number, rx: number, rz: number) => { x: number; y: number; z: number } | null;
+    isMainRoadAsphalt: (x: number, z: number, refY?: number) => boolean;
     getDistrictName: (x: number, z: number) => string;
     enforceSplineBarrier?: boolean;
   };
@@ -441,6 +442,7 @@ interface GroundTri {
   slopeZ: number;
   surface: SurfaceType;
   priority: number;
+  isMainRoad: boolean;
 }
 
 interface WallSeg {
@@ -1468,7 +1470,12 @@ export function createGlbCircuitWorld(
     extraPropsHandle?.setTimeOfDay(mode);
   }
 
-  function registerGroundMesh(mesh: THREE.Mesh, surface: SurfaceType, minAbsNy?: number): void {
+  function registerGroundMesh(
+    mesh: THREE.Mesh,
+    surface: SurfaceType,
+    minAbsNy?: number,
+    isMainRoad = false,
+  ): void {
     const geo = mesh.geometry;
     if (!geo) return;
     const pos = geo.getAttribute('position');
@@ -1537,6 +1544,7 @@ export function createGlbCircuitWorld(
         slopeZ: Math.max(-maxSlope, Math.min(maxSlope, slopeZ)),
         surface,
         priority,
+        isMainRoad,
       });
 
       const gx0 = Math.floor(minX / CELL_SIZE);
@@ -1875,6 +1883,30 @@ export function createGlbCircuitWorld(
 
   function sampleGroundPure(x: number, z: number, refY?: number): OpenWorldGroundSample | null {
     return queryGround(x, z, refY ?? lastGroundY, false);
+  }
+
+  function isMainRoadAsphalt(x: number, z: number, refY?: number): boolean {
+    const useRefY = typeof refY === 'number' && Number.isFinite(refY) ? refY : lastGroundY;
+    const arr = grid.get(cellKey(Math.floor(x / CELL_SIZE), Math.floor(z / CELL_SIZE)));
+    if (!arr) return false;
+    const loY = useRefY - 1.8;
+    const hiY = useRefY + 1.8;
+    for (let i = 0; i < arr.length; i++) {
+      const t = tris[arr[i]];
+      if (!t.isMainRoad) continue;
+      if (x < t.minX || x > t.maxX || z < t.minZ || z > t.maxZ) continue;
+      const denom = (t.bz - t.cz) * (t.ax - t.cx) + (t.cx - t.bx) * (t.az - t.cz);
+      if (Math.abs(denom) < 1e-6) continue;
+      const w1 = ((t.bz - t.cz) * (x - t.cx) + (t.cx - t.bx) * (z - t.cz)) / denom;
+      if (w1 < -0.002) continue;
+      const w2 = ((t.cz - t.az) * (x - t.cx) + (t.ax - t.cx) * (z - t.cz)) / denom;
+      if (w2 < -0.002) continue;
+      const w3 = 1 - w1 - w2;
+      if (w3 < -0.002) continue;
+      const y = w1 * t.ay + w2 * t.by + w3 * t.cy;
+      if (y >= loY && y <= hiY) return true;
+    }
+    return false;
   }
 
   // Load GLB with shared ref-counted DRACOLoader (deterministically disposed once loads settle)
@@ -2421,7 +2453,7 @@ export function createGlbCircuitWorld(
         }
 
         if (surfaceRole !== null) {
-          registerGroundMesh(mesh, surfaceRole);
+          registerGroundMesh(mesh, surfaceRole, undefined, isMainMinimapAsphalt);
         } else if (geo) {
           if (isMixedHungaroringRunoff) {
             // Register only flat ground-level runoff strips (|ny| > 0.78) so PIRELLI / ASSETTO CORSA cutouts have solid ground,
@@ -3052,6 +3084,7 @@ export function createGlbCircuitWorld(
       hasGroundAt,
       getMinTrackY: () => minTrackY,
       snapPointToRoadAsphalt,
+      isMainRoadAsphalt,
       getDistrictName: (x, z) => cfg.getSectorName(x, z),
       enforceSplineBarrier: true,
     },

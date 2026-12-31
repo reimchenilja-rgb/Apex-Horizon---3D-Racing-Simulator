@@ -12,6 +12,7 @@ import {
   pickRandomAiSpecs,
 } from '../sim/carSpecs';
 import {
+  BUILTIN_CUSTOM_IDEAL_LINES,
   createGlbCircuitTrack,
   DEFAULT_TRACK_ID,
   isExactGlbCircuitLine,
@@ -19,6 +20,12 @@ import {
   RUNOFF_HALF_WIDTH,
   TrackId,
 } from '../sim/track';
+import {
+  clearCustomIdealLine,
+  IdealLineControlPoint,
+  loadCustomIdealLine,
+  saveCustomIdealLine,
+} from '../sim/idealLineEditor';
 import { GLB_CIRCUIT_CONTROL_POINTS } from '../sim/glbCircuitLines';
 import {
   clearCustomTrackLine,
@@ -42,6 +49,7 @@ import {
   DrivingAssists,
   FIXED_DT,
   HANDLING_CONFIG,
+  invalidateAiSpeedProfile,
   MAX_FRAME_DT,
   resetVehicleDamage,
   resolveCarToCarCollision,
@@ -63,6 +71,13 @@ import {
 import { createProceduralTextures, ProceduralTextureSet } from './textures';
 import { buildProceduralCar, CarRig, syncCarRigToPhysics } from './carMesh';
 import { CAR_CONFIGS, CarModelKey, loadCarModelRig, PlayerPaintId } from './carModels';
+import {
+  buildTvCameraStations,
+  clampElevationAboveGround,
+  sanitizeFiniteNumber,
+  selectInitialTvCameraIndex,
+  TvCameraStation,
+} from './cameraSafety';
 import { buildTrackWorld, TrackWorldBundle } from './trackMesh';
 import { RacingEffectsPool } from './effects';
 import {
@@ -136,13 +151,6 @@ export interface StartLightState {
   goFlash: boolean;
 }
 
-interface TvCameraStation {
-  t: number;
-  x: number;
-  y: number;
-  z: number;
-}
-
 export interface StandingEntry {
   name: string;
   isPlayer: boolean;
@@ -199,6 +207,17 @@ export interface LineRecordUiState {
   notice: string | null;
 }
 
+export interface TopDownTrackMap {
+  trackId: string;
+  canvas: HTMLCanvasElement;
+  minX: number;
+  maxX: number;
+  minZ: number;
+  maxZ: number;
+  width: number;
+  height: number;
+}
+
 export interface EngineCallbacks {
   onPhaseChange: (phase: GamePhase) => void;
   onCameraModeChange: (mode: CameraMode) => void;
@@ -212,6 +231,7 @@ export interface EngineCallbacks {
   onPreloadProgress?: (progress: PreloadProgress) => void;
   onLineRecordStateChange?: (state: LineRecordUiState) => void;
   onAiReferenceLapChange?: (summary: AiReferenceLapSummary | null) => void;
+  onTopDownMapReady?: (map: TopDownTrackMap) => void;
 }
 
 interface VehicleRenderPose {
@@ -615,6 +635,8 @@ export class RacingEngine {
   private fpsWindowStartMs = 0;
   private currentFps = 60;
   private disposed = false;
+  private inputBlocked = false;
+  private readonly topDownMapCache = new Map<string, TopDownTrackMap>();
 
   // Minimap & standings payloads reused every frame
   private lastTelemetryEmitMs = 0;
@@ -627,6 +649,7 @@ export class RacingEngine {
     this.container = container;
     this.callbacks = callbacks;
     this.track = new RaceTrack(360, this.selectedTrackId);
+    this.syncSavedIdealLineForTrack(this.selectedTrackId, this.track);
     this.isSoftwareGl = detectSoftwareWebGL();
     this.audio = new RacingAudioEngine();
 
@@ -1486,7 +1509,312 @@ export class RacingEngine {
     return this.isGlbCircuitMode(this.raceMode) ? this.glbCircuitWorlds[this.raceMode] : undefined;
   }
 
-  private getActiveTrack(): RaceTrack {
+  public getActiveCircuitKey(): string {
+    return this.isGlbCircuitMode(this.raceMode) ? this.raceMode : this.track.config.id;
+  }
+
+  /**
+   * Renders a cached orthographic top-down map of the active 3D circuit (including full environment:
+   * asphalt, curbs, gravel, grass, pitlane, walls, grandstands, and trees), aligned 1:1 with the
+   * 2D Ideal Line Editor XZ coordinate system (+Z up, -X right).
+   */
+  public captureTopDownMapForActiveTrack(): TopDownTrackMap | null {
+    const circuitId = this.getActiveCircuitKey();
+    const cached = this.topDownMapCache.get(circuitId);
+    if (cached) return cached;
+
+    const glbId: GlbCircuitId | null = this.isGlbCircuitMode(this.raceMode) ? this.raceMode : null;
+    const isGlb = glbId !== null;
+    if (glbId !== null) {
+      const world = this.ensureGlbCircuitWorld(glbId);
+      if (!world.isReady()) return null;
+    }
+
+    const activeTrack = this.getActiveTrack();
+    const rawSpanX = Math.max(40, activeTrack.bounds.maxX - activeTrack.bounds.minX);
+    const rawSpanZ = Math.max(40, activeTrack.bounds.maxZ - activeTrack.bounds.minZ);
+    const pad = Math.max(100, Math.min(200, Math.max(rawSpanX, rawSpanZ) * 0.16));
+    const cx = (activeTrack.bounds.minX + activeTrack.bounds.maxX) * 0.5;
+    const cz = (activeTrack.bounds.minZ + activeTrack.bounds.maxZ) * 0.5;
+
+    let worldW = rawSpanX + pad * 2;
+    let worldH = rawSpanZ + pad * 2;
+    const maxDim = this.isSoftwareGl
+      ? 1024
+      : Math.min(2048, this.renderer.capabilities.maxTextureSize || 2048);
+
+    let texW: number;
+    let texH: number;
+    if (worldW >= worldH) {
+      texW = maxDim;
+      texH = Math.max(256, Math.round(maxDim * (worldH / worldW)));
+      worldH = worldW * (texH / texW);
+    } else {
+      texH = maxDim;
+      texW = Math.max(256, Math.round(maxDim * (worldW / worldH)));
+      worldW = worldH * (texW / texH);
+    }
+
+    const minX = cx - worldW * 0.5;
+    const maxX = cx + worldW * 0.5;
+    const minZ = cz - worldH * 0.5;
+    const maxZ = cz + worldH * 0.5;
+
+    let maxTrackY = 0;
+    for (let i = 0; i < activeTrack.sampleCount; i++) {
+      const y = activeTrack.samples[i].y;
+      if (Number.isFinite(y) && y > maxTrackY) maxTrackY = y;
+    }
+
+    const orthoCam = new THREE.OrthographicCamera(
+      -worldW * 0.5,
+      worldW * 0.5,
+      worldH * 0.5,
+      -worldH * 0.5,
+      1,
+      2600,
+    );
+    orthoCam.position.set(cx, maxTrackY + 650, cz);
+    // Match IdealLineEditorOverlay worldToScreen: +Z up on screen, -X right on screen
+    orthoCam.up.set(0, 0, 1);
+    orthoCam.lookAt(cx, 0, cz);
+    orthoCam.updateMatrixWorld(true);
+    orthoCam.updateProjectionMatrix();
+
+    // Save mutable renderer, scene, lighting, time-of-day, and visibility state
+    const prevRenderTarget = this.renderer.getRenderTarget();
+    const prevFog = this.scene.fog;
+    const prevBackground = this.scene.background;
+    const prevEnv = this.scene.environment;
+    const prevEnvInt = this.scene.environmentIntensity;
+    const prevExposure = this.renderer.toneMappingExposure;
+    const prevShadowEnabled = this.renderer.shadowMap.enabled;
+    const prevSunCastShadow = this.sunLight.castShadow;
+    const prevSunColor = this.sunLight.color.getHex();
+    const prevSunInt = this.sunLight.intensity;
+    const prevSunPos = this.sunLight.position.clone();
+    const prevSunTargetPos = this.sunLight.target.position.clone();
+    const prevHemiSky = this.hemiLight.color.getHex();
+    const prevHemiGround = this.hemiLight.groundColor.getHex();
+    const prevHemiInt = this.hemiLight.intensity;
+    const prevShowroomVis = this.showroomGroup.visible;
+    const prevSkyVis = this.skyDome.mesh.visible;
+    const prevFxVis = this.effects.group.visible;
+    const prevGhostVis = this.ghostMesh.group.visible;
+    const prevTrackWorldVis = this.trackWorld.group.visible;
+    const prevRacingLineVis = this.racingLine.mesh.visible;
+    const prevGlbVis = new Map<GlbCircuitId, boolean>();
+    const prevGlbLineVis = new Map<GlbCircuitId, boolean>();
+    for (const key of GLB_CIRCUIT_ORDER) {
+      const w = this.glbCircuitWorlds[key];
+      if (w) prevGlbVis.set(key, w.group.visible);
+      const l = this.glbCircuitRacingLines[key];
+      if (l) prevGlbLineVis.set(key, l.mesh.visible);
+    }
+    const prevCarVis = new Map<string, boolean>();
+    this.carRigs.forEach((rig, id) => prevCarVis.set(id, rig.root.visible));
+    const prevTimeOfDay = this.timeOfDay;
+    const activeWorld = glbId !== null ? this.glbCircuitWorlds[glbId] : undefined;
+
+    let hdrRt: THREE.WebGLRenderTarget | null = null;
+    let outRt: THREE.WebGLRenderTarget | null = null;
+    let outputPass: OutputPass | null = null;
+
+    try {
+      const dayPreset = TIME_OF_DAY_PRESETS.afternoon;
+      this.scene.fog = null;
+      this.scene.background = new THREE.Color(0x0b111a);
+      this.scene.environment = this.envRenderTargets.get('afternoon')?.texture ?? this.envRenderTarget.texture;
+      this.scene.environmentIntensity = dayPreset.envIntensity;
+      this.renderer.toneMappingExposure = dayPreset.exposure;
+      this.renderer.shadowMap.enabled = false;
+
+      this.sunLight.castShadow = false;
+      this.sunLight.color.setHex(0xfffaf0);
+      this.sunLight.intensity = 2.6;
+      this.sunLight.position.set(cx + 240, maxTrackY + 650, cz + 180);
+      this.sunLight.target.position.set(cx, 0, cz);
+      this.sunLight.target.updateMatrixWorld(true);
+
+      this.hemiLight.color.setHex(0xdbeafe);
+      this.hemiLight.groundColor.setHex(0x4a5568);
+      this.hemiLight.intensity = 1.6;
+
+      this.showroomGroup.visible = false;
+      this.skyDome.mesh.visible = false;
+      this.effects.group.visible = false;
+      this.ghostMesh.group.visible = false;
+      this.racingLine.mesh.visible = false;
+      this.carRigs.forEach((rig) => {
+        rig.root.visible = false;
+      });
+      this.trackWorld.group.visible = !isGlb;
+      for (const key of GLB_CIRCUIT_ORDER) {
+        const w = this.glbCircuitWorlds[key];
+        if (w) w.group.visible = isGlb && key === this.raceMode;
+        const l = this.glbCircuitRacingLines[key];
+        if (l) l.mesh.visible = false;
+      }
+
+      if (prevTimeOfDay !== 'afternoon') {
+        if (activeWorld) activeWorld.setTimeOfDay('afternoon');
+        else this.trackWorld.setTimeOfDay('afternoon');
+      }
+
+      hdrRt = new THREE.WebGLRenderTarget(texW, texH, {
+        type: this.isSoftwareGl ? THREE.UnsignedByteType : THREE.HalfFloatType,
+        depthBuffer: true,
+        stencilBuffer: false,
+      });
+      outRt = new THREE.WebGLRenderTarget(texW, texH, {
+        type: THREE.UnsignedByteType,
+        depthBuffer: false,
+        stencilBuffer: false,
+      });
+      outputPass = new OutputPass();
+      outputPass.renderToScreen = false;
+
+      this.renderer.setRenderTarget(hdrRt);
+      this.renderer.clear(true, true, false);
+      this.renderer.render(this.scene, orthoCam);
+
+      outputPass.render(this.renderer, outRt, hdrRt, 0, false);
+
+      const pixels = new Uint8Array(texW * texH * 4);
+      this.renderer.readRenderTargetPixels(outRt, 0, 0, texW, texH, pixels);
+
+      const canvas = document.createElement('canvas');
+      canvas.width = texW;
+      canvas.height = texH;
+      const ctx = canvas.getContext('2d');
+      if (!ctx) return null;
+      const imgData = ctx.createImageData(texW, texH);
+      const dst = imgData.data;
+      const rowBytes = texW * 4;
+      // Flip Y from WebGL bottom-up origin to HTML canvas top-down origin
+      for (let y = 0; y < texH; y++) {
+        const srcOffset = (texH - 1 - y) * rowBytes;
+        dst.set(pixels.subarray(srcOffset, srcOffset + rowBytes), y * rowBytes);
+      }
+      ctx.putImageData(imgData, 0, 0);
+
+      const map: TopDownTrackMap = {
+        trackId: circuitId,
+        canvas,
+        minX,
+        maxX,
+        minZ,
+        maxZ,
+        width: texW,
+        height: texH,
+      };
+      this.topDownMapCache.set(circuitId, map);
+      return map;
+    } catch {
+      return null;
+    } finally {
+      outputPass?.dispose();
+      hdrRt?.dispose();
+      outRt?.dispose();
+
+      this.renderer.setRenderTarget(prevRenderTarget);
+      this.scene.fog = prevFog;
+      this.scene.background = prevBackground;
+      this.scene.environment = prevEnv;
+      this.scene.environmentIntensity = prevEnvInt;
+      this.renderer.toneMappingExposure = prevExposure;
+      this.renderer.shadowMap.enabled = prevShadowEnabled;
+
+      this.sunLight.castShadow = prevSunCastShadow;
+      this.sunLight.color.setHex(prevSunColor);
+      this.sunLight.intensity = prevSunInt;
+      this.sunLight.position.copy(prevSunPos);
+      this.sunLight.target.position.copy(prevSunTargetPos);
+      this.sunLight.target.updateMatrixWorld(true);
+
+      this.hemiLight.color.setHex(prevHemiSky);
+      this.hemiLight.groundColor.setHex(prevHemiGround);
+      this.hemiLight.intensity = prevHemiInt;
+
+      this.showroomGroup.visible = prevShowroomVis;
+      this.skyDome.mesh.visible = prevSkyVis;
+      this.effects.group.visible = prevFxVis;
+      this.ghostMesh.group.visible = prevGhostVis;
+      this.trackWorld.group.visible = prevTrackWorldVis;
+      this.racingLine.mesh.visible = prevRacingLineVis;
+      prevGlbVis.forEach((vis, key) => {
+        const w = this.glbCircuitWorlds[key];
+        if (w) w.group.visible = vis;
+      });
+      prevGlbLineVis.forEach((vis, key) => {
+        const l = this.glbCircuitRacingLines[key];
+        if (l) l.mesh.visible = vis;
+      });
+      prevCarVis.forEach((vis, id) => {
+        const rig = this.carRigs.get(id);
+        if (rig) rig.root.visible = vis;
+      });
+
+      if (prevTimeOfDay !== 'afternoon') {
+        if (activeWorld) activeWorld.setTimeOfDay(prevTimeOfDay);
+        else this.trackWorld.setTimeOfDay(prevTimeOfDay);
+      }
+    }
+  }
+
+  public setInputBlocked(blocked: boolean): void {
+    this.inputBlocked = blocked;
+    if (blocked) {
+      this.heldKeys.clear();
+    }
+  }
+
+  private syncSavedIdealLineForTrack(circuitId: string, track: RaceTrack): void {
+    const saved = loadCustomIdealLine(circuitId);
+    const pts = saved ? saved.controlPoints : (BUILTIN_CUSTOM_IDEAL_LINES[circuitId] ?? null);
+    track.applyCustomIdealLine(pts && pts.length > 0 ? pts : null);
+    invalidateAiSpeedProfile(track);
+  }
+
+  private rebuildActiveRacingLineMesh(activeTrack: RaceTrack): void {
+    if (this.isGlbCircuitMode(this.raceMode)) {
+      const id = this.raceMode;
+      if (this.glbCircuitRacingLines[id] || this.glbCircuitWorlds[id]) {
+        this.rebuildGlbRacingLineMesh(id, activeTrack, this.glbCircuitWorlds[id]);
+      }
+      return;
+    }
+    this.scene.remove(this.racingLine.mesh);
+    this.racingLine.dispose();
+    this.racingLine = createRacingLine(this.track);
+    this.racingLine.setVisible(
+      this.phase !== 'title' &&
+        !this.isGlbCircuitMode() &&
+        this.racingLineEnabled &&
+        !this.photoMode,
+    );
+    this.scene.add(this.racingLine.mesh);
+  }
+
+  public saveCustomIdealLineForActiveTrack(controlPoints: readonly IdealLineControlPoint[]): void {
+    const circuitId = this.getActiveCircuitKey();
+    const activeTrack = this.getActiveTrack();
+    saveCustomIdealLine(circuitId, controlPoints, activeTrack.trackHalfWidth);
+    activeTrack.applyCustomIdealLine(controlPoints);
+    invalidateAiSpeedProfile(activeTrack);
+    this.rebuildActiveRacingLineMesh(activeTrack);
+  }
+
+  public resetCustomIdealLineForActiveTrack(): void {
+    const circuitId = this.getActiveCircuitKey();
+    const activeTrack = this.getActiveTrack();
+    clearCustomIdealLine(circuitId);
+    activeTrack.applyCustomIdealLine(null);
+    invalidateAiSpeedProfile(activeTrack);
+    this.rebuildActiveRacingLineMesh(activeTrack);
+  }
+
+  public getActiveTrack(): RaceTrack {
     if (this.isGlbCircuitMode(this.raceMode)) {
       let cached = this.glbCircuitTracks[this.raceMode];
       if (!cached) {
@@ -1498,7 +1826,18 @@ export class RacingEngine {
           cfg.spawnSeed,
           customPts ? { useExactLine: true } : undefined,
         );
+        const world = this.glbCircuitWorlds[this.raceMode];
+        if (world?.isReady()) {
+          cached.measureAsphaltEdges(world.collider.sampleGroundPure, world.collider.isMainRoadAsphalt);
+        }
+        this.syncSavedIdealLineForTrack(this.raceMode, cached);
         this.glbCircuitTracks[this.raceMode] = cached;
+      } else if (!cached.hasMeasuredAsphaltEdges) {
+        const world = this.glbCircuitWorlds[this.raceMode];
+        if (world?.isReady()) {
+          cached.measureAsphaltEdges(world.collider.sampleGroundPure, world.collider.isMainRoadAsphalt);
+          invalidateAiSpeedProfile(cached);
+        }
       }
       return cached;
     }
@@ -1571,8 +1910,13 @@ export class RacingEngine {
       const id = this.raceMode as GlbCircuitId;
       const cfg = GLB_CIRCUIT_CONFIGS[id];
       const nextTrack = createGlbCircuitTrack(id, points, cfg.spawnSeed, { useExactLine: true });
+      const world = this.glbCircuitWorlds[id];
+      if (world?.isReady()) {
+        nextTrack.measureAsphaltEdges(world.collider.sampleGroundPure, world.collider.isMainRoadAsphalt);
+      }
+      this.syncSavedIdealLineForTrack(id, nextTrack);
       this.glbCircuitTracks[id] = nextTrack;
-      this.rebuildGlbRacingLineMesh(id, nextTrack, this.glbCircuitWorlds[id]);
+      this.rebuildGlbRacingLineMesh(id, nextTrack, world);
       for (const v of this.vehicles) {
         const proj = nextTrack.project(v.x, v.z);
         v.trackHintIndex = proj.sampleIndex;
@@ -1585,6 +1929,7 @@ export class RacingEngine {
       this.track = new RaceTrack(360, customCfg, { x: points[0].x, z: points[0].z }, undefined, undefined, {
         useExactLine: true,
       });
+      this.syncSavedIdealLineForTrack(this.track.config.id, this.track);
       this.scene.remove(this.racingLine.mesh);
       this.racingLine.dispose();
       this.racingLine = createRacingLine(this.track);
@@ -1683,6 +2028,10 @@ export class RacingEngine {
       GLB_CIRCUIT_CONFIGS[id].spawnSeed,
       exactStd ? { useExactLine: true } : undefined,
     );
+    if (world?.isReady()) {
+      nextTrack.measureAsphaltEdges(world.collider.sampleGroundPure, world.collider.isMainRoadAsphalt);
+    }
+    this.syncSavedIdealLineForTrack(id, nextTrack);
     this.glbCircuitTracks[id] = nextTrack;
     this.rebuildGlbRacingLineMesh(id, nextTrack, world);
     for (const v of this.vehicles) {
@@ -1740,10 +2089,20 @@ export class RacingEngine {
               GLB_CIRCUIT_CONFIGS[id].spawnSeed,
               customPts || exactStd ? { useExactLine: true } : undefined,
             );
+            activeTrack.measureAsphaltEdges(world.collider.sampleGroundPure, world.collider.isMainRoadAsphalt);
+            this.syncSavedIdealLineForTrack(id, activeTrack);
             this.glbCircuitTracks[id] = activeTrack;
             this.rebuildGlbRacingLineMesh(id, activeTrack, world);
             if (this.raceMode === id) {
+              this.rebuildTvCameras();
               this.notifyTrackChange(activeTrack);
+              if (this.inputBlocked) {
+                this.topDownMapCache.delete(id);
+                const map = this.captureTopDownMapForActiveTrack();
+                if (map) {
+                  this.callbacks.onTopDownMapReady?.(map);
+                }
+              }
             }
           }
           if (world && !this.disposed) {
@@ -1755,10 +2114,14 @@ export class RacingEngine {
           }
           if (this.raceMode === id && !this.disposed) {
             // Re-snap EVERY vehicle (player + 3 AI rivals) onto exact GLB triangle elevation & settle spring-dampers!
+            const snapTrack = this.getActiveTrack();
             for (const v of this.vehicles) {
+              const fallbackTrackY = snapTrack.sampleAt(Number.isFinite(v.trackT) ? v.trackT : 0).y;
               if (world) {
-                const g = world.collider.sampleGround(v.x, v.z);
-                v.y = g.groundY;
+                const g = world.collider.sampleGround(v.x, v.z, fallbackTrackY);
+                v.y = clampElevationAboveGround(g.groundY, g.groundY, fallbackTrackY, 0);
+              } else {
+                v.y = clampElevationAboveGround(v.y, null, fallbackTrackY, 0);
               }
               v.vx = 0;
               v.vz = 0;
@@ -1960,10 +2323,11 @@ export class RacingEngine {
       const rivalSpecs = pickRandomAiSpecs(playerSpec.id, aiOpponentCount);
       for (let i = 0; i < rivalSpecs.length; i++) {
         const slot = activeTrack.getGridTransform(i);
-        const aiY =
+        const sampledAiY =
           activeGlbWorld && activeGlbWorld.isReady()
             ? activeGlbWorld.collider.sampleGround(slot.x, slot.z, slot.y).groundY
             : slot.y;
+        const aiY = clampElevationAboveGround(sampledAiY, sampledAiY, slot.y, 0);
         const aiSpec = rivalSpecs[i];
         const aiState = createVehicleState(
           `ai-${i}`,
@@ -2004,10 +2368,11 @@ export class RacingEngine {
 
     // Spawn player car on exact grid slot (snapped to GLB surface height when ready)
     const pSlot = activeTrack.getGridTransform(playerSlot);
-    const playerY =
+    const sampledPlayerY =
       activeGlbWorld && activeGlbWorld.isReady()
         ? activeGlbWorld.collider.sampleGround(pSlot.x, pSlot.z, pSlot.y).groundY
         : pSlot.y;
+    const playerY = clampElevationAboveGround(sampledPlayerY, sampledPlayerY, pSlot.y, 0);
     const playerState = createVehicleState(
       'player',
       playerSpec,
@@ -2049,7 +2414,9 @@ export class RacingEngine {
     this.aiRefLapRecorder.reset();
     this.refreshActiveAiReferenceLaps();
     this.ghostMesh.setVisible(false);
-    this.activeTvCamIdx = 0;
+    this.clearAiAudioSlots();
+    this.audio.resetAiVoices();
+    this.rebuildTvCameras();
     this.tvCamCutLock = 0;
     this.cameraInitialized = false;
     this.smoothedSlipBlend = 0;
@@ -2173,8 +2540,14 @@ export class RacingEngine {
   private setPhase(next: GamePhase): void {
     this.phase = next;
     document.body.dataset.state = next;
-    this.audio.setActive(next === 'playing');
+    const isPlaying = next === 'playing';
+    this.audio.setActive(isPlaying);
+    if (!isPlaying) {
+      this.clearAiAudioSlots();
+      this.audio.resetAiVoices();
+    }
     this.applyEnvironmentAndBackground();
+    this.syncCameraModeState();
     this.callbacks.onPhaseChange(next);
   }
 
@@ -2184,6 +2557,7 @@ export class RacingEngine {
     if (this.selectedTrackId === trackId) return;
     this.selectedTrackId = trackId;
     this.track = new RaceTrack(360, trackId);
+    this.syncSavedIdealLineForTrack(trackId, this.track);
 
     this.scene.remove(this.trackWorld.group);
     this.trackWorld.dispose();
@@ -2198,6 +2572,8 @@ export class RacingEngine {
     this.scene.add(this.racingLine.mesh);
 
     this.rebuildTvCameras();
+    this.clearAiAudioSlots();
+    this.audio.resetAiVoices();
     this.ghostRecording = loadGhostRecording(trackId);
     this.ghostRecorder.reset();
     this.ghostMesh.setVisible(false);
@@ -2379,23 +2755,44 @@ export class RacingEngine {
     return this.performanceMode;
   }
 
-  private rebuildTvCameras(): void {
-    const stations: TvCameraStation[] = [];
-    const count = 10;
-    for (let i = 0; i < count; i++) {
-      const t = i / count;
-      const s = this.track.sampleAt(t);
-      const side = i === 0 ? 1 : i % 2 === 0 ? -1 : 1;
-      const offset = RUNOFF_HALF_WIDTH + (i === 0 ? 2.5 : 4.2);
-      const height = i === 0 ? 5.6 : 2.6 + (i % 3) * 1.1;
-      stations.push({
-        t,
-        x: s.x + s.rx * side * offset,
-        y: s.y + height,
-        z: s.z + s.rz * side * offset,
-      });
+  private sampleCameraGroundY(x: number, z: number, refY: number, hintIndex?: number): number | null {
+    if (!Number.isFinite(x) || !Number.isFinite(z)) return null;
+    const safeRefY = Number.isFinite(refY) ? refY : 0;
+    const activeGlbWorld = this.getActiveGlbCircuitWorld();
+    if (activeGlbWorld && activeGlbWorld.isReady()) {
+      const hit = activeGlbWorld.collider.sampleGroundPure(x, z, safeRefY);
+      return hit && Number.isFinite(hit.groundY) ? hit.groundY : null;
     }
-    this.tvCameras = stations;
+    const proj = this.getActiveTrack().project(x, z, hintIndex);
+    return Number.isFinite(proj.groundY) ? proj.groundY : null;
+  }
+
+  private enforceCameraSafety(minClearance: number, fallbackTrackY: number, hintIndex?: number): void {
+    const safeFallbackY = sanitizeFiniteNumber(fallbackTrackY, 0);
+    // Sanitize look-at target first so camera never aims at NaN/Infinity
+    const p = this.getPlayer();
+    const fallbackX = sanitizeFiniteNumber(p?.x, 0);
+    const fallbackZ = sanitizeFiniteNumber(p?.z, 0);
+    this._camTarget.x = sanitizeFiniteNumber(this._camTarget.x, fallbackX);
+    this._camTarget.y = clampElevationAboveGround(this._camTarget.y, null, safeFallbackY, 0.25, 4.0);
+    this._camTarget.z = sanitizeFiniteNumber(this._camTarget.z, fallbackZ);
+
+    // Sanitize camera position and clamp Y safely above terrain / road raycast height
+    this._camPos.x = sanitizeFiniteNumber(this._camPos.x, this._camTarget.x);
+    this._camPos.z = sanitizeFiniteNumber(this._camPos.z, this._camTarget.z);
+    const groundY = this.sampleCameraGroundY(this._camPos.x, this._camPos.z, safeFallbackY, hintIndex);
+    this._camPos.y = clampElevationAboveGround(this._camPos.y, groundY, safeFallbackY, minClearance);
+  }
+
+  private rebuildTvCameras(): void {
+    const activeTrack = this.getActiveTrack();
+    const activeGlbWorld = this.getActiveGlbCircuitWorld();
+    const sampleGroundY =
+      activeGlbWorld && activeGlbWorld.isReady()
+        ? (x: number, z: number, refY: number) =>
+            activeGlbWorld.collider.sampleGroundPure(x, z, refY)?.groundY ?? null
+        : (x: number, z: number) => activeTrack.project(x, z).groundY;
+    this.tvCameras = buildTvCameraStations(activeTrack, sampleGroundY, 10);
     this.activeTvCamIdx = 0;
   }
 
@@ -2636,6 +3033,9 @@ export class RacingEngine {
     this.aiRefLapRecorder.reset();
     this.refreshActiveAiReferenceLaps();
     this.emitLineRecordState();
+    this.clearAiAudioSlots();
+    this.audio.resetAiVoices();
+    this.rebuildTvCameras();
     this.notifyTrackChange(this.getActiveTrack());
     if (this.phase === 'title') {
       // Defer heavy GLB circuit download/parse until user confirms track or starts race
@@ -2667,6 +3067,7 @@ export class RacingEngine {
     this.rebuildGrid();
     this.notifyTrackChange(this.getActiveTrack());
     this.applyEnvironmentAndBackground();
+    this.syncCameraModeState();
     this.callbacks.onPhaseChange('playing');
     this.snapGameplayCamera();
 
@@ -2809,8 +3210,11 @@ export class RacingEngine {
   }
 
   private syncCameraModeState(): void {
-    const isInterior = this.cameraMode === 'cockpit' || this.cameraMode === 'dash';
-    const isDash = this.cameraMode === 'dash';
+    const isInterior =
+      this.phase !== 'gameover' &&
+      this.phase !== 'title' &&
+      (this.cameraMode === 'cockpit' || this.cameraMode === 'dash');
+    const isDash = isInterior && this.cameraMode === 'dash';
     const targetNear = isInterior ? 0.05 : 0.18;
     if (Math.abs(this.camera.near - targetNear) > 0.001) {
       this.camera.near = targetNear;
@@ -3259,6 +3663,7 @@ export class RacingEngine {
   // --- Input Handling ---
 
   private handleKeyDown = (e: KeyboardEvent): void => {
+    if (this.inputBlocked) return;
     const code = e.code;
 
     // Prevent scrolling on arrow/space
@@ -3337,6 +3742,13 @@ export class RacingEngine {
     }
   };
 
+  private clearAiAudioSlots(): void {
+    for (let s = 0; s < this.aiAudioSlots.length; s++) {
+      this.aiAudioSlots[s].active = false;
+    }
+    this.audioFrameInput.aiVehicleCount = 0;
+  }
+
   private populateAiProximityAudio(player: VehicleState): void {
     const k = AI_AUDIO_VOICE_COUNT;
     const idxArr = this.aiAudioNearestIdx;
@@ -3346,12 +3758,25 @@ export class RacingEngine {
       distArr[s] = Infinity;
     }
 
-    for (let i = 1; i < this.vehicles.length; i++) {
+    // Listener position & right axis derived from the ACTIVE camera (accurate in Chase, Cockpit, Look-Back, Orbit, TV)
+    const camPos = this.camera.position;
+    const listenerX = Number.isFinite(camPos.x) ? camPos.x : player.x;
+    const listenerZ = Number.isFinite(camPos.z) ? camPos.z : player.z;
+    const m = this.camera.matrixWorld.elements;
+    const rawRightX = m[0];
+    const rawRightZ = m[2];
+    const rightLen = Math.hypot(rawRightX, rawRightZ);
+    const listenerRightX = rightLen > 1e-4 ? rawRightX / rightLen : -Math.cos(player.heading);
+    const listenerRightZ = rightLen > 1e-4 ? rawRightZ / rightLen : Math.sin(player.heading);
+
+    // Scan ALL vehicles and strictly skip the player car (player is appended last in rebuildGrid)
+    for (let i = 0; i < this.vehicles.length; i++) {
       const v = this.vehicles[i];
-      const dx = v.x - player.x;
-      const dz = v.z - player.z;
+      if (v.isPlayer || v === player) continue;
+      const dx = v.x - listenerX;
+      const dz = v.z - listenerZ;
       const d2 = dx * dx + dz * dz;
-      if (d2 >= distArr[k - 1]) continue;
+      if (!Number.isFinite(d2) || d2 >= distArr[k - 1]) continue;
       let pos = k - 1;
       while (pos > 0 && d2 < distArr[pos - 1]) {
         distArr[pos] = distArr[pos - 1];
@@ -3379,17 +3804,20 @@ export class RacingEngine {
       slot.rpm = v.rpm;
       slot.maxRpm = v.spec.maxRpm;
       slot.speedKmh = v.speedKmh;
+      slot.throttle = v.throttleApplied;
       slot.modelKey = v.spec.modelKey;
       slot.soundProfile = CAR_CONFIGS[v.spec.modelKey].soundProfile;
       count++;
     }
 
     const afi = this.audioFrameInput;
-    afi.listenerX = player.x;
-    afi.listenerZ = player.z;
-    afi.listenerVx = player.vx;
-    afi.listenerVz = player.vz;
+    afi.listenerX = listenerX;
+    afi.listenerZ = listenerZ;
+    afi.listenerVx = this.phase === 'gameover' ? 0 : player.vx;
+    afi.listenerVz = this.phase === 'gameover' ? 0 : player.vz;
     afi.listenerHeading = player.heading;
+    afi.listenerRightX = listenerRightX;
+    afi.listenerRightZ = listenerRightZ;
     afi.aiVehicles = this.aiAudioSlots;
     afi.aiVehicleCount = count;
   }
@@ -3538,12 +3966,17 @@ export class RacingEngine {
   private updateCamera(dt: number): void {
     const p = this.getPlayer();
     const clampedDt = Math.min(Math.max(dt, 0.0001), 0.05);
+    const activeTrack = this.getActiveTrack();
+    const safeTrackT = Number.isFinite(p.trackT) ? ((p.trackT % 1) + 1) % 1 : 0;
+    const trackFallback = activeTrack.sampleAt(safeTrackT);
     const pPose = this.renderPoses.get(p.id);
-    const carX = pPose ? pPose.renderPos.x : p.x;
-    const carY = pPose ? pPose.renderPos.y : p.y;
-    const carZ = pPose ? pPose.renderPos.z : p.z;
-    const carYaw = pPose ? pPose.renderYaw : p.heading;
-    const carRoadPitch = pPose ? pPose.renderRoadPitch : p.roadPitchRad;
+    const carX = sanitizeFiniteNumber(pPose ? pPose.renderPos.x : p.x, trackFallback.x);
+    const carZ = sanitizeFiniteNumber(pPose ? pPose.renderPos.z : p.z, trackFallback.z);
+    const rawCarY = pPose ? pPose.renderPos.y : p.y;
+    const carGroundY = this.sampleCameraGroundY(carX, carZ, trackFallback.y, p.trackHintIndex);
+    const carY = clampElevationAboveGround(rawCarY, carGroundY, trackFallback.y, 0);
+    const carYaw = sanitizeFiniteNumber(pPose ? pPose.renderYaw : p.heading, Math.atan2(trackFallback.tx, trackFallback.tz));
+    const carRoadPitch = sanitizeFiniteNumber(pPose ? pPose.renderRoadPitch : p.roadPitchRad, 0);
 
     if (this.phase === 'paused' && this.photoMode) {
       const targetX = carX + Math.cos(this.photoPitch) * Math.sin(this.photoYaw) * this.photoDist;
@@ -3554,6 +3987,7 @@ export class RacingEngine {
       this._desiredTarget.set(carX, carY + 0.72, carZ);
       this._camPos.lerp(this._desiredPos, orbitAlpha);
       this._camTarget.lerp(this._desiredTarget, orbitAlpha);
+      this.enforceCameraSafety(0.55, carY, p.trackHintIndex);
       this.camera.position.copy(this._camPos);
       this.camera.lookAt(this._camTarget);
       if (Math.abs(this.camera.fov - this.photoFov) > 0.05) {
@@ -3564,33 +3998,51 @@ export class RacingEngine {
       return;
     }
 
-    if (this.phase === 'gameover' && this.tvCameras.length > 0) {
-      this.tvCamCutLock = Math.max(0, this.tvCamCutLock - clampedDt);
-      const activeCam = this.tvCameras[this.activeTvCamIdx];
-      let deltaT = p.trackT - activeCam.t;
-      if (deltaT < -0.5) deltaT += 1;
-      if (deltaT > 0.5) deltaT -= 1;
-      const passedMeters = deltaT * this.track.totalLength;
-      if (this.tvCamCutLock <= 0 && (passedMeters > 42 || passedMeters < -140)) {
-        // Pick nearest TV station slightly ahead of the car
-        let bestIdx = (this.activeTvCamIdx + 1) % this.tvCameras.length;
-        let bestAhead = Infinity;
-        for (let i = 0; i < this.tvCameras.length; i++) {
-          let dtAhead = this.tvCameras[i].t - p.trackT;
-          if (dtAhead < 0) dtAhead += 1;
-          const m = dtAhead * this.track.totalLength;
-          if (m >= 18 && m < bestAhead) {
-            bestAhead = m;
-            bestIdx = i;
+    if (this.phase === 'gameover') {
+      this.camera.up.set(0, 1, 0);
+      if (this.tvCameras.length === 0) {
+        this.rebuildTvCameras();
+      }
+      const totalLen = Math.max(1, activeTrack.totalLength);
+      if (this.tvCameras.length > 0) {
+        this.activeTvCamIdx = Math.max(0, Math.min(this.activeTvCamIdx, this.tvCameras.length - 1));
+        this.tvCamCutLock = Math.max(0, this.tvCamCutLock - clampedDt);
+        const activeCam = this.tvCameras[this.activeTvCamIdx];
+        let deltaT = safeTrackT - activeCam.t;
+        if (deltaT < -0.5) deltaT += 1;
+        if (deltaT > 0.5) deltaT -= 1;
+        const passedMeters = deltaT * totalLen;
+        const horizDistSq =
+          (activeCam.x - carX) * (activeCam.x - carX) + (activeCam.z - carZ) * (activeCam.z - carZ);
+        if (
+          !Number.isFinite(horizDistSq) ||
+          horizDistSq > 320 * 320 ||
+          (this.tvCamCutLock <= 0 && (passedMeters > 42 || passedMeters < -140))
+        ) {
+          if (!Number.isFinite(horizDistSq) || horizDistSq > 320 * 320) {
+            this.rebuildTvCameras();
           }
+          this.activeTvCamIdx = selectInitialTvCameraIndex(this.tvCameras, safeTrackT, totalLen);
+          this.tvCamCutLock = 1.6;
         }
-        this.activeTvCamIdx = bestIdx;
-        this.tvCamCutLock = 1.6;
       }
 
       const camStation = this.tvCameras[this.activeTvCamIdx];
-      this._camPos.set(camStation.x, camStation.y, camStation.z);
+      if (camStation && Number.isFinite(camStation.x) && Number.isFinite(camStation.z)) {
+        const stationDistSq =
+          (camStation.x - carX) * (camStation.x - carX) + (camStation.z - carZ) * (camStation.z - carZ);
+        if (stationDistSq <= 350 * 350) {
+          this._camPos.set(camStation.x, camStation.y, camStation.z);
+        } else {
+          // Safe elevated fallback above the car if station is still far from the active circuit
+          this._camPos.set(carX - Math.sin(carYaw) * 11, carY + 4.8, carZ - Math.cos(carYaw) * 11);
+        }
+      } else {
+        this._camPos.set(carX - Math.sin(carYaw) * 11, carY + 4.8, carZ - Math.cos(carYaw) * 11);
+      }
+
       this._camTarget.set(carX, carY + 0.85, carZ);
+      this.enforceCameraSafety(2.0, Math.max(trackFallback.y, carY), p.trackHintIndex);
       const distToCar = this._camPos.distanceTo(this._camTarget);
       const targetTvFov = THREE.MathUtils.clamp(56 - distToCar * 0.42, 28, 52);
       if (Math.abs(this.camera.fov - targetTvFov) > 0.08) {
@@ -3634,6 +4086,7 @@ export class RacingEngine {
       const alpha = 1 - Math.exp(-10.0 * clampedDt);
       this._camPos.lerp(this._desiredPos, alpha);
       this._camTarget.lerp(this._desiredTarget, alpha);
+      this.enforceCameraSafety(0.35, carY, p.trackHintIndex);
       this.camera.position.copy(this._camPos);
       this.camera.lookAt(this._camTarget);
       return;
@@ -3958,6 +4411,8 @@ export class RacingEngine {
       this._camTarget.x += sx * 0.55;
       this._camTarget.y += sy * 0.45;
     }
+    const minGameplayClearance = this.cameraMode === 'chase' ? 0.65 : 0.35;
+    this.enforceCameraSafety(minGameplayClearance, carY, p.trackHintIndex);
     this.camera.position.copy(this._camPos);
     this.camera.lookAt(this._camTarget);
   }
@@ -4676,8 +5131,14 @@ export class RacingEngine {
 
     if (raceResult.raceJustFinished && this.session.finishSnapshot) {
       this.audio.playLapChime(true);
-      this.activeTvCamIdx = 0;
+      this.rebuildTvCameras();
+      this.activeTvCamIdx = selectInitialTvCameraIndex(
+        this.tvCameras,
+        player.trackT,
+        this.getActiveTrack().totalLength,
+      );
       this.tvCamCutLock = 1.6;
+      this.camera.up.set(0, 1, 0);
       this.setPhase('gameover');
       this.callbacks.onFinish(this.session.finishSnapshot);
     } else if (raceResult.lapCompletedByPlayer) {
@@ -4866,6 +5327,7 @@ export class RacingEngine {
     this.clearCarRigs();
     this.glbRigCache.forEach((rig) => rig.dispose());
     this.glbRigCache.clear();
+    this.topDownMapCache.clear();
     this.trackWorld.dispose();
     for (const key of GLB_CIRCUIT_ORDER) {
       this.glbCircuitWorlds[key]?.dispose();

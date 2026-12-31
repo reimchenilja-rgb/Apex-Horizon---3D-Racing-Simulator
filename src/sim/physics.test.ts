@@ -17,7 +17,25 @@ import {
   TRACK_PRESETS,
 } from './track';
 import { GLB_CIRCUIT_CONTROL_POINTS } from './glbCircuitLines';
-import { formatCustomLineJson, RECORD_SAMPLE_SPACING_M } from './customTrackLines';
+import { formatCustomLineJson, RECORD_SAMPLE_SPACING_M, snapControlPointsToRoadAsphalt } from './customTrackLines';
+import {
+  FREE_IDEAL_LINE_MAX_OFFSET_M,
+  clampFreeLateralOffset,
+  clampLateralOffset,
+  classifyPointZone,
+  evaluateClosedWorldSpline,
+  evaluateCustomIdealLineTrackOffsets,
+  evaluateCyclicIdealLineAtT,
+  evaluateCyclicIdealLineOffsets,
+  formatCustomIdealLineJson,
+  formatIdealLineForTrackTs,
+  getIdealLineMaxOffset,
+  normalizeControlPoints,
+  parseCustomIdealLineJson,
+  projectPointNearT,
+  projectWorldSplineToTrackOffsets,
+  seedControlPointsFromAutoLine,
+} from './idealLineEditor';
 import { DEFAULT_GAME_SETTINGS, GAME_SETTINGS_COUNT, loadGameSettings, SETTINGS_STORAGE_KEY } from './gameSettings';
 import { computeMouseFlickBlurVector, RADIAL_BLUR_CONFIG } from '../scene/radialBlurPass';
 import {
@@ -26,7 +44,16 @@ import {
   WHEEL_BLUR_FULL_KMH,
   WHEEL_BLUR_START_KMH,
 } from '../scene/wheelBlur';
-import { computeLayerPlaybackRate, computeRpmLayerWeights } from '../scene/audio';
+import {
+  AI_AUDIO_VOICE_COUNT,
+  AI_MAX_AUDIBLE_DIST_M,
+  computeAiDistanceAttenuation,
+  computeAiStereoPan,
+  computeAiWhooshGain,
+  computeDopplerPitchRatio,
+  computeLayerPlaybackRate,
+  computeRpmLayerWeights,
+} from '../scene/audio';
 import {
   createWallCollisionGrid,
   isCircuitComingSoon,
@@ -54,6 +81,7 @@ import {
   computeAiControls,
   getAiSlotTrait,
   getAiSpeedProfile,
+  invalidateAiSpeedProfile,
   sampleAiSpeedProfile,
   updateVehicleSlipstreams,
   type AiDriverProfile,
@@ -78,6 +106,12 @@ import {
 } from './aiReferenceLap';
 import { CAR_CONFIGS, PLAYER_PAINTS } from '../scene/carModels';
 import { LANGUAGES, TRANSLATIONS } from './i18n';
+import {
+  buildTvCameraStations,
+  clampElevationAboveGround,
+  sanitizeFiniteNumber,
+  selectInitialTvCameraIndex,
+} from '../scene/cameraSafety';
 
 const defaultAssists: DrivingAssists = {
   abs: true,
@@ -3661,5 +3695,889 @@ test('6- and 7-car AI packs race cleanly on Spa and Imola with distinct slot tra
       carsPassed >= 3,
       `${c.id} ${cars.length}-car pack expected back-row fast car to pass >= 3 slower rivals (passed ${carsPassed})`,
     );
+  }
+});
+
+test('Multi-lap 7-car AI packs (fast, heavy, low-downforce) stay clean on all 4 active GLB circuits with elevation slopes', () => {
+  const profilesByKey: Record<string, AiDriverProfile> = {
+    supra: { name: 'K. Takahashi', personality: 'smooth', paceFactor: 0.97, preferredLane: 0.1, aggression: 0.65, brakeBiasM: 2.5, imperfectionAmp: 0.012, seed: 4.3 },
+    lamborghini: { name: 'S. Rossi', personality: 'latebraker', paceFactor: 0.985, preferredLane: 1.9, aggression: 0.92, brakeBiasM: -4.5, imperfectionAmp: 0.028, seed: 2.7 },
+    mustang: { name: 'D. Olsen', personality: 'smooth', paceFactor: 0.985, preferredLane: 0.8, aggression: 0.74, brakeBiasM: 1.0, imperfectionAmp: 0.015, seed: 8.1 },
+    porsche992: { name: 'L. Vanthoor', personality: 'apex', paceFactor: 1.005, preferredLane: -1.2, aggression: 0.82, brakeBiasM: -3.0, imperfectionAmp: 0.013, seed: 6.4 },
+    ferrari: { name: 'M. Lindner', personality: 'apex', paceFactor: 0.995, preferredLane: -1.5, aggression: 0.80, brakeBiasM: -2.0, imperfectionAmp: 0.016, seed: 5.9 },
+    mustang24: { name: 'C. Mies', personality: 'latebraker', paceFactor: 0.992, preferredLane: 1.6, aggression: 0.86, brakeBiasM: -4.0, imperfectionAmp: 0.020, seed: 7.2 },
+    porsche: { name: 'A. Weber', personality: 'apex', paceFactor: 1.0, preferredLane: -1.7, aggression: 0.78, brakeBiasM: -2.5, imperfectionAmp: 0.014, seed: 1.1 },
+    bmw: { name: 'D. Vanthoor', personality: 'apex', paceFactor: 1.015, preferredLane: -0.9, aggression: 0.84, brakeBiasM: -5.0, imperfectionAmp: 0.012, seed: 9.3 },
+    corvette: { name: 'C. Eastwood', personality: 'latebraker', paceFactor: 0.996, preferredLane: 1.3, aggression: 0.85, brakeBiasM: -3.5, imperfectionAmp: 0.017, seed: 10.2 },
+    bmwm4: { name: 'S. van der Linde', personality: 'apex', paceFactor: 1.002, preferredLane: -1.4, aggression: 0.81, brakeBiasM: -2.5, imperfectionAmp: 0.014, seed: 11.4 },
+    rb22: { name: 'M. Verstappen', personality: 'apex', paceFactor: 1.02, preferredLane: 0.0, aggression: 0.90, brakeBiasM: -6.0, imperfectionAmp: 0.010, seed: 12.6 },
+  };
+
+  // Heavy (Mission X 1390kg, Ferrari 1360kg, Lamborghini 1340kg), low-downforce (Supra 0.38),
+  // latebraker (Corvette/Lamborghini), and fast aero cars (BMW LMDh, RB22 F1)
+  const mixedLineup = [
+    CAR_SPECS[3],  // porsche-mission-x (heavy AWD)
+    CAR_SPECS[0],  // ferrari-296-gt3 (heavy GT3)
+    CAR_SPECS[1],  // lamborghini-huracan (heavy latebraker)
+    CAR_SPECS[2],  // toyota-supra-gt300 (low downforce 0.38)
+    CAR_SPECS[8],  // corvette-c8r-gt3 (latebraker)
+    CAR_SPECS[7],  // bmw-m-hybrid-v8 (fast prototype)
+    CAR_SPECS[10], // redbull-rb22-f1 (fastest aero)
+  ];
+
+  const circuits: ReadonlyArray<{
+    id: 'silverstone' | 'hungaroring' | 'imola' | 'spa';
+    anchor: { x: number; z: number };
+    simSec: number;
+  }> = [
+    { id: 'silverstone', anchor: { x: -371.1, z: 219.0 }, simSec: 325 },
+    { id: 'hungaroring', anchor: { x: -222.0, z: 382.6 }, simSec: 260 },
+    { id: 'imola', anchor: { x: 203.7, z: -384.6 }, simSec: 245 },
+    { id: 'spa', anchor: { x: -91.82, z: -748.91 }, simSec: 340 },
+  ];
+
+  for (const c of circuits) {
+    const tr = createGlbCircuitTrack(c.id, GLB_CIRCUIT_CONTROL_POINTS[c.id], c.anchor);
+    const ds = tr.totalLength / tr.sampleCount;
+
+    // Ideal line must stay bounded and free of abrupt slope whips on all active tracks
+    for (let i = 0; i < tr.sampleCount; i++) {
+      const s = tr.samples[i];
+      const next = tr.samples[(i + 1) % tr.sampleCount];
+      assert.ok(
+        Math.abs(s.idealLaneOffset) <= 2.05,
+        `${c.id} idealLaneOffset ${s.idealLaneOffset.toFixed(2)}m exceeds [-2.05, 2.05]`,
+      );
+      const latSlope = Math.abs(next.idealLaneOffset - s.idealLaneOffset) / ds;
+      assert.ok(
+        latSlope <= 0.16,
+        `${c.id} ideal-line lateral slope ${latSlope.toFixed(3)} exceeds 0.16 at s=${s.distance.toFixed(0)}m`,
+      );
+    }
+
+    const openMock = {
+      sampleGround: (x: number, z: number) => {
+        const p = tr.project(x, z, 0);
+        const s = p.sample;
+        return {
+          surface: p.surface,
+          groundY: p.groundY,
+          slopeX: s.tx * s.ty,
+          slopeZ: s.tz * s.ty,
+        };
+      },
+      resolveCornerCollision: () => null,
+      getDistrictName: () => c.id.toUpperCase(),
+      enforceSplineBarrier: true,
+    };
+
+    const cars = mixedLineup.map((spec, i) => {
+      const slot = tr.getGridTransform(i);
+      const v = createVehicleState(`ai-${i}`, spec, slot.x, slot.y, slot.z, slot.headingRad, false);
+      v.trackT = slot.t;
+      return v;
+    });
+
+    const prevTs = cars.map((v) => v.trackT);
+    const progress = cars.map(() => 0);
+    let maxAbsLat = 0;
+    let worstS = 0;
+    let barrierHits = 0;
+    let hardResets = 0;
+    const totalSteps = c.simSec * 60;
+
+    for (let step = 0; step < totalSteps; step++) {
+      updateVehicleSlipstreams(cars, 1 / 60);
+      for (let i = 0; i < cars.length; i++) {
+        const v = cars[i];
+        const prevTimer = v.aiHardResetTimer;
+        const ctrl = computeAiControls(v, profilesByKey[v.spec.modelKey], tr, cars, {
+          dt: 1 / 60,
+          difficulty: 'pro',
+          openWorld: openMock,
+        });
+        if (prevTimer >= 2.45 && v.aiHardResetTimer === 0) hardResets++;
+        stepVehiclePhysics(v, ctrl, tr, defaultAssists, 1 / 60, openMock);
+      }
+      for (let i = 0; i < cars.length; i++) {
+        for (let j = i + 1; j < cars.length; j++) {
+          resolveCarToCarCollision(cars[i], cars[j]);
+        }
+      }
+      for (let i = 0; i < cars.length; i++) {
+        const v = cars[i];
+        let d = v.trackT - prevTs[i];
+        if (d < -0.5) d += 1;
+        if (d > 0.5) d -= 1;
+        progress[i] += d;
+        prevTs[i] = v.trackT;
+        const al = Math.abs(v.lateralOffset);
+        if (al > maxAbsLat) {
+          maxAbsLat = al;
+          worstS = v.trackT * tr.totalLength;
+        }
+        if (al >= tr.trackHalfWidth + 1.75) barrierHits++;
+      }
+    }
+
+    const minLapsCompleted = Math.min(...progress);
+    assert.ok(
+      minLapsCompleted >= 2.0,
+      `${c.id} expected all 7 cars to complete >= 2 laps (min=${minLapsCompleted.toFixed(2)})`,
+    );
+    assert.equal(hardResets, 0, `${c.id} multi-lap 7-car pack expected 0 hard resets`);
+    assert.equal(barrierHits, 0, `${c.id} multi-lap 7-car pack expected 0 barrier hits`);
+    assert.ok(
+      maxAbsLat <= tr.trackHalfWidth + 0.5,
+      `${c.id} multi-lap 7-car pack exceeded track limits: maxAbsLat=${maxAbsLat.toFixed(2)}m at s=${worstS.toFixed(0)}m`,
+    );
+  }
+});
+
+test('Solo Pro AI avoids severe mid-corner wrong-way steering flips on all 4 GLB circuits', () => {
+  const circuits: ReadonlyArray<{
+    id: 'silverstone' | 'hungaroring' | 'imola' | 'spa';
+    anchor: { x: number; z: number };
+    specIdx: number;
+    profile: AiDriverProfile;
+  }> = [
+    {
+      id: 'silverstone',
+      anchor: { x: -371.1, z: 219.0 },
+      specIdx: 1, // lamborghini latebraker
+      profile: { name: 'S. Rossi', personality: 'latebraker', paceFactor: 0.985, preferredLane: 1.9, aggression: 0.92, brakeBiasM: -4.5, imperfectionAmp: 0.028, seed: 2.7 },
+    },
+    {
+      id: 'hungaroring',
+      anchor: { x: -222.0, z: 382.6 },
+      specIdx: 0, // ferrari apex
+      profile: { name: 'M. Lindner', personality: 'apex', paceFactor: 0.995, preferredLane: -1.5, aggression: 0.80, brakeBiasM: -2.0, imperfectionAmp: 0.016, seed: 5.9 },
+    },
+    {
+      id: 'imola',
+      anchor: { x: 203.7, z: -384.6 },
+      specIdx: 1, // lamborghini latebraker
+      profile: { name: 'S. Rossi', personality: 'latebraker', paceFactor: 0.985, preferredLane: 1.9, aggression: 0.92, brakeBiasM: -4.5, imperfectionAmp: 0.028, seed: 2.7 },
+    },
+    {
+      id: 'spa',
+      anchor: { x: -91.82, z: -748.91 },
+      specIdx: 0, // ferrari apex
+      profile: { name: 'M. Lindner', personality: 'apex', paceFactor: 0.995, preferredLane: -1.5, aggression: 0.80, brakeBiasM: -2.0, imperfectionAmp: 0.016, seed: 5.9 },
+    },
+  ];
+
+  for (const c of circuits) {
+    const tr = createGlbCircuitTrack(c.id, GLB_CIRCUIT_CONTROL_POINTS[c.id], c.anchor);
+    const openMock = {
+      sampleGround: (x: number, z: number) => {
+        const p = tr.project(x, z, 0);
+        const s = p.sample;
+        return { surface: p.surface, groundY: p.groundY, slopeX: s.tx * s.ty, slopeZ: s.tz * s.ty };
+      },
+      resolveCornerCollision: () => null,
+      getDistrictName: () => c.id.toUpperCase(),
+      enforceSplineBarrier: true,
+    };
+
+    const g = tr.getGridTransform(0);
+    const car = createVehicleState(`steer-${c.id}`, CAR_SPECS[c.specIdx], g.x, g.y, g.z, g.headingRad, false);
+    car.trackT = g.t;
+
+    let prevT = car.trackT;
+    let prog = 0;
+    let maxAbsLat = 0;
+    let flipActive = false;
+    let flipStartStep = 0;
+    let flipPeakSteer = 0;
+    let flipPeakS = 0;
+    const flips: string[] = [];
+
+    for (let step = 0; step < 320 * 60; step++) {
+      const ctrl = computeAiControls(car, c.profile, tr, [car], {
+        dt: 1 / 60,
+        difficulty: 'pro',
+        openWorld: openMock,
+      });
+      stepVehiclePhysics(car, ctrl, tr, defaultAssists, 1 / 60, openMock);
+
+      let d = car.trackT - prevT;
+      if (d < -0.5) d += 1;
+      if (d > 0.5) d -= 1;
+      prog += d;
+      prevT = car.trackT;
+
+      if (step > 120) {
+        maxAbsLat = Math.max(maxAbsLat, Math.abs(car.lateralOffset));
+        const curr = tr.sampleAt(car.trackT);
+        const next15 = tr.sampleAt((car.trackT + 15 / tr.totalLength) % 1);
+        const severeFlip =
+          Math.abs(curr.curvature) >= 0.010 &&
+          next15.curvature * curr.curvature > 0.00004 &&
+          ctrl.steer * curr.curvature < 0 &&
+          Math.abs(ctrl.steer) >= 0.35;
+
+        if (severeFlip) {
+          if (!flipActive) {
+            flipActive = true;
+            flipStartStep = step;
+            flipPeakSteer = Math.abs(ctrl.steer);
+            flipPeakS = car.trackT * tr.totalLength;
+          } else if (Math.abs(ctrl.steer) > flipPeakSteer) {
+            flipPeakSteer = Math.abs(ctrl.steer);
+            flipPeakS = car.trackT * tr.totalLength;
+          }
+        } else if (flipActive) {
+          const durMs = ((step - flipStartStep) / 60) * 1000;
+          if (durMs >= 80) {
+            flips.push(`s=${flipPeakS.toFixed(0)}m(|str|=${flipPeakSteer.toFixed(2)},${durMs.toFixed(0)}ms)`);
+          }
+          flipActive = false;
+        }
+      }
+
+      if (prog >= 2.0) break;
+    }
+
+    assert.ok(prog >= 2.0, `${c.id} expected solo AI to complete 2 laps (got ${prog.toFixed(2)})`);
+    assert.ok(
+      maxAbsLat < tr.trackHalfWidth * 0.60,
+      `${c.id} solo AI exceeded corridor: maxAbsLat=${maxAbsLat.toFixed(2)}m`,
+    );
+    assert.equal(flips.length, 0, `${c.id} had severe mid-corner wrong-way steering flips: ${flips.join(', ')}`);
+  }
+});
+
+test('cameraSafety: clampElevationAboveGround handles NaN, undefined, low Y, and elevated terrain', () => {
+  assert.equal(sanitizeFiniteNumber(Number.NaN, 12.5), 12.5);
+  assert.equal(sanitizeFiniteNumber(undefined, 7), 7);
+  assert.equal(sanitizeFiniteNumber(Number.NEGATIVE_INFINITY, 3), 3);
+
+  // NaN / undefined camera Y falls back safely above track
+  assert.ok(clampElevationAboveGround(Number.NaN, 10, 10, 2.0) >= 12.0);
+  assert.ok(clampElevationAboveGround(undefined, undefined, 15, 2.0) >= 17.0);
+
+  // Camera below sloped terrain gets clamped above terrain
+  assert.equal(clampElevationAboveGround(11.0, 18.5, 10.0, 2.0), 20.5);
+
+  // Absurdly low ground raycast (e.g. hole in mesh) falls back to track elevation
+  assert.equal(clampElevationAboveGround(-500, -1000, 14.0, 2.0), 16.0);
+
+  // Camera already safely above terrain stays unchanged
+  assert.equal(clampElevationAboveGround(25.0, 12.0, 10.0, 2.0), 25.0);
+});
+
+test('cameraSafety: buildTvCameraStations stays above GLB circuit track & elevated off-track terrain', () => {
+  const imolaTrack = createGlbCircuitTrack('imola', GLB_CIRCUIT_CONTROL_POINTS.imola, {
+    x: GLB_CIRCUIT_CONTROL_POINTS.imola[0].x,
+    z: GLB_CIRCUIT_CONTROL_POINTS.imola[0].z,
+  });
+
+  // Simulate steep off-track embankment (+6m above track) and occasional NaN/null ground hits
+  let callIdx = 0;
+  const stations = buildTvCameraStations(
+    imolaTrack,
+    (_x, _z, refY) => {
+      callIdx++;
+      if (callIdx % 3 === 0) return Number.NaN;
+      if (callIdx % 4 === 0) return null;
+      return refY + 6.0;
+    },
+    10,
+  );
+
+  assert.equal(stations.length, 10);
+  for (let i = 0; i < stations.length; i++) {
+    const st = stations[i];
+    const sample = imolaTrack.sampleAt(st.t);
+    assert.ok(Number.isFinite(st.x) && Number.isFinite(st.y) && Number.isFinite(st.z));
+    assert.ok(
+      st.y >= sample.y + 2.4,
+      `TV station ${i} must stay above track surface (${st.y.toFixed(2)} < ${(sample.y + 2.4).toFixed(2)})`,
+    );
+  }
+
+  // Selecting initial TV camera picks station ahead of current car trackT
+  const chosenIdx = selectInitialTvCameraIndex(stations, 0.32, imolaTrack.totalLength);
+  assert.equal(chosenIdx, 4);
+});
+
+test('vehiclePhysics: Auto-Y clamps cleanly and recovers from NaN or under-terrain ground hits', () => {
+  const track = new RaceTrack(360, TRACK_PRESETS[0].id);
+  const slot = track.getGridTransform(0);
+  const spec = CAR_SPECS[0];
+  const car = createVehicleState('player', spec, slot.x, slot.y, slot.z, slot.headingRad, true);
+
+  // Inject NaN Y/vy and an openWorld collider returning NaN / under-track values
+  car.y = Number.NaN;
+  car.vy = Number.NaN;
+  car.wheelGroundY = [Number.NaN, Number.NaN, Number.NaN, Number.NaN];
+
+  const brokenCollider = {
+    sampleGround: () => ({ surface: 'asphalt' as const, groundY: Number.NaN, slopeX: Number.NaN, slopeZ: Number.NaN }),
+    sampleGroundPure: () => ({ surface: 'asphalt' as const, groundY: -999, slopeX: 0, slopeZ: 0 }),
+    resolveCornerCollision: () => null,
+    getDistrictName: () => 'Test',
+  };
+
+  stepVehiclePhysics(
+    car,
+    { throttle: 0.2, brake: 0, steer: 0, handbrake: false, shiftUp: false, shiftDown: false },
+    track,
+    defaultAssists,
+    1 / 60,
+    brokenCollider,
+  );
+
+  assert.ok(Number.isFinite(car.y), 'car.y must recover to finite number');
+  assert.ok(Number.isFinite(car.vy), 'car.vy must recover to finite number');
+  assert.ok(car.y >= slot.y - 1.0, `car.y must stay on/above track fallback (got ${car.y}, slot.y=${slot.y})`);
+
+  // Also test procedural mode recovery when car drops far below track
+  car.y = -250;
+  car.vy = -50;
+  stepVehiclePhysics(
+    car,
+    { throttle: 0.2, brake: 0, steer: 0, handbrake: false, shiftUp: false, shiftDown: false },
+    track,
+    defaultAssists,
+    1 / 60,
+  );
+  assert.ok(Number.isFinite(car.y) && car.y >= slot.y - 1.0, `procedural car.y must clamp above track (got ${car.y})`);
+});
+
+test('audio: AI proximity voice pool attenuation, camera-relative pan, Doppler, and pass-by whoosh', () => {
+  assert.ok(AI_AUDIO_VOICE_COUNT >= 3 && AI_AUDIO_VOICE_COUNT <= 6, 'AI voice pool should stay bounded to 3-6 voices');
+
+  // Distance roll-off: monotonic decrease and strictly 0 at/beyond max distance or invalid inputs
+  const nearAtt = computeAiDistanceAttenuation(5);
+  const midAtt = computeAiDistanceAttenuation(25);
+  const farAtt = computeAiDistanceAttenuation(70);
+  assert.ok(nearAtt > midAtt && midAtt > farAtt && farAtt > 0);
+  assert.equal(computeAiDistanceAttenuation(AI_MAX_AUDIBLE_DIST_M), 0);
+  assert.equal(computeAiDistanceAttenuation(AI_MAX_AUDIBLE_DIST_M + 40), 0);
+  assert.equal(computeAiDistanceAttenuation(Number.NaN), 0);
+
+  // Camera-relative stereo panning: car on right (+X when right=(1,0)) pans positive, left pans negative
+  const panRight = computeAiStereoPan(10, 0, 1, 0, 10);
+  const panLeft = computeAiStereoPan(-10, 0, 1, 0, 10);
+  const panCenter = computeAiStereoPan(0, 15, 1, 0, 15);
+  assert.ok(panRight > 0.6 && panRight <= 0.82);
+  assert.ok(panLeft < -0.6 && panLeft >= -0.82);
+  assert.equal(panCenter, 0);
+
+  // Doppler shift: approaching rival pitches up (>1), receding pitches down (<1)
+  const approaching = computeDopplerPitchRatio(0, 20, 0, -45);
+  const receding = computeDopplerPitchRatio(0, 20, 0, 45);
+  assert.ok(approaching > 1.05, `Approaching Doppler expected >1.05, got ${approaching}`);
+  assert.ok(receding < 0.95, `Receding Doppler expected <0.95, got ${receding}`);
+
+  // Pass-by whoosh: 0 when far or slow, audible on close high-speed overtake
+  assert.equal(computeAiWhooshGain(35, 40), 0);
+  assert.equal(computeAiWhooshGain(6, 2), 0);
+  assert.ok(computeAiWhooshGain(6, 32) > 0.08);
+});
+
+test('2D Ideal Line Editor: cyclic spline interpolation, clamping, edge cases, JSON & track.ts export', () => {
+  const hw = 8.2;
+  const maxOff = getIdealLineMaxOffset(hw);
+  assert.ok(maxOff > 5.5 && maxOff < hw, `expected safe max lateral offset, got ${maxOff}`);
+  assert.equal(clampLateralOffset(50, hw), maxOff);
+  assert.equal(clampLateralOffset(-50, hw), -maxOff);
+  assert.equal(clampLateralOffset(Number.NaN, hw), 0);
+
+  // Edge cases: 0, 1, 2 points and unsorted/duplicate inputs
+  assert.equal(evaluateCyclicIdealLineAtT([], 0.3, maxOff), 0);
+  assert.equal(evaluateCyclicIdealLineAtT([{ t: 0.25, lateralOffset: 3.1 }], 0.8, maxOff), 3.1);
+  assert.equal(evaluateCyclicIdealLineAtT([{ t: 0.25, lateralOffset: 99 }], 0.8, maxOff), maxOff);
+
+  const twoPtOffsets = evaluateCyclicIdealLineOffsets(
+    [
+      { t: 0.75, lateralOffset: -3.0 },
+      { t: 0.25, lateralOffset: 3.0 },
+      { t: 0.2504, lateralOffset: 3.5 }, // duplicate within 0.001 should replace previous
+    ],
+    100,
+    hw,
+  );
+  assert.ok(Math.abs(twoPtOffsets[25] - 3.5) < 0.08, `knot replacement at t=0.25 failed: ${twoPtOffsets[25]}`);
+  assert.ok(Math.abs(twoPtOffsets[75] - -3.0) < 0.08, `knot at t=0.75 failed: ${twoPtOffsets[75]}`);
+
+  // Cyclic continuity across start/finish (t = 0.99 -> 0.01) & free unclamped placement
+  const rawPts = [
+    { t: 0.92, lateralOffset: 12.5 }, // preserved beyond narrow corridor (curb/runoff)
+    { t: 0.08, lateralOffset: 4.5 },
+    { t: 0.35, lateralOffset: -14.0 }, // preserved beyond narrow corridor
+    { t: 0.65, lateralOffset: 2.0 },
+  ];
+  const freeNorm = normalizeControlPoints(rawPts, hw);
+  assert.equal(freeNorm.length, 4);
+  assert.equal(freeNorm[0].lateralOffset, 4.5);
+  assert.equal(freeNorm[1].lateralOffset, -14.0);
+  assert.equal(freeNorm[3].lateralOffset, 12.5);
+  assert.equal(clampFreeLateralOffset(500), FREE_IDEAL_LINE_MAX_OFFSET_M);
+  assert.equal(clampFreeLateralOffset(-500), -FREE_IDEAL_LINE_MAX_OFFSET_M);
+
+  // Explicit corridor clamping still available when requested
+  const norm = normalizeControlPoints(rawPts, hw, { clampToCorridor: true });
+  assert.equal(norm.length, 4);
+  for (const p of norm) {
+    assert.ok(Math.abs(p.lateralOffset) <= maxOff + 1e-9);
+  }
+  const offsets = evaluateCyclicIdealLineOffsets(rawPts, 360, hw);
+  for (let i = 0; i < offsets.length; i++) {
+    assert.ok(Number.isFinite(offsets[i]) && Math.abs(offsets[i]) <= FREE_IDEAL_LINE_MAX_OFFSET_M + 1e-6);
+  }
+  const wrapJump = Math.abs(offsets[0] - offsets[offsets.length - 1]);
+  assert.ok(wrapJump < 0.35, `Expected smooth cyclic wrap across S/F, got jump ${wrapJump.toFixed(3)}m`);
+
+  // Zone classification (asphalt / curb / offtrack)
+  assert.equal(classifyPointZone(3.0, 5.2, 6.8), 'asphalt');
+  assert.equal(classifyPointZone(7.5, 5.2, 6.8), 'curb');
+  assert.equal(classifyPointZone(-8.5, 5.2, 6.8), 'offtrack');
+
+  // JSON round-trip preserves free-placed offsets & track.ts export formatting
+  const track = new RaceTrack(360, 'alpine-gp');
+  const json = formatCustomIdealLineJson(track, 'alpine-gp', rawPts);
+  const parsed = parseCustomIdealLineJson(json);
+  assert.ok(parsed !== null);
+  assert.equal(parsed.trackId, 'alpine-gp');
+  assert.equal(parsed.controlPoints.length, 4);
+  assert.ok(Math.abs(parsed.controlPoints[0].lateralOffset - freeNorm[0].lateralOffset) < 0.02);
+  assert.ok(Math.abs(parsed.controlPoints[1].lateralOffset - freeNorm[1].lateralOffset) < 0.02);
+
+  const rawJsonObj = JSON.parse(json) as { idealLaneOffsets: number[] };
+  assert.equal(rawJsonObj.idealLaneOffsets.length, track.sampleCount);
+
+  const tsSnippet = formatIdealLineForTrackTs('alpine-gp', rawPts, hw);
+  assert.ok(tsSnippet.includes("BUILTIN_CUSTOM_IDEAL_LINES['alpine-gp']"));
+  assert.ok(tsSnippet.includes('lateralOffset:'));
+
+  // Local window projection stays near requested t and keeps free unclamped lateral offset
+  const sampleAt10 = track.sampleAt(0.1);
+  const dragProj = projectPointNearT(
+    track,
+    sampleAt10.x + sampleAt10.rx * 14.0,
+    sampleAt10.z + sampleAt10.rz * 14.0,
+    0.1,
+    45,
+    true,
+  );
+  assert.ok(Math.abs(dragProj.t - 0.1) < 1e-6);
+  assert.ok(Math.abs(dragProj.lateralOffset - 14.0) < 0.05);
+
+  const seeded = seedControlPointsFromAutoLine(track, 24);
+  assert.equal(seeded.length, 24);
+});
+
+test('RaceTrack.applyCustomIdealLine applies offsets, updates metrics, and resets cleanly', () => {
+  const track = new RaceTrack(360, 'alpine-gp');
+  const origOffsets = Float32Array.from(track.samples, (s) => s.idealLaneOffset);
+  const origSpeeds = Float32Array.from(track.samples, (s) => s.recommendedSpeedMs);
+  assert.equal(track.hasCustomIdealLine, false);
+
+  const customPts = [
+    { t: 0.0, lateralOffset: -3.2 },
+    { t: 0.25, lateralOffset: 3.4 },
+    { t: 0.5, lateralOffset: -3.2 },
+    { t: 0.75, lateralOffset: 3.4 },
+  ];
+  track.applyCustomIdealLine(customPts);
+  assert.equal(track.hasCustomIdealLine, true);
+  assert.equal(track.customIdealLineControlPoints.length, 4);
+  assert.ok(Math.abs(track.samples[0].idealLaneOffset - -3.2) < 0.08);
+  assert.ok(Math.abs(track.samples[90].idealLaneOffset - 3.4) < 0.08);
+
+  let speedDiffSum = 0;
+  for (let i = 0; i < track.sampleCount; i++) {
+    speedDiffSum += Math.abs(track.samples[i].recommendedSpeedMs - origSpeeds[i]);
+  }
+  assert.ok(speedDiffSum > 1, 'Expected recommendedSpeedMs to recompute for custom line');
+
+  // Reset back to auto-computed default racing line
+  track.applyCustomIdealLine(null);
+  assert.equal(track.hasCustomIdealLine, false);
+  assert.equal(track.customIdealLineControlPoints.length, 0);
+  for (let i = 0; i < track.sampleCount; i++) {
+    assert.ok(
+      Math.abs(track.samples[i].idealLaneOffset - origOffsets[i]) < 1e-6,
+      `Sample ${i} did not restore default idealLaneOffset`,
+    );
+  }
+});
+
+test('Racing AI prefers custom ideal line (even over referenceLap) while keeping overtaking active', () => {
+  const track = new RaceTrack(360, 'alpine-gp');
+  const spec = CAR_SPECS[0];
+  const profile: AiDriverProfile = {
+    name: 'Test AI',
+    preferredLane: 0.0,
+    paceFactor: 1.0,
+    personality: 'smooth',
+    aggression: 0.85,
+    brakeBiasM: 0,
+    imperfectionAmp: 0,
+    seed: 1,
+  };
+  const assists: DrivingAssists = { abs: true, tcs: true, esc: true, transmission: 'auto' };
+
+  // Apply a constant -3.2m (left) custom ideal line around the main straight
+  track.applyCustomIdealLine([
+    { t: 0.0, lateralOffset: -3.2 },
+    { t: 0.25, lateralOffset: -3.2 },
+    { t: 0.5, lateralOffset: -3.2 },
+    { t: 0.75, lateralOffset: -3.2 },
+  ]);
+  invalidateAiSpeedProfile(track);
+
+  // Build a conflicting referenceLap biased +3.5m right
+  const refN = DEFAULT_AI_REF_LAP_SAMPLES;
+  const refLat = new Float32Array(refN).fill(3.5);
+  const refSpeed = new Float32Array(refN).fill(50);
+  const refBrake = new Float32Array(refN).fill(0);
+  const refThrottle = new Float32Array(refN).fill(1);
+  const conflictingRef = {
+    version: 1 as const,
+    trackId: 'alpine-gp',
+    carSpecId: spec.id,
+    lapTimeSec: 40,
+    recordedAtIso: new Date().toISOString(),
+    sampleCount: refN,
+    lateralOffset: refLat,
+    speedMs: refSpeed,
+    brake: refBrake,
+    throttle: refThrottle,
+  };
+
+  // Start AI on centerline heading down the main straight at ~100 km/h
+  const s0 = track.sampleAt(0.0);
+  const ai = createVehicleState('ai-custom-test', spec, s0.x, s0.y, s0.z, Math.atan2(s0.tx, s0.tz), false);
+  ai.vx = s0.tx * 28;
+  ai.vz = s0.tz * 28;
+  ai.speedMs = 28;
+  ai.speedKmh = 28 * 3.6;
+  ai.trackT = 0.0;
+  ai.lateralOffset = 0.0;
+  ai.aiLaneOffset = 0.0;
+
+  for (let step = 0; step < 240; step++) {
+    const ctrl = computeAiControls(ai, profile, track, [ai], {
+      dt: 1 / 60,
+      difficulty: 'pro',
+      referenceLap: conflictingRef,
+    });
+    stepVehiclePhysics(ai, { ...ctrl, shiftUp: false, shiftDown: false }, track, assists, 1 / 60);
+  }
+  assert.ok(
+    ai.lateralOffset < -1.8 && Math.abs(ai.lateralOffset - -3.2) < 1.8,
+    `Expected AI to converge toward -3.2m custom ideal line despite conflicting refLap, got ${ai.lateralOffset.toFixed(2)}m`,
+  );
+
+  // Now place a slower blocker directly on the custom ideal line ahead — AI must overtake safely
+  const sLead = track.sampleAt(0.025);
+  const blocker = createVehicleState(
+    'blocker',
+    spec,
+    sLead.x + sLead.rx * -3.2,
+    sLead.y,
+    sLead.z + sLead.rz * -3.2,
+    Math.atan2(sLead.tx, sLead.tz),
+    false,
+  );
+  blocker.vx = sLead.tx * 16;
+  blocker.vz = sLead.tz * 16;
+  blocker.speedMs = 16;
+  blocker.speedKmh = 16 * 3.6;
+  blocker.trackT = 0.025;
+  blocker.lateralOffset = -3.2;
+
+  const sChase = track.sampleAt(0.0);
+  const chaser = createVehicleState(
+    'chaser',
+    spec,
+    sChase.x + sChase.rx * -3.2,
+    sChase.y,
+    sChase.z + sChase.rz * -3.2,
+    Math.atan2(sChase.tx, sChase.tz),
+    false,
+  );
+  chaser.vx = sChase.tx * 34;
+  chaser.vz = sChase.tz * 34;
+  chaser.speedMs = 34;
+  chaser.speedKmh = 34 * 3.6;
+  chaser.trackT = 0.0;
+  chaser.lateralOffset = -3.2;
+  chaser.aiLaneOffset = -3.2;
+
+  let maxLatAwayFromBlocker = 0;
+  let collided = false;
+  for (let step = 0; step < 180; step++) {
+    const chaserCtrl = computeAiControls(chaser, profile, track, [chaser, blocker], {
+      dt: 1 / 60,
+      difficulty: 'pro',
+    });
+    const blockerCtrl = { throttle: 0.25, brake: 0, steer: 0, handbrake: false, shiftUp: false, shiftDown: false };
+    stepVehiclePhysics(chaser, { ...chaserCtrl, shiftUp: false, shiftDown: false }, track, assists, 1 / 60);
+    stepVehiclePhysics(blocker, blockerCtrl, track, assists, 1 / 60);
+    const impact = resolveCarToCarCollision(chaser, blocker);
+    if (impact > 0.05) collided = true;
+    maxLatAwayFromBlocker = Math.max(maxLatAwayFromBlocker, chaser.lateralOffset - blocker.lateralOffset);
+    assert.ok(
+      Math.abs(chaser.lateralOffset) <= track.trackHalfWidth + 0.5,
+      `Overtaking AI left track limits: ${chaser.lateralOffset.toFixed(2)}m`,
+    );
+  }
+  assert.equal(collided, false, 'AI overtaking on custom ideal line must avoid colliding with blocker');
+  assert.ok(
+    maxLatAwayFromBlocker > 1.8,
+    `Expected AI to steer around blocker on custom line, max lateral offset delta was ${maxLatAwayFromBlocker.toFixed(2)}m`,
+  );
+});
+
+test('GLB tracks have smooth normals, zero inner-edge folds on all 5 circuits, and calmer curvature', () => {
+  const circuits: ReadonlyArray<{
+    id: 'hungaroring' | 'spa' | 'silverstone' | 'imola' | 'zandvoort';
+    maxNormalStepDeg: number;
+    allowBacktracks: boolean;
+  }> = [
+    { id: 'hungaroring', maxNormalStepDeg: 14, allowBacktracks: false },
+    { id: 'spa', maxNormalStepDeg: 20, allowBacktracks: false },
+    { id: 'silverstone', maxNormalStepDeg: 18, allowBacktracks: false },
+    { id: 'imola', maxNormalStepDeg: 12, allowBacktracks: false },
+    { id: 'zandvoort', maxNormalStepDeg: 18, allowBacktracks: false },
+  ];
+
+  for (const c of circuits) {
+    const pts = GLB_CIRCUIT_CONTROL_POINTS[c.id];
+    const tr = createGlbCircuitTrack(c.id, pts, { x: pts[0].x, z: pts[0].z });
+    let maxNormalStep = 0;
+    let backtracks = 0;
+    const hw = tr.trackHalfWidth;
+
+    for (let i = 0; i < tr.sampleCount; i++) {
+      const s0 = tr.samples[i];
+      const s1 = tr.samples[(i + 1) % tr.sampleCount];
+      assert.ok(Number.isFinite(s0.leftEdgeWidth) && Number.isFinite(s0.rightEdgeWidth));
+      assert.equal(s0.leftEdgeWidth, hw);
+      assert.equal(s0.rightEdgeWidth, hw);
+
+      const nDot = Math.max(-1, Math.min(1, s0.rx * s1.rx + s0.rz * s1.rz));
+      maxNormalStep = Math.max(maxNormalStep, (Math.acos(nDot) * 180) / Math.PI);
+
+      for (const side of [-1, 1]) {
+        const p0x = s0.x + s0.rx * side * hw;
+        const p0z = s0.z + s0.rz * side * hw;
+        const p1x = s1.x + s1.rx * side * hw;
+        const p1z = s1.z + s1.rz * side * hw;
+        if ((p1x - p0x) * s0.tx + (p1z - p0z) * s0.tz < 0) backtracks++;
+      }
+    }
+
+    assert.ok(
+      maxNormalStep < c.maxNormalStepDeg,
+      `${c.id} maxNormalStepDeg=${maxNormalStep.toFixed(1)}° >= ${c.maxNormalStepDeg}°`,
+    );
+    if (!c.allowBacktracks) {
+      assert.equal(backtracks, 0, `${c.id} had ${backtracks} inner-edge backtracking fold(s)`);
+    }
+  }
+});
+
+test('RaceTrack.measureAsphaltEdges captures asymmetric road widths, filters dropouts, caps aprons, and clamps custom lines', () => {
+  const tr = new RaceTrack(360, 'alpine-gp');
+  assert.equal(tr.hasMeasuredAsphaltEdges, false);
+
+  // Synthetic variable-width road: 5.2m left, 6.8m right; dropout crack at sample 40; huge 30m apron at sample 100
+  const isMainRoad = (x: number, z: number, hintY?: number) => {
+    const p = tr.project(x, z);
+    if (typeof hintY === 'number' && Math.abs(p.sample.y - hintY) > 1.8) return false;
+    const idx = p.sampleIndex;
+    if (idx === 40 && Math.abs(p.lateralOffset) > 1.5) return false; // 1-sample crack dropout
+    if (idx === 100 && p.lateralOffset >= 0 && p.lateralOffset <= 30) return true; // wide pit apron
+    return p.lateralOffset >= -5.2 && p.lateralOffset <= 6.8;
+  };
+  const sampleGroundPure = (x: number, z: number) => {
+    const p = tr.project(x, z);
+    return { surface: isMainRoad(x, z, p.sample.y) ? ('asphalt' as const) : ('grass' as const), groundY: p.sample.y };
+  };
+
+  tr.measureAsphaltEdges(sampleGroundPure, isMainRoad);
+  assert.equal(tr.hasMeasuredAsphaltEdges, true);
+
+  // Check nominal asymmetric widths & dropout rejection
+  assert.ok(Math.abs(tr.samples[20].leftEdgeWidth - 5.2) < 0.35, `left edge=${tr.samples[20].leftEdgeWidth}`);
+  assert.ok(Math.abs(tr.samples[20].rightEdgeWidth - 6.8) < 0.35, `right edge=${tr.samples[20].rightEdgeWidth}`);
+  assert.ok(tr.samples[40].leftEdgeWidth > 4.2 && tr.samples[40].rightEdgeWidth > 5.5, '1-sample dropout must be filtered');
+  // Pit apron must stay capped to maxProbe (<= trackHalfWidth + 4.5 = 12.7m)
+  assert.ok(tr.samples[100].rightEdgeWidth <= Math.min(13.0, tr.trackHalfWidth + 4.5) + 0.01);
+
+  const avgWidth = tr.getAverageTrackWidth();
+  assert.ok(avgWidth > 11.2 && avgWidth < 13.0, `unexpected avg width: ${avgWidth.toFixed(2)}m`);
+
+  // Free-placed custom ideal line preserves curb/runoff offsets directly on samples
+  const freePts = [
+    { t: 0.0, lateralOffset: -10.0 },
+    { t: 0.5, lateralOffset: 10.0 },
+  ];
+  tr.applyCustomIdealLine(freePts);
+  assert.ok(Math.abs(tr.samples[0].idealLaneOffset - -10.0) < 0.05, 'free offset at t=0 must be preserved');
+  assert.ok(Math.abs(tr.samples[180].idealLaneOffset - 10.0) < 0.05, 'free offset at t=0.5 must be preserved');
+
+  // Explicit per-sample edge clamping still constrains to asymmetric measured asphalt corridor when passed
+  const clampedOffsets = evaluateCyclicIdealLineOffsets(freePts, tr.sampleCount, tr.trackHalfWidth, tr.samples);
+  for (let i = 0; i < tr.sampleCount; i++) {
+    const s = tr.samples[i];
+    const minOff = -Math.max(0.5, Math.min(s.leftEdgeWidth - 1.2, s.leftEdgeWidth * 0.82));
+    const maxOff = Math.max(0.5, Math.min(s.rightEdgeWidth - 1.2, s.rightEdgeWidth * 0.82));
+    assert.ok(
+      clampedOffsets[i] >= minOff - 1e-4 && clampedOffsets[i] <= maxOff + 1e-4,
+      `sample ${i} offset ${clampedOffsets[i].toFixed(2)} outside [${minOff.toFixed(2)}, ${maxOff.toFixed(2)}]`,
+    );
+  }
+});
+
+test('snapControlPointsToRoadAsphalt feathers single-point sideways snaps without razor spikes', () => {
+  const straight = Array.from({ length: 12 }, (_, i) => ({ x: 0, y: 0, z: i * 8 }));
+  const snapped = snapControlPointsToRoadAsphalt(straight, (x, z, hintY) => {
+    // Only index 5 is shifted 8m sideways (+X)
+    if (Math.abs(z - 40) < 0.1) return { x: 8, y: hintY, z };
+    return { x, y: hintY, z };
+  });
+  // Peak spike at index 5 must be damped down from 8.0m and neighbors must smoothly transition
+  assert.ok(snapped[5].x < 7.8, `expected snapped spike damped, got x=${snapped[5].x}`);
+  assert.ok(snapped[4].x > 0.3 && snapped[6].x > 0.3, `expected neighbors to feather sideways snap: ${snapped[4].x}, ${snapped[6].x}`);
+  assert.equal(snapped[0].x, 0, 'far points outside ±2 neighbors must remain untouched');
+});
+
+test('Silverstone centerline has no sharp V-kinks, accurate length, and zero backtracks', () => {
+  const pts = GLB_CIRCUIT_CONTROL_POINTS.silverstone;
+  const n = pts.length;
+  assert.ok(n >= 500, `Expected dense Silverstone centerline, got ${n} points`);
+
+  let totalLen = 0;
+  let maxSegmentAngle = 0;
+  let maxAngleIdx = -1;
+  for (let i = 0; i < n; i++) {
+    const p0 = pts[(i - 1 + n) % n];
+    const p1 = pts[i];
+    const p2 = pts[(i + 1) % n];
+    const ax = p1.x - p0.x;
+    const az = p1.z - p0.z;
+    const bx = p2.x - p1.x;
+    const bz = p2.z - p1.z;
+    const la = Math.hypot(ax, az);
+    const lb = Math.hypot(bx, bz);
+    totalLen += lb;
+    const dot = Math.max(-1, Math.min(1, (ax * bx + az * bz) / (la * lb || 1)));
+    const ang = (Math.acos(dot) * 180) / Math.PI;
+    if (ang > maxSegmentAngle) {
+      maxSegmentAngle = ang;
+      maxAngleIdx = i;
+    }
+  }
+  assert.ok(
+    totalLen >= 5850 && totalLen <= 5960,
+    `Expected Silverstone raw length in 5850..5960m, got ${totalLen.toFixed(1)}m`,
+  );
+  assert.ok(
+    maxSegmentAngle < 35,
+    `Expected no sharp V-kinks (<35°) on Silverstone, got ${maxSegmentAngle.toFixed(1)}° at index ${maxAngleIdx}`,
+  );
+});
+
+test('evaluateClosedWorldSpline passes exactly through placed (x, z) handles and handles edge cases', () => {
+  assert.deepEqual(evaluateClosedWorldSpline([]), []);
+  assert.deepEqual(evaluateClosedWorldSpline([{ x: 10, z: 20 }]), [{ x: 10, z: 20 }]);
+  assert.deepEqual(evaluateClosedWorldSpline([{ x: 0, z: 0 }, { x: 10, z: 5 }]), [
+    { x: 0, z: 0 },
+    { x: 10, z: 5 },
+  ]);
+
+  // Unevenly spaced closed loop (tests centripetal Catmull-Rom cusp/overshoot freedom)
+  const knots = [
+    { x: 0, z: 0 },
+    { x: 120, z: 0 },
+    { x: 126, z: 8 },
+    { x: 120, z: 60 },
+    { x: 0, z: 60 },
+  ];
+  const curve = evaluateClosedWorldSpline(knots);
+  assert.ok(curve.length >= knots.length * 16);
+
+  // Every knot must be hit exactly
+  for (const knot of knots) {
+    let minDist = Infinity;
+    for (const p of curve) {
+      assert.ok(Number.isFinite(p.x) && Number.isFinite(p.z));
+      const d = Math.hypot(p.x - knot.x, p.z - knot.z);
+      if (d < minDist) minDist = d;
+    }
+    assert.ok(minDist < 1e-9, `Expected knot (${knot.x}, ${knot.z}) to be hit exactly, got minDist=${minDist}`);
+  }
+
+  // No huge overshoot around the short uneven segment (120,0) -> (126,8)
+  for (const p of curve) {
+    assert.ok(p.x >= -15 && p.x <= 140 && p.z >= -15 && p.z <= 75, `Unexpected overshoot at (${p.x}, ${p.z})`);
+  }
+});
+
+test('World-space (x, z) ideal line projection, JSON round-trip, and legacy fallback', () => {
+  const tr = createGlbCircuitTrack('silverstone', GLB_CIRCUIT_CONTROL_POINTS.silverstone, {
+    x: GLB_CIRCUIT_CONTROL_POINTS.silverstone[0].x,
+    z: GLB_CIRCUIT_CONTROL_POINTS.silverstone[0].z,
+  });
+
+  // Seed adaptive world-space control points from the auto line
+  const seeded = seedControlPointsFromAutoLine(tr, 72, { adaptive: true });
+  assert.equal(seeded.length, 72);
+  for (const p of seeded) {
+    assert.ok(typeof p.x === 'number' && Number.isFinite(p.x));
+    assert.ok(typeof p.z === 'number' && Number.isFinite(p.z));
+  }
+
+  // Projecting world-space spline offsets around Silverstone (including The Loop & Brooklands) stays clean & finite
+  const projOffsets = projectWorldSplineToTrackOffsets(tr, seeded);
+  assert.equal(projOffsets.length, tr.sampleCount);
+  for (let i = 0; i < tr.sampleCount; i++) {
+    assert.ok(Number.isFinite(projOffsets[i]));
+    assert.ok(Math.abs(projOffsets[i]) <= tr.trackHalfWidth);
+  }
+
+  // Verify world-space spline through explicit points with known +3.5m/-3.5m offsets hits accurately
+  const alpine = new RaceTrack(360, 'alpine-gp');
+  const testPts = [0.0, 0.25, 0.5, 0.75].map((t, idx) => {
+    const lat = idx % 2 === 0 ? 3.5 : -3.5;
+    const s = alpine.sampleAt(t);
+    return { t, lateralOffset: lat, x: s.x + s.rx * lat, z: s.z + s.rz * lat };
+  });
+  const worldOffsets = evaluateCustomIdealLineTrackOffsets(testPts, alpine);
+  assert.ok(Math.abs(worldOffsets[0] - 3.5) < 0.25, `Expected ~3.5m at t=0, got ${worldOffsets[0]}`);
+  assert.ok(Math.abs(worldOffsets[90] - -3.5) < 0.25, `Expected ~-3.5m at t=0.25, got ${worldOffsets[90]}`);
+
+  // RaceTrack.applyCustomIdealLine accepts world-space points
+  alpine.applyCustomIdealLine(testPts);
+  assert.equal(alpine.hasCustomIdealLine, true);
+  assert.ok(Math.abs(alpine.samples[0].idealLaneOffset - 3.5) < 0.25);
+
+  // JSON & track.ts export preserve (x, z)
+  const json = formatCustomIdealLineJson(alpine, 'alpine-gp', testPts);
+  const parsed = parseCustomIdealLineJson(json);
+  assert.ok(parsed !== null);
+  assert.ok(typeof parsed.controlPoints[0].x === 'number' && typeof parsed.controlPoints[0].z === 'number');
+  assert.ok(Math.abs(parsed.controlPoints[0].x! - testPts[0].x) < 0.05);
+  assert.ok(Math.abs(parsed.controlPoints[0].z! - testPts[0].z) < 0.05);
+
+  const snippet = formatIdealLineForTrackTs('alpine-gp', testPts, alpine.trackHalfWidth);
+  assert.ok(snippet.includes('x:') && snippet.includes('z:'));
+
+  // Legacy (t, lateralOffset) points without (x, z) remain 100% supported
+  const legacyPts = [
+    { t: 0.0, lateralOffset: -2.4 },
+    { t: 0.5, lateralOffset: 2.6 },
+  ];
+  const legacyOffsets = evaluateCustomIdealLineTrackOffsets(legacyPts, alpine);
+  const expectedLegacy = evaluateCyclicIdealLineOffsets(legacyPts, alpine.sampleCount, alpine.trackHalfWidth);
+  for (let i = 0; i < alpine.sampleCount; i++) {
+    assert.ok(Math.abs(legacyOffsets[i] - expectedLegacy[i]) < 1e-6);
   }
 });

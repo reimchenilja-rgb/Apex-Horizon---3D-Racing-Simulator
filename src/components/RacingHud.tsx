@@ -8,6 +8,7 @@ import {
   Moon,
   Pause,
   RotateCcw,
+  Route,
   SlidersHorizontal,
   Sun,
   Sunset,
@@ -60,6 +61,8 @@ interface RacingHudProps {
   onToggleRacingLine: () => void;
   onToggleMotionBlur: () => void;
   onOpenSettings: () => void;
+  hasCustomIdealLine?: boolean;
+  onOpenLineEditor?: () => void;
   onResetCar: () => void;
   onRepairCar?: () => void;
   onPause: () => void;
@@ -117,6 +120,8 @@ export const RacingHud = React.forwardRef<HudRefHandle, RacingHudProps>(
       onToggleRacingLine,
       onToggleMotionBlur,
       onOpenSettings,
+      hasCustomIdealLine = false,
+      onOpenLineEditor,
       onResetCar,
       onRepairCar,
       onPause,
@@ -996,6 +1001,29 @@ export const RacingHud = React.forwardRef<HudRefHandle, RacingHudProps>(
             </button>
 
             <span className="w-px h-4 bg-white/10" />
+
+            {onOpenLineEditor && (
+              <>
+                <button
+                  type="button"
+                  tabIndex={-1}
+                  data-testid="hud-ideal-line-editor"
+                  aria-label="2D Ideallinien-Editor öffnen"
+                  title="2D Ideallinien-Editor"
+                  onClick={(e) => {
+                    e.currentTarget.blur();
+                    onOpenLineEditor();
+                  }}
+                  className="relative px-2 py-1.5 rounded-lg flex items-center justify-center text-white/80 hover:text-white hover:bg-white/[0.08] transition-colors cursor-pointer"
+                >
+                  <Route className="w-3.5 h-3.5 text-[#34d399]" />
+                  {hasCustomIdealLine && (
+                    <span className="absolute top-1 right-1 w-1.5 h-1.5 rounded-full bg-emerald-400 shadow-[0_0_6px_rgba(52,211,153,0.95)]" />
+                  )}
+                </button>
+                <span className="w-px h-4 bg-white/10" />
+              </>
+            )}
 
             <button
               type="button"

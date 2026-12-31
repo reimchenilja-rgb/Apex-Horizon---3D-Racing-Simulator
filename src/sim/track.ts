@@ -1,6 +1,18 @@
+import {
+  IdealLineControlPoint,
+  evaluateCustomIdealLineTrackOffsets,
+  normalizeControlPoints,
+} from './idealLineEditor';
+
 export type SurfaceType = 'asphalt' | 'curb' | 'gravel' | 'grass';
 export type TrackId = 'alpine-gp' | 'monza-speed' | 'canyon-rush';
 export type TrackTheme = 'alpine' | 'parkland' | 'canyon';
+
+/**
+ * Optional built-in custom ideal lines keyed by circuit ID.
+ * Snippets exported from the 2D Ideal Line Editor ("track.ts Export") can be pasted here.
+ */
+export const BUILTIN_CUSTOM_IDEAL_LINES: Partial<Record<string, readonly IdealLineControlPoint[]>> = {};
 
 export interface TrackConfig {
   id: TrackId;
@@ -115,6 +127,8 @@ export interface TrackSample {
   racingLineAbsCurvature: number; // smoothed unsigned |rad/m| along racing line (S-chicane safe)
   recommendedSpeedMs: number; // target speed for AI / braking indicator
   idealLaneOffset: number; // optimal outside-apex-outside racing line offset (meters, + right)
+  leftEdgeWidth: number; // distance from centerline to left asphalt edge (meters, positive)
+  rightEdgeWidth: number; // distance from centerline to right asphalt edge (meters, positive)
   hasLeftCurb: boolean;
   hasRightCurb: boolean;
 }
@@ -159,18 +173,11 @@ export const CHECKPOINT_COUNT = 4;
  *  - High-speed downhill back straight into final chicane
  * Closed Catmull-Rom spline produces ~1,280m circuit with smooth elevation changes.
  */
-function catmullRom(p0: number, p1: number, p2: number, p3: number, t: number): number {
-  const t2 = t * t;
-  const t3 = t2 * t;
-  return (
-    0.5 *
-    (2 * p1 +
-      (-p0 + p2) * t +
-      (2 * p0 - 5 * p1 + 4 * p2 - p3) * t2 +
-      (-p0 + 3 * p1 - 3 * p2 + p3) * t3)
-  );
-}
-
+/**
+ * Centripetal Catmull-Rom interpolation (alpha = 0.5, Barry-Goldman algorithm).
+ * Eliminates cusps, overshoot, and ringing on unequal control-point spacing
+ * (e.g. Silverstone, Zandvoort, snapped GLB lines) while matching uniform CR on even spacing.
+ */
 function sampleRawControlSpline(points: readonly Vec3[], u: number): Vec3 {
   const n = points.length;
   const wrapped = ((u % 1) + 1) % 1;
@@ -186,16 +193,41 @@ function sampleRawControlSpline(points: readonly Vec3[], u: number): Vec3 {
   const p2 = points[i2];
   const p3 = points[i3];
 
+  const d01 = Math.max(1e-4, Math.hypot(p1.x - p0.x, p1.z - p0.z));
+  const d12 = Math.max(1e-4, Math.hypot(p2.x - p1.x, p2.z - p1.z));
+  const d23 = Math.max(1e-4, Math.hypot(p3.x - p2.x, p3.z - p2.z));
+
+  const t0 = 0;
+  const t1 = Math.sqrt(d01);
+  const t2 = t1 + Math.sqrt(d12);
+  const t3 = t2 + Math.sqrt(d23);
+  const t = t1 + f * (t2 - t1);
+
+  const lerpAxis = (a: number, b: number, ta: number, tb: number): number => {
+    const denom = tb - ta;
+    if (denom < 1e-6) return b;
+    return ((tb - t) / denom) * a + ((t - ta) / denom) * b;
+  };
+  const interp = (v0: number, v1: number, v2: number, v3: number): number => {
+    const a1 = lerpAxis(v0, v1, t0, t1);
+    const a2 = lerpAxis(v1, v2, t1, t2);
+    const a3 = lerpAxis(v2, v3, t2, t3);
+    const b1 = lerpAxis(a1, a2, t0, t2);
+    const b2 = lerpAxis(a2, a3, t1, t3);
+    return lerpAxis(b1, b2, t1, t2);
+  };
+
   return {
-    x: catmullRom(p0.x, p1.x, p2.x, p3.x, f),
-    y: catmullRom(p0.y, p1.y, p2.y, p3.y, f),
-    z: catmullRom(p0.z, p1.z, p2.z, p3.z, f),
+    x: interp(p0.x, p1.x, p2.x, p3.x),
+    y: interp(p0.y, p1.y, p2.y, p3.y),
+    z: interp(p0.z, p1.z, p2.z, p3.z),
   };
 }
 
 export interface RaceTrackOptions {
   useExactLine?: boolean;
   maxIdealLaneOffset?: number;
+  customIdealLinePoints?: readonly IdealLineControlPoint[] | null;
 }
 
 export class RaceTrack {
@@ -207,6 +239,15 @@ export class RaceTrack {
   readonly barrierHalfWidth: number;
   readonly minY: number;
   readonly bounds: { minX: number; maxX: number; minZ: number; maxZ: number };
+  readonly defaultIdealLaneOffsets: Float32Array;
+  hasCustomIdealLine = false;
+  hasMeasuredAsphaltEdges = false;
+  customIdealLineControlPoints: IdealLineControlPoint[] = [];
+  private readonly ds: number;
+  private readonly isGlbCircuit: boolean;
+  private readonly rlHalfWin: number;
+  private readonly useExactLine: boolean;
+  private readonly rawCurv: Float32Array;
 
   constructor(
     sampleCount = 360,
@@ -277,7 +318,48 @@ export class RaceTrack {
       });
     }
 
-    // 3. Compute tangents, right vectors, curvature, curbs, and recommended AI speeds
+    // 2b. Zero-shrinkage cyclic Taubin smoothing on XZ (leaves Y & real GLB centerline intact)
+    // Hard per-point cap prevents any drift off real asphalt while removing micro zig-zags.
+    const isGlbCircuit = this.totalLength >= 3000;
+    const origX = new Float64Array(sampleCount);
+    const origZ = new Float64Array(sampleCount);
+    for (let i = 0; i < sampleCount; i++) {
+      origX[i] = uniformPts[i].x;
+      origZ[i] = uniformPts[i].z;
+    }
+    const maxSmoothDisp = 0.40;
+    const taubinPasses = 4;
+    const taubinStep = (weight: number) => {
+      const nx = new Float64Array(sampleCount);
+      const nz = new Float64Array(sampleCount);
+      for (let i = 0; i < sampleCount; i++) {
+        const p = uniformPts[(i - 1 + sampleCount) % sampleCount];
+        const c = uniformPts[i];
+        const q = uniformPts[(i + 1) % sampleCount];
+        let sx = c.x + weight * (0.5 * (p.x + q.x) - c.x);
+        let sz = c.z + weight * (0.5 * (p.z + q.z) - c.z);
+        const dx = sx - origX[i];
+        const dz = sz - origZ[i];
+        const dist = Math.hypot(dx, dz);
+        if (dist > maxSmoothDisp) {
+          const scale = maxSmoothDisp / dist;
+          sx = origX[i] + dx * scale;
+          sz = origZ[i] + dz * scale;
+        }
+        nx[i] = sx;
+        nz[i] = sz;
+      }
+      for (let i = 0; i < sampleCount; i++) {
+        uniformPts[i].x = nx[i];
+        uniformPts[i].z = nz[i];
+      }
+    };
+    for (let pass = 0; pass < taubinPasses; pass++) {
+      taubinStep(0.33);
+      taubinStep(-0.34);
+    }
+
+    // 3. Compute smoothed tangents, right normals, curvature, curbs, and recommended AI speeds
     let minX = Infinity;
     let maxX = -Infinity;
     let minZ = Infinity;
@@ -285,48 +367,65 @@ export class RaceTrack {
     let minY = Infinity;
     const ds = this.totalLength / sampleCount;
 
-    const samples: TrackSample[] = [];
+    const rawTx = new Float64Array(sampleCount);
+    const rawTy = new Float64Array(sampleCount);
+    const rawTz = new Float64Array(sampleCount);
     for (let i = 0; i < sampleCount; i++) {
       const prev = uniformPts[(i - 1 + sampleCount) % sampleCount];
-      const curr = uniformPts[i];
       const next = uniformPts[(i + 1) % sampleCount];
+      const dx = next.x - prev.x;
+      const dy = next.y - prev.y;
+      const dz = next.z - prev.z;
+      const len = Math.hypot(dx, dy, dz) || 1;
+      rawTx[i] = dx / len;
+      rawTy[i] = dy / len;
+      rawTz[i] = dz / len;
+    }
 
+    // Circular triangular tangent filter eliminates normal spikes when extruding road edges
+    const tanHalfWin = isGlbCircuit ? Math.max(1, Math.round(5.0 / ds)) : 1;
+    const smoothTx = new Float64Array(sampleCount);
+    const smoothTz = new Float64Array(sampleCount);
+    for (let i = 0; i < sampleCount; i++) {
+      let ax = 0;
+      let az = 0;
+      let wSum = 0;
+      for (let k = -tanHalfWin; k <= tanHalfWin; k++) {
+        const w = tanHalfWin + 1 - Math.abs(k);
+        const j = (i + k + sampleCount) % sampleCount;
+        ax += rawTx[j] * w;
+        az += rawTz[j] * w;
+        wSum += w;
+      }
+      const hLen = Math.hypot(ax, az) || 1;
+      smoothTx[i] = ax / hLen;
+      smoothTz[i] = az / hLen;
+    }
+
+    const samples: TrackSample[] = [];
+    for (let i = 0; i < sampleCount; i++) {
+      const curr = uniformPts[i];
       minX = Math.min(minX, curr.x);
       maxX = Math.max(maxX, curr.x);
       minZ = Math.min(minZ, curr.z);
       maxZ = Math.max(maxZ, curr.z);
       minY = Math.min(minY, curr.y);
 
-      const dx = next.x - prev.x;
-      const dy = next.y - prev.y;
-      const dz = next.z - prev.z;
-      const len = Math.hypot(dx, dy, dz) || 1;
-      const tx = dx / len;
-      const ty = dy / len;
-      const tz = dz / len;
+      const ty = rawTy[i];
+      const horizScale = Math.sqrt(Math.max(0, 1 - Math.min(1, ty * ty)));
+      const tx = smoothTx[i] * horizScale;
+      const tz = smoothTz[i] * horizScale;
 
-      // Right vector in XZ plane (cross(tangent, up) -> (-tz, 0, tx)? Let's verify!)
-      // In right-handed coords: forward = (0,0,1), up = (0,1,0).
-      // forward x up = (0*0 - 1*1, 1*0 - 0*0, 0*1 - 0*0) = (-1, 0, 0).
-      // So right (looking down +Z from behind, screen-right is -X!).
-      // Wait: if camera is at (0, 3, -7) looking toward (0, 1, +10):
-      // forward = (0, 0, +1), up = (0, 1, 0), screen-right = forward x up = (-1, 0, 0)!
-      // Let's keep right = cross(forward, up) = (-tz, 0, tx) normalized in XZ.
-      const hLen = Math.hypot(tx, tz) || 1;
-      const rx = -tz / hLen;
-      const rz = tx / hLen;
+      // Right vector in XZ plane: forward x up = (-tz, 0, tx) normalized
+      const rx = -smoothTz[i];
+      const rz = smoothTx[i];
 
-      // Signed curvature in XZ plane
-      const v1x = curr.x - prev.x;
-      const v1z = curr.z - prev.z;
-      const v2x = next.x - curr.x;
-      const v2z = next.z - curr.z;
-      const crossY = v1x * v2z - v1z * v2x;
-      const dotXZ = v1x * v2x + v1z * v2z;
-      const dAngle = Math.atan2(crossY, dotXZ);
-      // With forward=(0,0,1) and right=(-1,0,0), a turn toward (-1,0,0) has crossY > 0?
-      // v1=(0,1), v2=(-0.1,1) => crossY = 0*1 - 1*(-0.1) = +0.1 (right turn!).
-      const curvature = dAngle / ds;
+      // Signed curvature from smoothed unit horizontal tangents (calmer for AI & curbs)
+      const prevIdx = (i - 1 + sampleCount) % sampleCount;
+      const nextIdx = (i + 1) % sampleCount;
+      const crossY = smoothTx[prevIdx] * smoothTz[nextIdx] - smoothTz[prevIdx] * smoothTx[nextIdx];
+      const dotXZ = smoothTx[prevIdx] * smoothTx[nextIdx] + smoothTz[prevIdx] * smoothTz[nextIdx];
+      const curvature = Math.atan2(crossY, dotXZ) / (2 * ds);
 
       samples.push({
         t: i / sampleCount,
@@ -344,13 +443,14 @@ export class RaceTrack {
         racingLineAbsCurvature: Math.abs(curvature),
         recommendedSpeedMs: 75,
         idealLaneOffset: 0,
+        leftEdgeWidth: this.trackHalfWidth,
+        rightEdgeWidth: this.trackHalfWidth,
         hasLeftCurb: false,
         hasRightCurb: false,
       });
     }
 
     // 4. Smooth curvature & compute apex curbs + lookahead braking speeds for AI
-    const isGlbCircuit = this.totalLength >= 3000;
     const rawCurv = new Float32Array(sampleCount);
     for (let i = 0; i < sampleCount; i++) {
       rawCurv[i] = samples[i].curvature;
@@ -459,16 +559,89 @@ export class RaceTrack {
         }
       };
 
-      if (sampleCount >= 240) {
+      if (sampleCount >= 900) {
+        runBiharmonicStage(5, 80, 0.048, 0.78);
+        runBiharmonicStage(3, 80, 0.048, 0.78);
+        runBiharmonicStage(2, 90, 0.048, 0.78);
+      } else if (sampleCount >= 240) {
         runBiharmonicStage(3, isGlbCircuit ? 90 : 60, 0.048, 0.78);
         runBiharmonicStage(2, isGlbCircuit ? 90 : 60, 0.048, 0.78);
       }
-      runBiharmonicStage(1, isGlbCircuit ? 260 : 180, 0.048, 0.80);
+      runBiharmonicStage(1, isGlbCircuit ? 240 : 180, 0.048, 0.80);
+
+      // Limit lateral slope so tight S-bends/hairpins never whip idealLaneOffset across the corridor in 2-3 samples
+      const maxStepLat = ds * 0.145;
+      for (let pass = 0; pass < 8; pass++) {
+        for (let i = 0; i < sampleCount; i++) {
+          const iNext = (i + 1) % sampleCount;
+          const diff = off[iNext] - off[i];
+          if (Math.abs(diff) > maxStepLat) {
+            const adj = 0.5 * (Math.abs(diff) - maxStepLat) * Math.sign(diff);
+            off[i] = Math.max(-maxIdealOffset, Math.min(maxIdealOffset, off[i] + adj));
+            off[iNext] = Math.max(-maxIdealOffset, Math.min(maxIdealOffset, off[iNext] - adj));
+          }
+        }
+      }
+      // Smooth remaining sharp second-derivative kinks on the lateral offset profile
+      const kinkBuf = new Float64Array(sampleCount);
+      for (let pass = 0; pass < 2; pass++) {
+        kinkBuf.set(off);
+        for (let i = 0; i < sampleCount; i++) {
+          const prev = (i - 1 + sampleCount) % sampleCount;
+          const next = (i + 1) % sampleCount;
+          const d2 = Math.abs(kinkBuf[prev] - 2 * kinkBuf[i] + kinkBuf[next]) / (ds * ds);
+          if (d2 > 0.014) {
+            const smoothed = 0.18 * kinkBuf[prev] + 0.64 * kinkBuf[i] + 0.18 * kinkBuf[next];
+            off[i] = Math.max(-maxIdealOffset, Math.min(maxIdealOffset, smoothed));
+          }
+        }
+      }
 
       for (let i = 0; i < sampleCount; i++) {
         samples[i].idealLaneOffset = off[i];
       }
+    }
 
+    this.samples = samples;
+    this.ds = ds;
+    this.isGlbCircuit = isGlbCircuit;
+    this.rlHalfWin = rlHalfWin;
+    this.useExactLine = useExactLine;
+    this.rawCurv = rawCurv;
+    this.defaultIdealLaneOffsets = Float32Array.from(samples, (s) => s.idealLaneOffset);
+    this.minY = Number.isFinite(minY) ? minY : 0;
+    this.bounds = { minX, maxX, minZ, maxZ };
+
+    this.recomputeRacingLineMetrics();
+    if (options?.customIdealLinePoints && options.customIdealLinePoints.length > 0) {
+      this.applyCustomIdealLine(options.customIdealLinePoints);
+    }
+  }
+
+  private recomputeRacingLineMetrics(): void {
+    const sampleCount = this.sampleCount;
+    const samples = this.samples;
+    const ds = this.ds;
+    const isGlbCircuit = this.isGlbCircuit;
+    const rlHalfWin = this.rlHalfWin;
+
+    if (!this.hasCustomIdealLine && this.useExactLine) {
+      for (let i = 0; i < sampleCount; i++) {
+        // Balanced ~10m triangular smoothing: preserves true apex sharpness without 1-sample GPS kinks
+        let sAcc = 0;
+        let absAcc = 0;
+        let sW = 0;
+        for (let k = -rlHalfWin; k <= rlHalfWin; k++) {
+          const w = rlHalfWin + 1 - Math.abs(k);
+          const rv = this.rawCurv[(i + k + sampleCount) % sampleCount];
+          sAcc += rv * w;
+          absAcc += Math.abs(rv) * w;
+          sW += w;
+        }
+        samples[i].racingLineCurvature = sAcc / sW;
+        samples[i].racingLineAbsCurvature = absAcc / sW;
+      }
+    } else {
       // Compute true signed & unsigned curvature along the offset racing line P_rl(s)
       const rlX = new Float32Array(sampleCount);
       const rlZ = new Float32Array(sampleCount);
@@ -531,10 +704,200 @@ export class RaceTrack {
     for (let i = 0; i < sampleCount; i++) {
       samples[i].recommendedSpeedMs = Math.max(minCornerSpeed, rawSpeed[i]);
     }
+  }
 
-    this.samples = samples;
-    this.minY = Number.isFinite(minY) ? minY : 0;
-    this.bounds = { minX, maxX, minZ, maxZ };
+  /**
+   * Returns the average full asphalt width (left + right) across all track samples.
+   */
+  public getAverageTrackWidth(): number {
+    let sum = 0;
+    for (let i = 0; i < this.sampleCount; i++) {
+      sum += this.samples[i].leftEdgeWidth + this.samples[i].rightEdgeWidth;
+    }
+    return sum / Math.max(1, this.sampleCount);
+  }
+
+  /**
+   * Measures real left/right asphalt edges from a GLB circuit ground collider so the 2D editor
+   * and custom ideal-line clamping match actual road geometry instead of a fixed default corridor.
+   */
+  public measureAsphaltEdges(
+    sampleGroundPure: (x: number, z: number, hintY?: number) => { surface: SurfaceType; groundY: number } | null,
+    isMainRoadAsphalt?: (x: number, z: number, hintY?: number) => boolean,
+  ): void {
+    const n = this.sampleCount;
+    const ds = this.ds;
+    const fallback = this.trackHalfWidth;
+    const maxProbe = Math.min(13.0, this.trackHalfWidth + 4.5);
+    const minWidth = 2.5;
+    const stepM = 0.5;
+
+    const rawLeft = new Float64Array(n);
+    const rawRight = new Float64Array(n);
+
+    const probeFallbackAsphalt = (x: number, z: number, hintY: number): boolean => {
+      const h = sampleGroundPure(x, z, hintY);
+      return h !== null && h.surface === 'asphalt' && Math.abs(h.groundY - hintY) <= 1.8;
+    };
+
+    for (let i = 0; i < n; i++) {
+      const s = this.samples[i];
+      let useMain = false;
+      if (isMainRoadAsphalt) {
+        if (
+          isMainRoadAsphalt(s.x, s.z, s.y) ||
+          isMainRoadAsphalt(s.x + s.rx * 1.5, s.z + s.rz * 1.5, s.y) ||
+          isMainRoadAsphalt(s.x - s.rx * 1.5, s.z - s.rz * 1.5, s.y)
+        ) {
+          useMain = true;
+        }
+      }
+      const isRoad = useMain
+        ? (x: number, z: number) => isMainRoadAsphalt!(x, z, s.y)
+        : (x: number, z: number) => probeFallbackAsphalt(x, z, s.y);
+
+      const centerOnRoad =
+        isRoad(s.x, s.z) ||
+        isRoad(s.x + s.rx * 1.5, s.z + s.rz * 1.5) ||
+        isRoad(s.x - s.rx * 1.5, s.z - s.rz * 1.5);
+
+      if (!centerOnRoad) {
+        rawLeft[i] = fallback;
+        rawRight[i] = fallback;
+        continue;
+      }
+
+      for (const side of [-1, 1] as const) {
+        let lastHit = 0;
+        let missedOnce = false;
+        let hitLimit = true;
+        let firstMiss = maxProbe;
+
+        for (let d = stepM; d <= maxProbe + 1e-6; d += stepM) {
+          const onRoad = isRoad(s.x + s.rx * side * d, s.z + s.rz * side * d);
+          if (onRoad) {
+            lastHit = d;
+            missedOnce = false;
+          } else if (!missedOnce && d + stepM <= maxProbe + 1e-6) {
+            // Allow bridging a single 0.5m mesh seam/crack
+            if (isRoad(s.x + s.rx * side * (d + stepM), s.z + s.rz * side * (d + stepM))) {
+              lastHit = d + stepM;
+              d += stepM;
+              missedOnce = true;
+            } else {
+              firstMiss = d;
+              hitLimit = false;
+              break;
+            }
+          } else {
+            firstMiss = d;
+            hitLimit = false;
+            break;
+          }
+        }
+
+        let edgeDist = lastHit;
+        if (!hitLimit && firstMiss > lastHit) {
+          let lo = lastHit;
+          let hi = firstMiss;
+          for (let b = 0; b < 3; b++) {
+            const mid = (lo + hi) * 0.5;
+            if (isRoad(s.x + s.rx * side * mid, s.z + s.rz * side * mid)) lo = mid;
+            else hi = mid;
+          }
+          edgeDist = lo;
+        }
+        const clamped = Math.max(minWidth, Math.min(maxProbe, edgeDist));
+        if (side === -1) rawLeft[i] = clamped;
+        else rawRight[i] = clamped;
+      }
+    }
+
+    const smoothWidthProfile = (src: Float64Array): Float64Array => {
+      // Pass 1: circular 5-tap median filter removes isolated 1-2 sample seam/crack dropouts
+      const med = new Float64Array(n);
+      const win = new Float64Array(5);
+      for (let i = 0; i < n; i++) {
+        for (let k = -2; k <= 2; k++) {
+          win[k + 2] = src[(i + k + n) % n];
+        }
+        // Insertion sort 5 elements
+        for (let a = 1; a < 5; a++) {
+          const val = win[a];
+          let b = a - 1;
+          while (b >= 0 && win[b] > val) {
+            win[b + 1] = win[b];
+            b--;
+          }
+          win[b + 1] = val;
+        }
+        med[i] = win[2];
+      }
+
+      // Pass 2: circular triangular smoothing (~10m half-window)
+      const halfWin = Math.max(1, Math.round(10 / ds));
+      const tri = new Float64Array(n);
+      for (let i = 0; i < n; i++) {
+        let acc = 0;
+        let wSum = 0;
+        for (let k = -halfWin; k <= halfWin; k++) {
+          const w = halfWin + 1 - Math.abs(k);
+          acc += med[(i + k + n) % n] * w;
+          wSum += w;
+        }
+        tri[i] = acc / wSum;
+      }
+
+      // Pass 3: lateral slope clamp so pit-lane openings taper smoothly without notches
+      const maxStep = ds * 0.25;
+      for (let pass = 0; pass < 4; pass++) {
+        for (let i = 0; i < n; i++) {
+          const next = (i + 1) % n;
+          const diff = tri[next] - tri[i];
+          if (Math.abs(diff) > maxStep) {
+            const adj = 0.5 * (Math.abs(diff) - maxStep) * Math.sign(diff);
+            tri[i] = Math.max(minWidth, Math.min(maxProbe, tri[i] + adj));
+            tri[next] = Math.max(minWidth, Math.min(maxProbe, tri[next] - adj));
+          }
+        }
+      }
+      return tri;
+    };
+
+    const smLeft = smoothWidthProfile(rawLeft);
+    const smRight = smoothWidthProfile(rawRight);
+    for (let i = 0; i < n; i++) {
+      this.samples[i].leftEdgeWidth = smLeft[i];
+      this.samples[i].rightEdgeWidth = smRight[i];
+    }
+    this.hasMeasuredAsphaltEdges = true;
+
+    if (this.hasCustomIdealLine && this.customIdealLineControlPoints.length > 0) {
+      this.applyCustomIdealLine(this.customIdealLineControlPoints);
+    }
+  }
+
+  /**
+   * Applies a user-authored cyclic ideal line (or passes `null`/empty to restore the default
+   * auto-computed racing line) and recomputes curvature and braking speed metrics.
+   */
+  public applyCustomIdealLine(controlPoints: readonly IdealLineControlPoint[] | null): void {
+    if (!controlPoints || controlPoints.length === 0) {
+      for (let i = 0; i < this.sampleCount; i++) {
+        this.samples[i].idealLaneOffset = this.defaultIdealLaneOffsets[i];
+      }
+      this.hasCustomIdealLine = false;
+      this.customIdealLineControlPoints = [];
+    } else {
+      const norm = normalizeControlPoints(controlPoints, this.trackHalfWidth);
+      const offsets = evaluateCustomIdealLineTrackOffsets(norm, this);
+      for (let i = 0; i < this.sampleCount; i++) {
+        this.samples[i].idealLaneOffset = offsets[i];
+      }
+      this.hasCustomIdealLine = true;
+      this.customIdealLineControlPoints = norm;
+    }
+    this.recomputeRacingLineMetrics();
   }
 
   sampleAt(t: number): TrackSample {
@@ -568,6 +931,8 @@ export class RaceTrack {
       racingLineAbsCurvature: s0.racingLineAbsCurvature + (s1.racingLineAbsCurvature - s0.racingLineAbsCurvature) * a,
       recommendedSpeedMs: s0.recommendedSpeedMs + (s1.recommendedSpeedMs - s0.recommendedSpeedMs) * a,
       idealLaneOffset: s0.idealLaneOffset + (s1.idealLaneOffset - s0.idealLaneOffset) * a,
+      leftEdgeWidth: s0.leftEdgeWidth + (s1.leftEdgeWidth - s0.leftEdgeWidth) * a,
+      rightEdgeWidth: s0.rightEdgeWidth + (s1.rightEdgeWidth - s0.rightEdgeWidth) * a,
       hasLeftCurb: s0.hasLeftCurb || s1.hasLeftCurb,
       hasRightCurb: s0.hasRightCurb || s1.hasRightCurb,
     };
@@ -718,7 +1083,7 @@ const GLB_TRACK_META: Record<
     subtitle: 'Budapest · 4,31 km · 1:1',
     lengthLabel: '4.31 km',
     accentColor: '#ef4444',
-    samples: 600,
+    samples: 1080,
     trackHalfWidth: 8.5,
     barrierHalfWidth: 16.0,
     fallbackId: 'alpine-gp',
@@ -731,7 +1096,7 @@ const GLB_TRACK_META: Record<
     subtitle: 'Ardennen · 6,97 km · 1:1',
     lengthLabel: '6.97 km',
     accentColor: '#0ea5e9',
-    samples: 960,
+    samples: 1680,
     trackHalfWidth: 8.5,
     barrierHalfWidth: 16.5,
     fallbackId: 'monza-speed',
@@ -744,10 +1109,12 @@ const GLB_TRACK_META: Record<
     subtitle: 'Northamptonshire · 5,89 km · 1:1',
     lengthLabel: '5.89 km',
     accentColor: '#3b82f6',
-    samples: 640,
+    samples: 1440,
     trackHalfWidth: 9.0,
     barrierHalfWidth: 17.5,
     fallbackId: 'monza-speed',
+    useExactLine: false,
+    maxIdealLaneOffset: 2.0,
   },
   imola: {
     name: 'Imola 2024',
@@ -755,7 +1122,7 @@ const GLB_TRACK_META: Record<
     subtitle: 'Emilia-Romagna · 4,89 km · 1:1',
     lengthLabel: '4.89 km',
     accentColor: '#10b981',
-    samples: 680,
+    samples: 1200,
     trackHalfWidth: 8.5,
     barrierHalfWidth: 16.0,
     fallbackId: 'alpine-gp',
@@ -768,7 +1135,7 @@ const GLB_TRACK_META: Record<
     subtitle: 'Nordseeküste · 4,26 km · 1:1',
     lengthLabel: '4.26 km',
     accentColor: '#f97316',
-    samples: 480,
+    samples: 1040,
     trackHalfWidth: 8.0,
     barrierHalfWidth: 15.5,
     fallbackId: 'canyon-rush',

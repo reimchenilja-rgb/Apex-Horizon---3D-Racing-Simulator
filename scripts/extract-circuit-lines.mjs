@@ -85,40 +85,45 @@ const CIRCUITS = [
   {
     id: 'silverstone',
     file: 'public/models/silverstone_2024.glb',
-    mats: new Set(['asphalt.001', 'groove.001', 'groove2.001', 'groove3.001']),
+    mats: new Set(['asphalt.001']),
+    grooveMats: new Set(['groove.001', 'groove2.001', 'groove3.001']),
     curbMats: new Set(['Curb_new.001', 'curb.001']),
     edgeLineMats: new Set(),
     exclBarrier: (m) => /^(trees|flag|marshall|cameraman|MB_Sprinter|tractor|Gazebo_Tent|bridges|bridge\.|NewBridge|ADV_add|miscalpha|Hotel|Transparent|TV_Stuff|tyreswall\.001)/i.test(m),
     groundLike: (m) => /^(asphalt|asph_pitlane|groove|Curb_new|curb\.|sand|grass|top2)/i.test(m),
     // Dead center of asphalt.001 directly at the Silverstone Start/Finish gantry (never in pitlane!)
     spawn: { x: -371.1, z: 219.0, heading: 2.614 },
-    gateHalf: 13,
-    // True 2024 F1 GP clockwise loop: Hamilton Straight → Abbey/Farm/Village/Loop/Aintree → Wellington → Brooklands/Luffield/Woodcote → Copse → Maggotts/Becketts/Chapel → Hangar Straight → Stowe → Vale/Club
+    gateHalf: 14,
+    // True 2024 F1 GP clockwise loop along the racing groove:
+    // Hamilton Straight → Abbey/Farm/Village/The Loop/Aintree → Wellington → Brooklands/Luffield/Woodcote → Copse → Maggotts/Becketts/Chapel → Hangar Straight → Stowe → Vale/Club
     waypoints: [
-      { x: -120, z: -20 },
-      { x: 95, z: -80 },
-      { x: 210, z: -165 },
-      { x: 315, z: -65 },
-      { x: 355, z: -200 },
+      { x: -130, z: -8 },
+      { x: 110, z: -65 },
+      { x: 250, z: -135 },
+      { x: 270, z: -65 },
+      { x: 300, z: -33 },
+      { x: 335, z: -70 },
+      { x: 350, z: -200 },
       { x: 140, z: -405 },
-      { x: -100, z: -585 },
-      { x: -275, z: -640 },
-      { x: -335, z: -555 },
+      { x: -195, z: -645 },
+      { x: -255, z: -590 },
+      { x: -330, z: -555 },
       { x: -120, z: -830 },
       { x: 180, z: -855 },
-      { x: 390, z: -780 },
+      { x: 372, z: -775 },
       { x: 465, z: -260 },
-      { x: 458, z: -170 },
-      { x: 485, z: 30 },
-      { x: 405, z: 105 },
+      { x: 475, z: 30 },
+      { x: 440, z: 105 },
       { x: 230, z: 420 },
       { x: -60, z: 845 },
-      { x: -360, z: 575 },
+      { x: -275, z: 550 },
+      { x: -355, z: 535 },
+      { x: -455, z: 555 },
       { x: -495, z: 455 },
     ],
-    cell: 2.5,
+    cell: 2.0,
     centerStartGrid: true,
-    targetPoints: 280,
+    targetPoints: 580,
   },
   {
     id: 'imola',
@@ -197,6 +202,8 @@ async function extractCircuit(cfg) {
   const rawBarrierTris = [];
   const curbTris = [];
   const edgeLineTris = [];
+  const grooveTris = [];
+  const hasGrooveGuidance = Boolean(cfg.grooveMats && cfg.grooveMats.size > 0);
 
   function walk(node, parentM) {
     const wm = multMat4(parentM, node.getMatrix());
@@ -206,16 +213,18 @@ async function extractCircuit(cfg) {
         const mat = prim.getMaterial();
         const matName = mat?.getName() || '';
         const isMainAsph = cfg.mats.has(matName);
+        const isGroove = cfg.grooveMats?.has(matName) ?? false;
         const isCurb = cfg.curbMats?.has(matName) ?? false;
         const isEdgeLine = cfg.edgeLineMats?.has(matName) ?? false;
         const isBarrierCand =
           !isMainAsph &&
+          !isGroove &&
           !isCurb &&
           !isEdgeLine &&
           !cfg.groundLike(matName) &&
           !cfg.exclBarrier(matName) &&
           !(mat?.getAlphaMode() === 'BLEND' && (mat?.getBaseColorFactor?.()?.[3] ?? 1) < 0.1 && !mat?.getBaseColorTexture());
-        if (!isMainAsph && !isCurb && !isEdgeLine && !isBarrierCand) continue;
+        if (!isMainAsph && !isGroove && !isCurb && !isEdgeLine && !isBarrierCand) continue;
 
         const pos = prim.getAttribute('POSITION');
         const idx = prim.getIndices();
@@ -236,6 +245,16 @@ async function extractCircuit(cfg) {
           const c = pts[idx ? idx.getScalar(t * 3 + 2) : t * 3 + 2];
           if (isMainAsph) {
             tris.push({
+              a,
+              b,
+              c,
+              minX: Math.min(a[0], b[0], c[0]),
+              maxX: Math.max(a[0], b[0], c[0]),
+              minZ: Math.min(a[2], b[2], c[2]),
+              maxZ: Math.max(a[2], b[2], c[2]),
+            });
+          } else if (isGroove) {
+            grooveTris.push({
               a,
               b,
               c,
@@ -402,6 +421,71 @@ async function extractCircuit(cfg) {
   rasterizeFlatTris(curbTris, curbCells);
   rasterizeFlatTris(edgeLineTris, edgeLineCells);
 
+  const grooveGrid = new Map();
+  if (hasGrooveGuidance) {
+    grooveTris.forEach((tr, ti) => {
+      const x0 = Math.floor(tr.minX / TRI_CELL);
+      const x1 = Math.floor(tr.maxX / TRI_CELL);
+      const z0 = Math.floor(tr.minZ / TRI_CELL);
+      const z1 = Math.floor(tr.maxZ / TRI_CELL);
+      for (let gx = x0; gx <= x1; gx++) {
+        for (let gz = z0; gz <= z1; gz++) {
+          const k = `${gx},${gz}`;
+          let arr = grooveGrid.get(k);
+          if (!arr) {
+            arr = [];
+            grooveGrid.set(k, arr);
+          }
+          arr.push(ti);
+        }
+      }
+    });
+  }
+
+  function sampleGroove(x, z, refY = null) {
+    if (!hasGrooveGuidance) return null;
+    const b = grooveGrid.get(`${Math.floor(x / TRI_CELL)},${Math.floor(z / TRI_CELL)}`);
+    if (!b) return null;
+    let bestY = null;
+    let bestDiff = Infinity;
+    for (const ti of b) {
+      const t = grooveTris[ti];
+      if (x < t.minX || x > t.maxX || z < t.minZ || z > t.maxZ) continue;
+      const denom = (t.b[2] - t.c[2]) * (t.a[0] - t.c[0]) + (t.c[0] - t.b[0]) * (t.a[2] - t.c[2]);
+      if (Math.abs(denom) < 1e-6) continue;
+      const w1 = ((t.b[2] - t.c[2]) * (x - t.c[0]) + (t.c[0] - t.b[0]) * (z - t.c[2])) / denom;
+      if (w1 < -0.02) continue;
+      const w2 = ((t.c[2] - t.a[2]) * (x - t.c[0]) + (t.a[0] - t.c[0]) * (z - t.c[2])) / denom;
+      if (w2 < -0.02) continue;
+      const w3 = 1 - w1 - w2;
+      if (w3 < -0.02) continue;
+      const y = w1 * t.a[1] + w2 * t.b[1] + w3 * t.c[1];
+      const d = refY === null ? 0 : Math.abs(y - refY);
+      if (d < bestDiff && d < 8) {
+        bestDiff = d;
+        bestY = y;
+      }
+    }
+    return bestY;
+  }
+
+  const grooveCells = new Set();
+  const nearGrooveCells = new Set();
+  if (hasGrooveGuidance) {
+    for (const [k, c] of roadCells) {
+      if (sampleGroove(c.x, c.z, c.y) !== null) grooveCells.add(k);
+    }
+    for (const k of grooveCells) {
+      const c = roadCells.get(k);
+      for (let dx = -1; dx <= 1; dx++) {
+        for (let dz = -1; dz <= 1; dz++) {
+          const nk = `${c.gx + dx},${c.gz + dz}`;
+          if (roadCells.has(nk)) nearGrooveCells.add(nk);
+        }
+      }
+    }
+  }
+
   // Seed distEdge = 1 on road edge OR any curb / white-line / barrier cell, and DO NOT propagate through them!
   const isBorderCell = (k) => barrierCells.has(k) || curbCells.has(k) || edgeLineCells.has(k);
   const q = [];
@@ -448,6 +532,20 @@ async function extractCircuit(cfg) {
   }
 
   function findNearestCell(tx, tz) {
+    if (hasGrooveGuidance) {
+      let bestGrooveK = null;
+      let bestGrooveD = Infinity;
+      for (const k of grooveCells) {
+        if (blocked.has(k) || isBorderCell(k)) continue;
+        const c = roadCells.get(k);
+        const d = Math.hypot(c.x - tx, c.z - tz);
+        if (d < bestGrooveD) {
+          bestGrooveD = d;
+          bestGrooveK = k;
+        }
+      }
+      if (bestGrooveK !== null) return bestGrooveK;
+    }
     let bestCleanK = null;
     let bestCleanD = Infinity;
     let bestAnyK = null;
@@ -518,11 +616,14 @@ async function extractCircuit(cfg) {
         if (Math.abs(nb.y - c.y) > 5) continue;
         // Cap distance-from-edge bonus at 3 cells so wide paved runoffs NEVER attract the racing line!
         const effEdge = Math.min(nb.distEdge || 1, 3);
-        const centerPenalty = 1 + 2.2 / (effEdge * effEdge);
+        const centerPenalty = 1 + (hasGrooveGuidance ? 1.8 : 2.2) / (effEdge * effEdge);
+        const groovePenalty = hasGrooveGuidance
+          ? (grooveCells.has(nk) ? 1 : nearGrooveCells.has(nk) ? 2.5 : 30)
+          : 1;
         const wallPenalty = barrierCells.has(nk) ? 800 : 1;
-        const curbPenalty = curbCells.has(nk) ? 140 : 1;
+        const curbPenalty = curbCells.has(nk) ? (hasGrooveGuidance ? 400 : 140) : 1;
         const linePenalty = edgeLineCells.has(nk) ? 12 : 1;
-        const nd = d + step * CELL * centerPenalty * wallPenalty * curbPenalty * linePenalty;
+        const nd = d + step * CELL * centerPenalty * groovePenalty * wallPenalty * curbPenalty * linePenalty;
         if (nd < (dist.get(nk) ?? Infinity)) {
           dist.set(nk, nd);
           prev.set(nk, k);
@@ -662,8 +763,47 @@ async function extractCircuit(cfg) {
         lRight = l;
       }
       const openWidth = lRight - lLeft;
-      if (openWidth >= 5.0 && openWidth <= 20.0) {
-        const shiftL = (lLeft + lRight) * 0.5 * 0.75;
+      let shiftL = 0;
+      if (hasGrooveGuidance) {
+        let gL = null;
+        let gR = null;
+        for (let l = Math.max(-12, lLeft); l <= Math.min(12, lRight); l += 0.5) {
+          const px = cur.x + nrx * l;
+          const pz = cur.z + nrz * l;
+          if (sampleGroove(px, pz, cur.y) !== null) {
+            if (gL === null) gL = l;
+            gR = l;
+          }
+        }
+        if (openWidth >= 6.0 && openWidth <= 18.5) {
+          shiftL = (lLeft + lRight) * 0.5;
+        } else if (openWidth > 18.5) {
+          const leftBounded = lLeft > -11.5;
+          const rightBounded = lRight < 11.5;
+          const gMid = gL !== null ? (gL + gR) * 0.5 : 0;
+          if (leftBounded && !rightBounded) {
+            const cand = lLeft + 6.5;
+            shiftL = gL !== null ? 0.55 * gMid + 0.45 * Math.max(gMid - 2.0, Math.min(gMid + 2.0, cand)) : cand;
+          } else if (rightBounded && !leftBounded) {
+            const cand = lRight - 6.5;
+            shiftL = gL !== null ? 0.55 * gMid + 0.45 * Math.max(gMid - 2.0, Math.min(gMid + 2.0, cand)) : cand;
+          } else if (gL !== null) {
+            shiftL = gMid;
+          }
+        }
+        shiftL = Math.max(-6, Math.min(6, shiftL));
+        const nx = cur.x + nrx * shiftL;
+        const nz = cur.z + nrz * shiftL;
+        if (isCellSafe(nx, nz)) {
+          const ny = sampleAsph(nx, nz, cur.y) ?? cur.y;
+          centered[idx] = {
+            x: Number(nx.toFixed(2)),
+            y: Number(ny.toFixed(2)),
+            z: Number(nz.toFixed(2)),
+          };
+        }
+      } else if (openWidth >= 5.0 && openWidth <= 20.0) {
+        shiftL = (lLeft + lRight) * 0.5 * 0.75;
         const nx = cur.x + nrx * shiftL;
         const nz = cur.z + nrz * shiftL;
         if (isCellSafe(nx, nz)) {
@@ -678,26 +818,55 @@ async function extractCircuit(cfg) {
     }
     for (let i = 0; i < n; i++) out[i] = centered[i];
 
-    // 1 gentle pass of curb-safe smoothing after centering (preserves tight corner geometry)
-    for (let pass = 0; pass < 1; pass++) {
-      const next = out.map((p) => ({ ...p }));
-      for (let i = 1; i < n; i++) {
-        const a = out[(i - 1 + n) % n];
-        const b = out[i];
-        const c = out[(i + 1) % n];
-        const mx = b.x * 0.64 + (a.x + c.x) * 0.18;
-        const mz = b.z * 0.64 + (a.z + c.z) * 0.18;
-        if (!isSegmentSafe(b.x, b.z, mx, mz)) continue;
-        const my = sampleAsph(mx, mz, b.y);
-        if (my !== null) {
-          next[i] = {
-            x: Number(mx.toFixed(2)),
-            y: Number(my.toFixed(2)),
-            z: Number(mz.toFixed(2)),
-          };
+    // Gentle zero-shrinkage Taubin smoothing after centering when groove-guided
+    if (hasGrooveGuidance) {
+      for (let pass = 0; pass < 8; pass++) {
+        for (const w of [0.35, -0.34]) {
+          const next = out.map((p) => ({ ...p }));
+          for (let i = 1; i < n; i++) {
+            const a = out[(i - 1 + n) % n];
+            const b = out[i];
+            const c = out[(i + 1) % n];
+            const mx = b.x + w * (0.5 * (a.x + c.x) - b.x);
+            const mz = b.z + w * (0.5 * (a.z + c.z) - b.z);
+            const wasGroove = nearGrooveCells.has(`${Math.floor(b.x / CELL)},${Math.floor(b.z / CELL)}`);
+            const newNearGroove = nearGrooveCells.has(`${Math.floor(mx / CELL)},${Math.floor(mz / CELL)}`);
+            if (isCellSafe(mx, mz) && (!wasGroove || newNearGroove)) {
+              const my = sampleAsph(mx, mz, b.y);
+              if (my !== null) {
+                next[i] = {
+                  x: Number(mx.toFixed(2)),
+                  y: Number(my.toFixed(2)),
+                  z: Number(mz.toFixed(2)),
+                };
+              }
+            }
+          }
+          for (let i = 0; i < n; i++) out[i] = next[i];
         }
       }
-      for (let i = 0; i < n; i++) out[i] = next[i];
+    } else {
+      // 1 gentle pass of curb-safe smoothing after centering (preserves tight corner geometry)
+      for (let pass = 0; pass < 1; pass++) {
+        const next = out.map((p) => ({ ...p }));
+        for (let i = 1; i < n; i++) {
+          const a = out[(i - 1 + n) % n];
+          const b = out[i];
+          const c = out[(i + 1) % n];
+          const mx = b.x * 0.64 + (a.x + c.x) * 0.18;
+          const mz = b.z * 0.64 + (a.z + c.z) * 0.18;
+          if (!isSegmentSafe(b.x, b.z, mx, mz)) continue;
+          const my = sampleAsph(mx, mz, b.y);
+          if (my !== null) {
+            next[i] = {
+              x: Number(mx.toFixed(2)),
+              y: Number(my.toFixed(2)),
+              z: Number(mz.toFixed(2)),
+            };
+          }
+        }
+        for (let i = 0; i < n; i++) out[i] = next[i];
+      }
     }
   }
 

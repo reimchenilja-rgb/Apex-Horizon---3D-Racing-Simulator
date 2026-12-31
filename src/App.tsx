@@ -16,6 +16,7 @@ import {
   PreloadProgress,
   RacingEngine,
   StartLightState,
+  TopDownTrackMap,
 } from './scene/RacingEngine';
 import { PlayerPaintId } from './scene/carModels';
 import { TimeOfDayMode } from './scene/skyShader';
@@ -27,6 +28,8 @@ import { HudRefHandle, RacingHud } from './components/RacingHud';
 import { StatusModal } from './components/StatusModal';
 import { PhotoModeOverlay } from './components/PhotoModeOverlay';
 import { SettingsModal } from './components/SettingsModal';
+import { IdealLineEditorOverlay } from './components/IdealLineEditorOverlay';
+import type { IdealLineControlPoint } from './sim/idealLineEditor';
 import {
   DEFAULT_GAME_SETTINGS,
   GameSettings,
@@ -69,6 +72,9 @@ export default function App() {
   const [photoFov, setPhotoFov] = useState<number>(42);
   const [settings, setSettings] = useState<GameSettings>(() => loadGameSettings());
   const [settingsOpen, setSettingsOpen] = useState<boolean>(false);
+  const [lineEditorOpen, setLineEditorOpen] = useState<boolean>(false);
+  const [idealLineRevision, setIdealLineRevision] = useState<number>(0);
+  const [topDownMap, setTopDownMap] = useState<TopDownTrackMap | null>(null);
   const [motionBlurEnabled, setMotionBlurEnabled] = useState<boolean>(
     () => loadGameSettings().motionBlurIntensity > 0.001,
   );
@@ -129,6 +135,7 @@ export default function App() {
         },
         onTrackChange: (track) => {
           setReadyTrack(track);
+          setTopDownMap(null);
           const key = isGlbCircuitMode(raceModeRef.current) ? raceModeRef.current : track.config.id;
           setBestLapSec(loadBestLapRecord(key));
         },
@@ -150,6 +157,7 @@ export default function App() {
         onPreloadProgress: (progress) => setPreloadProgress(progress),
         onLineRecordStateChange: (st) => setLineRecordState(st),
         onAiReferenceLapChange: (summary) => setAiReferenceLap(summary),
+        onTopDownMapReady: (map) => setTopDownMap(map),
       },
       autostart,
     );
@@ -161,7 +169,7 @@ export default function App() {
     setRacingLineEnabled(initialSettings.racingLineEnabled);
     setMotionBlurEnabled(initialSettings.motionBlurIntensity > 0.001);
     engine.applyGameSettings(initialSettings);
-    setReadyTrack(engine.track);
+    setReadyTrack(engine.getActiveTrack());
 
     return () => {
       engine.dispose();
@@ -408,6 +416,48 @@ export default function App() {
     [],
   );
 
+  useEffect(() => {
+    engineRef.current?.setInputBlocked(lineEditorOpen);
+  }, [lineEditorOpen]);
+
+  useEffect(() => {
+    if (!lineEditorOpen) return;
+    const engine = engineRef.current;
+    if (!engine) return;
+    setTopDownMap(engine.captureTopDownMapForActiveTrack());
+  }, [lineEditorOpen, readyTrack, raceMode, selectedTrackId]);
+
+  const handleOpenLineEditor = useCallback(() => {
+    const engine = engineRef.current;
+    if (!engine) return;
+    if (phase === 'playing') {
+      engine.pauseRace();
+    }
+    setReadyTrack(engine.getActiveTrack());
+    setLineEditorOpen(true);
+  }, [phase]);
+
+  const handleSaveIdealLine = useCallback((controlPoints: IdealLineControlPoint[]) => {
+    const engine = engineRef.current;
+    if (!engine) return;
+    engine.saveCustomIdealLineForActiveTrack(controlPoints);
+    setReadyTrack(engine.getActiveTrack());
+    setIdealLineRevision((r) => r + 1);
+  }, []);
+
+  const handleResetIdealLine = useCallback(() => {
+    const engine = engineRef.current;
+    if (!engine) return;
+    engine.resetCustomIdealLineForActiveTrack();
+    setReadyTrack(engine.getActiveTrack());
+    setIdealLineRevision((r) => r + 1);
+  }, []);
+
+  const activeCircuitKey =
+    engineRef.current?.getActiveCircuitKey() ??
+    (isGlbCircuitMode(raceMode) ? raceMode : selectedTrackId);
+  const hasCustomIdeal = Boolean(readyTrack?.hasCustomIdealLine) && idealLineRevision >= 0;
+
   return (
     <div className="relative w-screen h-screen overflow-hidden bg-[#030406]">
       {/* Dedicated isolated WebGL canvas mount */}
@@ -428,7 +478,8 @@ export default function App() {
           timeOfDay={timeOfDay}
           bestLapSec={bestLapSec}
           preloadDone={preloadProgress.done}
-          settingsOpen={settingsOpen}
+          settingsOpen={settingsOpen || lineEditorOpen}
+          hasCustomIdealLine={hasCustomIdeal}
           onSetTitleStep={handleSetTitleStep}
           onSelectLanguage={handleSelectLanguage}
           onSelectCar={handleSelectCar}
@@ -438,6 +489,7 @@ export default function App() {
           onSelectTimeOfDay={handleSelectTimeOfDay}
           onOrbitTitleCamera={handleOrbitTitleCamera}
           onOpenSettings={() => setSettingsOpen(true)}
+          onOpenLineEditor={handleOpenLineEditor}
           onStart={handleStart}
         />
       )}
@@ -476,6 +528,8 @@ export default function App() {
           onToggleRacingLine={handleToggleRacingLine}
           onToggleMotionBlur={handleToggleMotionBlur}
           onOpenSettings={() => setSettingsOpen(true)}
+          hasCustomIdealLine={hasCustomIdeal}
+          onOpenLineEditor={handleOpenLineEditor}
           onResetCar={handleResetCar}
           onRepairCar={handleRepairCar}
           onPause={handlePause}
@@ -501,7 +555,7 @@ export default function App() {
       )}
 
       {/* Pause & Finish Status Modals */}
-      {!photoMode && !settingsOpen && (
+      {!photoMode && !settingsOpen && !lineEditorOpen && (
         <StatusModal
           language={language}
           phase={phase}
@@ -512,11 +566,26 @@ export default function App() {
               : (readyTrack?.config.name ?? 'ALPINE GP')
           }
           finishSnapshot={finishSnapshot}
+          hasCustomIdealLine={hasCustomIdeal}
           onResume={handleResume}
           onRestart={handleStart}
           onReturnTitle={handleReturnTitle}
           onEnterPhotoMode={handleEnterPhotoMode}
           onOpenSettings={() => setSettingsOpen(true)}
+          onOpenLineEditor={handleOpenLineEditor}
+        />
+      )}
+
+      {/* 2D Ideal Line Editor Overlay */}
+      {readyTrack && (
+        <IdealLineEditorOverlay
+          open={lineEditorOpen}
+          track={readyTrack}
+          trackId={activeCircuitKey}
+          topDownMap={topDownMap}
+          onSave={handleSaveIdealLine}
+          onReset={handleResetIdealLine}
+          onClose={() => setLineEditorOpen(false)}
         />
       )}
 

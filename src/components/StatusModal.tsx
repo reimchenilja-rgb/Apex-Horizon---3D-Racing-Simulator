@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react';
-import { Camera, SlidersHorizontal, Tv } from 'lucide-react';
+import { Camera, Route, SlidersHorizontal, Tv } from 'lucide-react';
 import { formatLapTime, GamePhase, RaceFinishSnapshot, RaceMode } from '../sim/raceState';
 import { GLB_CIRCUIT_CONFIGS, isGlbCircuitMode } from '../scene/glbCircuitWorld';
 import { LanguageCode, TRANSLATIONS } from '../sim/i18n';
@@ -10,11 +10,13 @@ interface StatusModalProps {
   raceMode?: RaceMode;
   trackName?: string;
   finishSnapshot: RaceFinishSnapshot | null;
+  hasCustomIdealLine?: boolean;
   onResume: () => void;
   onRestart: () => void;
   onReturnTitle: () => void;
   onEnterPhotoMode?: () => void;
   onOpenSettings?: () => void;
+  onOpenLineEditor?: () => void;
 }
 
 export const StatusModal: React.FC<StatusModalProps> = ({
@@ -23,11 +25,13 @@ export const StatusModal: React.FC<StatusModalProps> = ({
   raceMode,
   trackName = 'ALPINE GP',
   finishSnapshot,
+  hasCustomIdealLine = false,
   onResume,
   onRestart,
   onReturnTitle,
   onEnterPhotoMode,
   onOpenSettings,
+  onOpenLineEditor,
 }) => {
   const t = TRANSLATIONS[language].status;
   const [tvFullscreen, setTvFullscreen] = useState(false);
@@ -135,6 +139,26 @@ export const StatusModal: React.FC<StatusModalProps> = ({
               className="btn-dyn-primary w-full py-3 px-5 text-white font-display font-bold text-sm uppercase tracking-[0.14em] cursor-pointer"
             >
               {t.resume}
+            </button>
+          )}
+
+          {!isFinish && onOpenLineEditor && (
+            <button
+              type="button"
+              data-testid="pause-ideal-line-editor"
+              onClick={(e) => {
+                e.currentTarget.blur();
+                onOpenLineEditor();
+              }}
+              className="btn-dyn-secondary w-full py-2.5 px-5 bg-[#151d2d] hover:bg-[#1d283d] text-slate-100 font-display font-bold text-xs uppercase tracking-[0.14em] border border-emerald-400/35 cursor-pointer flex items-center justify-center gap-2"
+            >
+              <Route className="w-4 h-4 text-[#34d399]" />
+              <span>2D Ideallinien-Editor</span>
+              {hasCustomIdealLine && (
+                <span className="ml-1 px-1.5 py-0.5 rounded bg-emerald-500/20 border border-emerald-400/50 text-[9px] font-mono-tech text-emerald-300">
+                  AKTIV
+                </span>
+              )}
             </button>
           )}
 

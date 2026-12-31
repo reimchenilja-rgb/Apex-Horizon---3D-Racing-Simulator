@@ -855,7 +855,13 @@ export function stepSubstep(
   let proj: TrackProjection | null = null;
   let groundSample: OpenWorldGroundSample | null = null;
   if (openWorld) {
-    groundSample = openWorld.sampleGround(s.x, s.z, s.y);
+    const rawGround = openWorld.sampleGround(s.x, s.z, Number.isFinite(s.y) ? s.y : 0);
+    groundSample = {
+      surface: rawGround.surface,
+      groundY: Number.isFinite(rawGround.groundY) ? rawGround.groundY : Number.isFinite(s.y) ? s.y : 0,
+      slopeX: Number.isFinite(rawGround.slopeX) ? rawGround.slopeX : 0,
+      slopeZ: Number.isFinite(rawGround.slopeZ) ? rawGround.slopeZ : 0,
+    };
     s.surface = groundSample.surface;
     proj = track.project(s.x, s.z, s.trackHintIndex);
     s.trackHintIndex = proj.sampleIndex;
@@ -1746,9 +1752,14 @@ export function stepSubstep(
 
   let postProj: TrackProjection;
   if (openWorld) {
-    const postGround = openWorld.sampleGround(s.x, s.z, s.y);
-    s.surface = postGround.surface;
     const splineProj = track.project(s.x, s.z, s.trackHintIndex);
+    const fallbackTrackY = Number.isFinite(splineProj.sample.y) ? splineProj.sample.y : 0;
+    const queryRefY = Number.isFinite(s.y) ? s.y : fallbackTrackY;
+    const postGround = openWorld.sampleGround(s.x, s.z, queryRefY);
+    const safeGroundY = Number.isFinite(postGround.groundY) ? postGround.groundY : fallbackTrackY;
+    const safeSlopeX = Number.isFinite(postGround.slopeX) ? postGround.slopeX : 0;
+    const safeSlopeZ = Number.isFinite(postGround.slopeZ) ? postGround.slopeZ : 0;
+    s.surface = postGround.surface;
     s.trackHintIndex = splineProj.sampleIndex;
     s.trackT = splineProj.t;
     s.lateralOffset = splineProj.lateralOffset;
@@ -1766,10 +1777,12 @@ export function stepSubstep(
       const dx = pfx * fwdOff + prx * latOff;
       const dz = pfz * fwdOff + prz * latOff;
       if (openWorld.sampleGroundPure) {
-        const hit = openWorld.sampleGroundPure(s.x + dx, s.z + dz, postGround.groundY);
-        if (hit) return { y: hit.groundY, dx, dz };
+        const hit = openWorld.sampleGroundPure(s.x + dx, s.z + dz, safeGroundY);
+        if (hit && Number.isFinite(hit.groundY)) {
+          return { y: hit.groundY, dx, dz };
+        }
       }
-      return { y: postGround.groundY + postGround.slopeX * dx + postGround.slopeZ * dz, dx, dz };
+      return { y: safeGroundY + safeSlopeX * dx + safeSlopeZ * dz, dx, dz };
     };
 
     const rawW = [
@@ -1784,9 +1797,9 @@ export function stepSubstep(
     const downFilter = 1 - Math.exp(-36 * dt);
     const upFilter = 1 - Math.exp(-80 * dt);
     for (let i = 0; i < 4; i++) {
-      const slopeAllow = Math.abs(postGround.slopeX * rawW[i].dx + postGround.slopeZ * rawW[i].dz) + ch.maxCurbSpikeM;
+      const slopeAllow = Math.abs(safeSlopeX * rawW[i].dx + safeSlopeZ * rawW[i].dz) + ch.maxCurbSpikeM;
       const clampedY = rawAvg + clampAbs(rawW[i].y - rawAvg, slopeAllow);
-      const prevWY = s.wheelGroundY[i];
+      const prevWY = Number.isFinite(s.wheelGroundY[i]) ? s.wheelGroundY[i] : clampedY;
       const alpha = clampedY > prevWY + 0.012 ? upFilter : downFilter;
       s.wheelGroundY[i] = prevWY + (clampedY - prevWY) * alpha;
     }
@@ -1804,6 +1817,13 @@ export function stepSubstep(
 
     const targetRoadPitch = Math.max(-0.42, Math.min(0.42, -Math.atan2(yFront - yRear, spec.wheelbaseM)));
     const targetRoadRoll = Math.max(-0.26, Math.min(0.26, Math.atan2(yLeft - yRight, spec.trackWidthM)));
+
+    if (!Number.isFinite(s.roadPitchRad)) s.roadPitchRad = 0;
+    if (!Number.isFinite(s.roadPitchVel)) s.roadPitchVel = 0;
+    if (!Number.isFinite(s.roadRollRad)) s.roadRollRad = 0;
+    if (!Number.isFinite(s.roadRollVel)) s.roadRollVel = 0;
+    if (!Number.isFinite(s.y)) s.y = safeGroundY;
+    if (!Number.isFinite(s.vy)) s.vy = 0;
 
     [s.roadPitchRad, s.roadPitchVel] = stepCriticallyDamped(
       s.roadPitchRad,
@@ -1836,7 +1856,7 @@ export function stepSubstep(
     const sinUp = Math.sin(-s.roadPitchRad);
     const sinLeftUp = Math.sin(s.roadRollRad);
     const minWheelRootY = Math.max(
-      postGround.groundY,
+      safeGroundY,
       yFL - lf * sinUp - halfTrack * sinLeftUp,
       yFR - lf * sinUp + halfTrack * sinLeftUp,
       yRL + lr * sinUp - halfTrack * sinLeftUp,
@@ -1846,9 +1866,10 @@ export function stepSubstep(
       rawW[2].y + lr * sinUp - halfTrack * sinLeftUp,
       rawW[3].y + lr * sinUp + halfTrack * sinLeftUp,
     );
-    if (s.y < minWheelRootY) {
-      s.y = minWheelRootY;
-      if (s.vy < 0) s.vy = 0;
+    const safeMinY = Number.isFinite(minWheelRootY) ? minWheelRootY : safeGroundY;
+    if (!Number.isFinite(s.y) || s.y < safeMinY) {
+      s.y = safeMinY;
+      if (!Number.isFinite(s.vy) || s.vy < 0) s.vy = 0;
     }
 
     postProj = {
@@ -1891,17 +1912,25 @@ export function stepSubstep(
       dt,
       ch.maxRoadAngVelRad,
     );
+    const safeProjY = Number.isFinite(postProj.groundY)
+      ? postProj.groundY
+      : Number.isFinite(postProj.sample.y)
+        ? postProj.sample.y
+        : 0;
+    if (!Number.isFinite(s.y)) s.y = safeProjY;
+    if (!Number.isFinite(s.vy)) s.vy = 0;
+
     [s.y, s.vy] = stepCriticallyDamped(
       s.y,
       s.vy,
-      postProj.groundY,
+      safeProjY,
       ch.roadHeightFreqRad,
       ch.dampingRatio,
       dt,
     );
-    if (s.y < postProj.groundY) {
-      s.y = postProj.groundY;
-      if (s.vy < 0) s.vy = 0;
+    if (!Number.isFinite(s.y) || s.y < safeProjY) {
+      s.y = safeProjY;
+      if (!Number.isFinite(s.vy) || s.vy < 0) s.vy = 0;
     }
     s.wheelGroundY[0] = s.y;
     s.wheelGroundY[1] = s.y;
@@ -2600,6 +2629,10 @@ function buildAiSpeedProfile(track: RaceTrack, spec: CarSpec): AiSpeedProfile {
 /**
  * Returns the cached deterministic two-pass AI speed profile for a given RaceTrack and CarSpec.
  */
+export function invalidateAiSpeedProfile(track: RaceTrack): void {
+  aiSpeedProfileCache.delete(track);
+}
+
 export function getAiSpeedProfile(track: RaceTrack, spec: CarSpec): AiSpeedProfile {
   let bySpec = aiSpeedProfileCache.get(track);
   if (!bySpec) {
@@ -2774,9 +2807,9 @@ export function computeAiControls(
   const ahead12AbsK = Math.max(Math.abs(brake12.racingLineCurvature), brake12.racingLineAbsCurvature * 0.90);
   const ahead28AbsK = Math.max(Math.abs(entry28.racingLineCurvature), entry28.racingLineAbsCurvature * 0.90);
   const localCurv = Math.max(currAbsK, ahead12AbsK);
-  const rawLookahead = Math.max(8.2, Math.min(30, 8.8 + ai.speedMs * 0.27));
-  const cornerTighten = 1 / (1 + localCurv * 86);
-  const minLookahead = localCurv > 0.030 ? 6.4 : localCurv > 0.018 ? 7.4 : 8.6;
+  const rawLookahead = Math.max(8.2, Math.min(30.0, 8.8 + ai.speedMs * 0.28));
+  const cornerTighten = 1 / (1 + localCurv * 68);
+  const minLookahead = Math.max(6.4, 8.6 - Math.min(2.2, localCurv * 70));
   let lookaheadMeters = Math.max(minLookahead, rawLookahead * cornerTighten);
   const lookT = (ai.trackT + lookaheadMeters / track.totalLength) % 1;
   let targetSample = track.sampleAt(lookT);
@@ -2793,11 +2826,13 @@ export function computeAiControls(
       ? Math.min(1, ai.speedMs / 10.5)
       : Math.min(1, Math.max(0, (ai.speedMs - 5.0) / 23.0));
 
-  // Keep distinct driver lines on straights and gentle sweepers, converging cleanly onto the racing line in real corners
-  const tightHairpinFade = Math.max(0, Math.min(1, (cornerCurvMax - 0.008) / 0.009));
-  const laneSpreadFloor = profile.personality === 'smooth' ? 0.10 : 0.06;
-  const laneSpreadWeight =
-    (1 - tightHairpinFade) * Math.max(laneSpreadFloor, 1 - Math.min(0.94, cornerCurvMax * 110));
+  // Keep distinct driver lines on straights and retain a subtle personal lane offset through corners,
+  // tapering smoothly in tight hairpins so 5-7 cars don't collapse onto a single-file rail
+  const tightHairpinFade = Math.max(0, Math.min(1, (cornerCurvMax - 0.018) / 0.022));
+  const styleFade = Math.max(0, Math.min(1, (cornerCurvMax - 0.008) / 0.009));
+  const straightSpreadWeight = Math.max(0, 1 - Math.min(1, cornerCurvMax * 78));
+  const cornerBaseFloor = (profile.personality === 'smooth' ? 0.28 : 0.22) * (1 - tightHairpinFade * 0.45);
+  const laneSpreadWeight = Math.max(cornerBaseFloor, straightSpreadWeight);
 
   // Multi-harmonic natural human line drift (varies gently around the circuit, scaled by difficulty & driver)
   const humanLineVar =
@@ -2817,22 +2852,49 @@ export function computeAiControls(
   const apexSign = targetSample.racingLineCurvature > 0.005 ? 1 : targetSample.racingLineCurvature < -0.005 ? -1 : 0;
   let styleCornerBias = 0;
   if (profile.personality === 'apex') {
-    styleCornerBias = apexSign * 0.35 * (1 - tightHairpinFade);
+    styleCornerBias = apexSign * 0.35 * (1 - styleFade);
   } else if (profile.personality === 'latebraker') {
+    const straightApproachFade = Math.max(
+      0,
+      Math.min(1, (0.0095 - Math.abs(currSample.curvature)) / 0.0045),
+    );
     const entryPhase = Math.abs(upcomingCurv) > Math.abs(currSample.racingLineCurvature) + 0.003;
-    styleCornerBias = entryPhase
-      ? -upcomingSign * 0.45 * (1 - tightHairpinFade)
-      : apexSign * 0.40 * (1 - tightHairpinFade);
+    const outsideEntry = entryPhase ? -upcomingSign * 0.30 * straightApproachFade : 0;
+    const insideApex = apexSign * 0.38 * (1 - straightApproachFade);
+    styleCornerBias = (outsideEntry + insideApex) * (1 - styleFade);
   } else if (cornerCurvMax < 0.011) {
-    styleCornerBias = -apexSign * 0.25 * (1 - tightHairpinFade);
+    styleCornerBias = -apexSign * 0.25 * (1 - styleFade);
   }
 
   const idealMult =
-    profile.personality === 'apex' ? 1.04 : profile.personality === 'latebraker' ? 0.94 : 0.95;
+    profile.personality === 'apex' ? 0.96 : profile.personality === 'latebraker' ? 0.88 : 0.90;
   const prefWeight =
     profile.personality === 'latebraker' ? 1.0 : profile.personality === 'smooth' ? 0.92 : 0.86;
+  const turnDirSetup = upcomingSign !== 0 ? upcomingSign : apexSign;
+  const isPreCornerOutsideSwing =
+    turnDirSetup !== 0 &&
+    targetSample.idealLaneOffset * turnDirSetup < -0.15 &&
+    Math.abs(currSample.curvature) < 0.010;
+  const effectiveIdealOffset =
+    targetSample.idealLaneOffset * idealMult * (isPreCornerOutsideSwing ? 0.78 : 1.0);
+  const driverBaseLane = (profile.preferredLane * prefWeight + slotTrait.laneBiasM) * laneSpreadWeight;
+  const customMaxLane = Math.max(
+    maxLaneOffset,
+    Math.min(track.trackHalfWidth - 1.35, track.trackHalfWidth * 0.80),
+  );
   let baseLine: number;
-  if (refLap) {
+  if (track.hasCustomIdealLine) {
+    const customLatLook = targetSample.idealLaneOffset;
+    const customLatAhead = track.sampleAt((lookT + 8.0 / track.totalLength) % 1).idealLaneOffset;
+    const customLatSmooth = Math.max(
+      -customMaxLane,
+      Math.min(customMaxLane, customLatLook * 0.72 + customLatAhead * 0.28),
+    );
+    baseLine =
+      customLatSmooth +
+      profile.preferredLane * laneSpreadWeight * 0.14 +
+      humanLineVar * 0.22;
+  } else if (refLap) {
     // Smooth spatial blend along the recorded player line so steering never zigzags
     const refLatLook = sampleAiRefLateralOffset(refLap, lookT);
     const refLatAhead = sampleAiRefLateralOffset(
@@ -2849,8 +2911,8 @@ export function computeAiControls(
       humanLineVar * 0.35;
   } else {
     baseLine =
-      targetSample.idealLaneOffset * idealMult +
-      (profile.preferredLane * prefWeight + slotTrait.laneBiasM) * laneSpreadWeight +
+      effectiveIdealOffset +
+      driverBaseLane +
       styleCornerBias +
       humanLineVar;
   }
@@ -2862,7 +2924,9 @@ export function computeAiControls(
     const rejoinBlend = offTrack
       ? 0.88
       : Math.min(0.75, (absLat - track.trackHalfWidth * 0.84) / (track.trackHalfWidth * 0.16));
-    const safeTarget = Math.max(-maxLaneOffset * 0.5, Math.min(maxLaneOffset * 0.5, targetSample.idealLaneOffset * 0.3));
+    const safeTarget = track.hasCustomIdealLine
+      ? Math.max(-maxLaneOffset * 0.75, Math.min(maxLaneOffset * 0.75, targetSample.idealLaneOffset * 0.7))
+      : Math.max(-maxLaneOffset * 0.5, Math.min(maxLaneOffset * 0.5, targetSample.idealLaneOffset * 0.3));
     desiredLane = desiredLane * (1 - rejoinBlend) + safeTarget * rejoinBlend;
   }
 
@@ -2938,12 +3002,17 @@ export function computeAiControls(
     if (Math.abs(splineAhead) > 62) continue;
 
     // Longitudinal distance along track forward (more stable than yaw-affected car forward in corners)
-    const ahead = dx * trackTx + dz * trackTz;
+    let ahead = dx * trackTx + dz * trackTz;
     if (Math.abs(splineAhead - ahead) > 22) continue;
+    // In >90° hairpins, straight-line projection onto our tangent underestimates distance along the arc
+    if (Math.abs(splineAhead) < 28 && cornerCurvMax > 0.022 && splineAhead > 0 && ahead < splineAhead * 0.80) {
+      ahead = splineAhead;
+    }
     if (ahead >= -20.0 && ahead <= 20.0) {
       nearbyPackCount++;
     }
-    const otherSpeedAlong = other.vx * trackTx + other.vz * trackTz;
+    const otherSample = track.sampleAt(other.trackT);
+    const otherSpeedAlong = other.vx * otherSample.tx + other.vz * otherSample.tz;
     const aiSpeedAlong = ai.vx * trackTx + ai.vz * trackTz;
     const closingSpeed = aiSpeedAlong - otherSpeedAlong; // + means AI is closing in
     const latDiffCurrent = other.lateralOffset - ai.lateralOffset;
@@ -3019,7 +3088,8 @@ export function computeAiControls(
       !holdInDraft &&
       ahead >= 1.5 &&
       ahead <= effPassRange &&
-      (absLatDesired < 3.05 || absLatCurrent < 2.85) &&
+      (absLatCurrent < 3.05 ||
+        (absLatDesired < 3.05 && Math.abs(other.lateralOffset) < track.trackHalfWidth * 0.72 && absLatCurrent < 4.4)) &&
       isCatching;
 
     if (blockingPath) {
@@ -3062,7 +3132,7 @@ export function computeAiControls(
         }
 
         const urgentDist = Math.max(12.5, brakingStopGap + 1.8);
-        if (ahead < urgentDist && effLatCurrent < 2.34 && (closingSpeed > 0.5 || ahead < 6.4)) {
+        if (ahead < urgentDist && effLatCurrent < 2.34 && (closingSpeed > 0.5 || (ahead < 6.2 && closingSpeed > -1.0) || ahead < 4.5)) {
           const distRisk = 1 - Math.max(0, (ahead - 4.8) / Math.max(4.5, urgentDist - 4.8));
           const speedRisk = Math.max(0, closingSpeed - 0.5) * 0.075;
           const risk = Math.min(1, (distRisk * 0.78 + speedRisk) * (0.45 + 0.55 * overlapFactor));
@@ -3234,13 +3304,33 @@ export function computeAiControls(
       }
     }
 
-    // Even in extreme hairpins, chicanes, or hard high-speed braking zones, allow clean evasive shift only if closing fast
-    const inHighSpeedBrakeZone = approachingBrakingZone && ai.speedMs > 34 && currSample.racingLineAbsCurvature > 0.002;
+    // Even in sharp corners, chicanes, or hard high-speed/downhill braking zones, allow clean evasive shift only if closing fast
+    const inSharpCorner = cornerCurvMax > 0.016 || Math.abs(upcomingCurv) > 0.018;
+    const isDownhillBrakeZone = approachingBrakingZone && currSample.ty < -0.025 && ai.speedMs > 28;
+    const inHighSpeedBrakeZone =
+      approachingBrakingZone &&
+      ai.speedMs > 30 &&
+      (currAbsK > 0.002 || ahead12AbsK > 0.004 || ahead28AbsK > 0.008 || currSample.ty < -0.025);
+    const inChicaneEntry = inChicaneOrHighSpeedEsses && (blockerClosing <= 4.0 || blockerAhead >= 12);
+    const newOutsidePassBlocked =
+      ai.aiPassSide !== bestSide &&
+      cornerTurnSign !== 0 &&
+      bestSide === -cornerTurnSign &&
+      (inSharpCorner ||
+        inHighSpeedBrakeZone ||
+        isDownhillBrakeZone ||
+        ((cornerCurvMax > 0.009 || Math.abs(upcomingCurv) > 0.010) &&
+          (blockerAhead > 11.0 || blockerClosing < 3.0)));
     const canCommitPass =
       bestSide !== 0 &&
+      !newOutsidePassBlocked &&
+      !inChicaneEntry &&
       (!inExtremeHairpin || blockerClosing > 4.5 || blockerAhead < 14) &&
-      (!inChicaneOrHighSpeedEsses || (blockerClosing > 4.0 && blockerAhead < 12)) &&
-      (!inHighSpeedBrakeZone || ai.aiPassSide === bestSide || blockerClosing > 5.0);
+      (!inSharpCorner && !isDownhillBrakeZone
+        ? true
+        : (ai.aiPassSide === bestSide && (cornerTurnSign === 0 || bestSide === cornerTurnSign)) ||
+          (blockerAhead < 12.5 && blockerClosing > 3.5)) &&
+      (!inHighSpeedBrakeZone || ai.aiPassSide === bestSide || (blockerAhead < 15.0 && blockerClosing > 4.0));
 
     if (canCommitPass) {
       if (ai.aiPassSide !== bestSide || ai.aiPassHoldTimer <= 0.25) {
@@ -3262,6 +3352,16 @@ export function computeAiControls(
         // Give the car room to pull out smoothly while closing
         trafficSpeedCap = Math.max(trafficSpeedCap, (blocker.vx * trackTx + blocker.vz * trackTz) + 3.5);
       }
+    } else if (
+      ai.aiPassSide !== 0 &&
+      inSharpCorner &&
+      cornerTurnSign !== 0 &&
+      ai.aiPassSide === -cornerTurnSign &&
+      (!blocker || blockerAhead > 10.5)
+    ) {
+      // Release an outside-pass hold approaching a sharp corner so the car turns into the apex cleanly
+      ai.aiPassHoldTimer = 0;
+      ai.aiPassSide = 0;
     }
   }
 
@@ -3302,6 +3402,9 @@ export function computeAiControls(
       pursuerBehind !== null &&
       defTurnSign !== 0 &&
       cornerCurvMax < 0.014 &&
+      currAbsK < 0.006 &&
+      brake12.racingLineCurvature * defTurnSign >= -0.002 &&
+      entry28.racingLineCurvature * defTurnSign >= -0.002 &&
       Math.abs(defSample.racingLineCurvature) > Math.abs(currSample.racingLineCurvature) + 0.003
     ) {
       ai.aiDefendSide = defTurnSign;
@@ -3313,8 +3416,11 @@ export function computeAiControls(
         -maxLaneOffset * 0.72,
         Math.min(maxLaneOffset * 0.72, ai.aiDefendSide * Math.min(2.4, track.trackHalfWidth * 0.28)),
       );
-      // Safety abort: never chop across a car that got alongside or already holds the inside lane
-      let insideOccupied = anyCarAlongside || currAbsK > 0.012;
+      // Safety abort: never chop across a car that got alongside, holds the inside lane, or into an opposite-turn chicane
+      let insideOccupied =
+        anyCarAlongside ||
+        currAbsK > 0.012 ||
+        targetSample.racingLineCurvature * ai.aiDefendSide < -0.005;
       if (!insideOccupied) {
         for (let i = 0; i < otherCars.length; i++) {
           const other = otherCars[i];
@@ -3350,10 +3456,21 @@ export function computeAiControls(
     overtakeMaxLane,
     track.trackHalfWidth - (cornerCurvMax > 0.011 ? 2.0 : 1.65),
   );
+  const cornerTurnSign3C =
+    Math.abs(targetSample.racingLineCurvature) > 0.0045
+      ? Math.sign(targetSample.racingLineCurvature)
+      : Math.abs(currSample.racingLineCurvature) > 0.0045
+        ? Math.sign(currSample.racingLineCurvature)
+        : upcomingSign;
+  const outsideEdgeLimit3C =
+    cornerCurvMax > 0.008 && cornerTurnSign3C !== 0
+      ? Math.min(sideBySideSafeEdge, maxLaneOffset * 0.80)
+      : sideBySideSafeEdge;
   const sideBySideSep = cornerCurvMax > 0.008 ? 3.10 : 2.92;
-  let leftWallLat = -sideBySideSafeEdge;
-  let rightWallLat = sideBySideSafeEdge;
+  let leftWallLat = cornerTurnSign3C > 0 ? -outsideEdgeLimit3C : -sideBySideSafeEdge;
+  let rightWallLat = cornerTurnSign3C < 0 ? outsideEdgeLimit3C : sideBySideSafeEdge;
   let hasSideBySide = false;
+  let holdingParallelAhead = false;
   for (let i = 0; i < otherCars.length; i++) {
     const other = otherCars[i];
     if (other.id === ai.id) continue;
@@ -3364,9 +3481,18 @@ export function computeAiControls(
     const dx = other.x - ai.x;
     const dz = other.z - ai.z;
     const ahead = dx * trackTx + dz * trackTz;
+    const latDiff = other.lateralOffset - ai.lateralOffset; // + means other is to our right
+    if (ahead <= -6.0 && ahead >= -13.5 && Math.abs(latDiff) >= 1.5 && Math.abs(latDiff) < 3.8 && other.speedMs >= ai.speedMs - 4.5) {
+      holdingParallelAhead = true;
+      if (latDiff > 0) {
+        rightWallLat = Math.min(rightWallLat, other.lateralOffset - 2.75);
+      } else {
+        leftWallLat = Math.max(leftWallLat, other.lateralOffset + 2.75);
+      }
+      continue;
+    }
     if (ahead <= -6.0 || ahead >= 7.2) continue;
 
-    const latDiff = other.lateralOffset - ai.lateralOffset; // + means other is to our right
     if (Math.abs(latDiff) < 3.8) {
       hasSideBySide = true;
       if (latDiff >= 0) {
@@ -3377,9 +3503,33 @@ export function computeAiControls(
     }
   }
 
-  if (hasSideBySide) {
+  if ((hasSideBySide || holdingParallelAhead) && !offTrack && !isWallWedged && !activePassManeuver) {
+    const parallelHoldBlend = hasSideBySide ? 0.76 : 0.62;
+    desiredLane = desiredLane * (1 - parallelHoldBlend) + ai.lateralOffset * parallelHoldBlend;
+  }
+
+  let outsidePinched = false;
+  if (hasSideBySide || holdingParallelAhead) {
     if (leftWallLat <= rightWallLat) {
       desiredLane = Math.max(leftWallLat, Math.min(rightWallLat, desiredLane));
+      if (cornerCurvMax > 0.008 && cornerTurnSign3C !== 0) {
+        if (cornerTurnSign3C > 0 && desiredLane <= -outsideEdgeLimit3C + 0.15) {
+          outsidePinched = true;
+        } else if (cornerTurnSign3C < 0 && desiredLane >= outsideEdgeLimit3C - 0.15) {
+          outsidePinched = true;
+        }
+      }
+    } else if (cornerCurvMax > 0.008 && cornerTurnSign3C !== 0) {
+      // Hold the safe outside edge instead of being pushed outward into the wall
+      if (cornerTurnSign3C > 0 && ai.lateralOffset < 0) {
+        desiredLane = -outsideEdgeLimit3C;
+        outsidePinched = true;
+      } else if (cornerTurnSign3C < 0 && ai.lateralOffset > 0) {
+        desiredLane = outsideEdgeLimit3C;
+        outsidePinched = true;
+      } else {
+        desiredLane = (leftWallLat + rightWallLat) * 0.5;
+      }
     } else {
       // Pinched 3-wide: hold exact center between the two flanking cars
       desiredLane = (leftWallLat + rightWallLat) * 0.5;
@@ -3387,9 +3537,10 @@ export function computeAiControls(
   }
   const isPinchedSideBySide =
     hasSideBySide &&
-    (leftWallLat > rightWallLat - 0.35 || Math.abs(desiredLane) > sideBySideSafeEdge - 0.25);
+    (leftWallLat > rightWallLat - 0.35 || Math.abs(desiredLane) > sideBySideSafeEdge - 0.25 || outsidePinched);
 
-  const corridorLimit = activePassManeuver || hasSideBySide ? overtakeMaxLane : maxLaneOffset;
+  const baseCorridor = activePassManeuver || hasSideBySide ? overtakeMaxLane : maxLaneOffset;
+  const corridorLimit = track.hasCustomIdealLine ? Math.max(baseCorridor, customMaxLane) : baseCorridor;
   desiredLane = Math.max(-corridorLimit, Math.min(corridorLimit, desiredLane));
 
   // Wall-scrape unhook steering override: steer away from barrier if grinding edge
@@ -3398,26 +3549,28 @@ export function computeAiControls(
   }
 
   // Smoothly rate-limited lateral lane transition:
-  // Fast response for close collision evasion, inward edge-rejoin, and rapid chicane ideal-line reversals
+  // Fast response for close collision evasion and inward edge-rejoin, calmer tracking for ideal-line swings
   const idealSwing = Math.abs(targetSample.idealLaneOffset - currSample.idealLaneOffset);
   const fastIdealTracking =
-    !activePassManeuver && !activeDefense && !hasSideBySide && idealSwing > 0.75;
+    !activePassManeuver && !activeDefense && !hasSideBySide && !holdingParallelAhead && idealSwing > 1.05;
   const returningInward =
     absLat > track.trackHalfWidth * 0.70 && Math.abs(desiredLane) < Math.abs(ai.aiLaneOffset);
   const laneDampRate = fastIdealTracking
-    ? 8.4
+    ? 6.4
     : hasCloseEvasion || hasSideBySide || returningInward
       ? 7.8
       : activePassManeuver
         ? 5.8
-        : activeDefense
-          ? 3.8
-          : 5.2;
+        : holdingParallelAhead
+          ? 3.2
+          : activeDefense
+            ? 3.8
+            : 4.4;
   const laneDamp = 1 - Math.exp(-laneDampRate * dt);
   const rawLaneDelta = (desiredLane - ai.aiLaneOffset) * laneDamp;
-  const normalLatRateMs = Math.max(4.4, Math.min(6.4, ai.speedMs * 0.14));
+  const normalLatRateMs = Math.max(3.8, Math.min(5.6, ai.speedMs * 0.12));
   const maxLatRateMs = fastIdealTracking
-    ? Math.max(normalLatRateMs, 7.2)
+    ? Math.max(normalLatRateMs, 5.8)
     : returningInward
       ? 9.2
       : hasCloseEvasion
@@ -3436,28 +3589,33 @@ export function computeAiControls(
   const maxStepDelta = maxLatRateMs * dt;
   const clampedDelta = Math.max(-maxStepDelta, Math.min(maxStepDelta, rawLaneDelta));
   ai.aiLaneOffset += clampedDelta;
-  ai.aiLaneOffset = Math.max(-overtakeMaxLane, Math.min(overtakeMaxLane, ai.aiLaneOffset));
+  const finalLaneCap = track.hasCustomIdealLine ? Math.max(overtakeMaxLane, customMaxLane) : overtakeMaxLane;
+  ai.aiLaneOffset = Math.max(-finalLaneCap, Math.min(finalLaneCap, ai.aiLaneOffset));
 
-  // Shorten Pure Pursuit lookahead slightly during low/medium-speed close evasion for crisp dodging,
-  // while keeping >= 0.58s lookahead at high speed so fast lane changes stay critically damped (zero overshoot)
-  if (hasCloseEvasion) {
-    const minDampedLookahead = Math.max(8.0, ai.speedMs * 0.58);
-    lookaheadMeters = Math.max(minDampedLookahead, lookaheadMeters * 0.78);
+  // Smoothly ramp Pure Pursuit lookahead to stay critically damped when off target line,
+  // entering downhill braking/corner zones, or executing high-speed evasion (no step cliffs).
+  const evasionHighSpeedT = hasCloseEvasion ? Math.max(0, Math.min(1, (ai.speedMs - 24) / 22)) : 0;
+  if (hasCloseEvasion && evasionHighSpeedT < 0.5) {
+    const dodgeScale = 0.80 + 0.20 * (evasionHighSpeedT * 2);
+    lookaheadMeters = Math.max(6.4, lookaheadMeters * dodgeScale);
     targetSample = track.sampleAt((ai.trackT + lookaheadMeters / track.totalLength) % 1);
   }
-  // Critically damp Pure Pursuit intercept angle when far off target line in corners
-  // or entering downhill braking/corner zones (prevents pendulum whips off the opposite track edge)
   const laneInterceptErr = Math.abs(ai.lateralOffset - ai.aiLaneOffset);
-  const downhillCornerDamp =
-    currSample.ty < -0.025 && (approachingBrakingZone || localCurv > 0.005) && ai.speedMs > 32 && !offTrack;
-  if ((laneInterceptErr > 1.0 && ai.speedMs > 18 && !offTrack) || downhillCornerDamp) {
-    const dampBonusM = Math.min(
-      11.0,
-      Math.max(0, laneInterceptErr - 1.0) * 2.6 + (downhillCornerDamp ? 3.5 : 0),
+  const errDampT =
+    !offTrack && ai.speedMs > 18 ? Math.max(0, Math.min(1, (laneInterceptErr - 0.90) / 1.60)) : 0;
+  const downhillT =
+    !offTrack && ai.speedMs > 28 && (approachingBrakingZone || localCurv > 0.005)
+      ? Math.max(0, Math.min(1, (-currSample.ty - 0.020) / 0.035))
+      : 0;
+  const dampStrength = Math.max(errDampT, downhillT * 0.85, evasionHighSpeedT * 0.65);
+  if (dampStrength > 0.001) {
+    const dampTargetM = Math.min(
+      28.0,
+      Math.max(lookaheadMeters + 5.5 * errDampT + 3.0 * downhillT, ai.speedMs * 0.42),
     );
-    const dampedLookM = Math.min(28.0, Math.max(lookaheadMeters + dampBonusM, ai.speedMs * 0.42));
-    if (dampedLookM > lookaheadMeters) {
-      lookaheadMeters = dampedLookM;
+    const blendedLookM = lookaheadMeters + (dampTargetM - lookaheadMeters) * dampStrength;
+    if (blendedLookM > lookaheadMeters) {
+      lookaheadMeters = blendedLookM;
       targetSample = track.sampleAt((ai.trackT + lookaheadMeters / track.totalLength) % 1);
     }
   }
@@ -3466,13 +3624,51 @@ export function computeAiControls(
   const tz = targetSample.z + targetSample.rz * ai.aiLaneOffset;
   const targetDist = Math.max(6, Math.hypot(tx - ai.x, tz - ai.z));
   const toTargetAngle = Math.atan2(tx - ai.x, tz - ai.z);
-  const headingErr = wrapAngle(toTargetAngle - ai.heading);
+  const forwardSpeedPre = ai.vx * fx + ai.vz * fz;
+  let refHeading = ai.heading;
+  if (!offTrack && forwardSpeedPre > 8.0) {
+    const velHeading = Math.atan2(ai.vx, ai.vz);
+    const bodySlipRad = wrapAngle(velHeading - ai.heading);
+    const slipComp = Math.max(-0.035, Math.min(0.035, bodySlipRad * 0.25));
+    refHeading = wrapAngle(ai.heading + slipComp);
+  }
+  const headingErr = wrapAngle(toTargetAngle - refHeading);
 
-  // Bicycle-model Pure Pursuit + racing-line curvature feedforward with physics understeer gradient (L + K_us * v^2)
+  // Bicycle-model Pure Pursuit + racing-line curvature feedforward + overshoot-only yaw-rate D-damping
   const ppCurvature = (2 * Math.sin(-headingErr)) / targetDist;
   const canUseFeedforward = !offTrack && !hasCloseEvasion && Math.abs(headingErr) < 0.36;
   const ffCurvature = currSample.racingLineCurvature * 0.50 + targetSample.racingLineCurvature * 0.50;
-  const desiredCurvature = canUseFeedforward ? ppCurvature * 0.84 + ffCurvature * 0.16 : ppCurvature;
+  const baseCurv = canUseFeedforward ? ppCurvature * 0.78 + ffCurvature * 0.22 : ppCurvature;
+  const actualYawCurv = ai.speedMs > 12 ? -ai.yawRate / ai.speedMs : 0;
+  const yawOvershoot =
+    canUseFeedforward &&
+    ai.speedMs > 16 &&
+    laneInterceptErr < 1.8 &&
+    Math.sign(actualYawCurv) === Math.sign(baseCurv) &&
+    Math.abs(actualYawCurv) > Math.abs(baseCurv)
+      ? actualYawCurv - baseCurv
+      : 0;
+  const yawDampCurv = Math.max(-0.004, Math.min(0.004, yawOvershoot * 0.16));
+  let desiredCurvature = baseCurv - yawDampCurv;
+  // Guard against brief opposite-sign steering jerks inside a steady same-sign corner when
+  // on asphalt, not dodging/defending, not in genuine oversteer (>= 0.20 rad), and not cutting deep inside
+  if (
+    canUseFeedforward &&
+    !activePassManeuver &&
+    !hasSideBySide &&
+    !activeDefense &&
+    ai.aiPassHoldTimer <= 0 &&
+    laneInterceptErr < 1.5 &&
+    absLat < track.trackHalfWidth * 0.62 &&
+    Math.abs(ai.rearSlipAngleRad) < 0.16 &&
+    currSample.racingLineCurvature * targetSample.racingLineCurvature > 0.00010
+  ) {
+    const turnDir = Math.sign(ffCurvature);
+    const insideCutM = (ai.lateralOffset - ai.aiLaneOffset) * turnDir;
+    if (turnDir !== 0 && desiredCurvature * turnDir < 0 && insideCutM < 0.65) {
+      desiredCurvature *= 0.28;
+    }
+  }
   const muBase = ai.spec.tireGripPeak * HANDLING_CONFIG.tires.globalGripScale;
   // Match vehicle's ESC + Pacejka front-vs-rear slip gradient across all speeds without 2x hairpin over-steering
   const understeerGrad = (HANDLING_CONFIG.assists.escUndersteerGrad + 0.0022) * (1.68 / Math.max(1.2, ai.spec.tireGripPeak));
@@ -3527,15 +3723,36 @@ export function computeAiControls(
 
   // When forced off the optimal racing line (e.g. overtaking/side-by-side outside), tighten speed
   // proportionally to sqrt(racingLineK / centerlineK) and smoothly add braking lead so the car never washes wide.
-  const nominalLaneCurr = refLap
-    ? Math.max(-maxLaneOffset, Math.min(maxLaneOffset, sampleAiRefLateralOffset(refLap, ai.trackT)))
-    : currSample.idealLaneOffset;
-  const offIdealDist = Math.abs(ai.lateralOffset - nominalLaneCurr);
-  const offIdealBlend = Math.max(
-    Math.max(0, Math.min(1, (offIdealDist - 1.9) / 2.6)),
-    activePassManeuver || hasSideBySide ? 0.72 : 0,
+  const nominalLaneCurr = track.hasCustomIdealLine
+    ? currSample.idealLaneOffset
+    : refLap
+      ? Math.max(-maxLaneOffset, Math.min(maxLaneOffset, sampleAiRefLateralOffset(refLap, ai.trackT)))
+      : currSample.idealLaneOffset;
+  const offIdealDist = Math.max(
+    Math.abs(ai.lateralOffset - nominalLaneCurr),
+    Math.abs(ai.aiLaneOffset - nominalLaneCurr) * 0.85,
   );
-  const useAheadOffLine = activePassManeuver || hasSideBySide || offIdealBlend > 0.25;
+  const recentDefenseBlend =
+    ai.aiDefendSide !== 0
+      ? 0.88
+      : ai.aiDefendTimer < -0.6
+        ? Math.min(0.85, (-ai.aiDefendTimer - 0.6) / 1.6)
+        : 0;
+  const passCarryBlend =
+    activePassManeuver || hasSideBySide
+      ? 0.78
+      : holdingParallelAhead
+        ? 0.55
+        : ai.aiPassHoldTimer > 0
+          ? Math.min(0.70, ai.aiPassHoldTimer * 0.55)
+          : 0;
+  const offIdealBlend = Math.max(
+    Math.max(0, Math.min(1, (offIdealDist - 1.35) / 2.1)),
+    recentDefenseBlend,
+    passCarryBlend,
+  );
+  const useAheadOffLine =
+    activePassManeuver || hasSideBySide || offIdealBlend > 0.25 || recentDefenseBlend > 0;
   const centerLocalK = Math.max(
     Math.abs(currSample.curvature),
     Math.abs(brake12.curvature) * 0.95,
@@ -3554,7 +3771,7 @@ export function computeAiControls(
   if (hasSideBySide && (cornerCurvMax > 0.0065 || approachingBrakingZone)) {
     const sideBySideSpeedTrim =
       (1 - Math.min(0.085, Math.max(0, cornerCurvMax - 0.0055) * 4.5)) *
-      (isPinchedSideBySide ? 0.95 : 1.0);
+      (outsidePinched ? 0.90 : isPinchedSideBySide ? 0.95 : 1.0);
     offLineScale *= sideBySideSpeedTrim;
   }
 
@@ -3573,9 +3790,27 @@ export function computeAiControls(
     (offIdealBlend > 0 && offLineScale < 0.97 ? offIdealBlend * 7.5 : 0) +
     smoothOutsideBlend * offIdealBlend * 4.5 +
     sideBySideBrakeLeadM;
+  const slipstreamBrakeLeadM =
+    (approachingBrakingZone || localCurv > 0.006) && ai.slipstreamFactor > 0.05
+      ? ai.slipstreamFactor * (3.0 + (ai.spec.downforceCoeff ?? 0.35) * 4.2)
+      : 0;
+  const downhillBrakeLeadM =
+    currSample.ty < -0.04 && approachingBrakingZone
+      ? Math.min(4.5, (-currSample.ty - 0.04) * 48) *
+        Math.max(0.7, Math.min(1.45, ai.spec.massKg / 1220 - (ai.spec.downforceCoeff ?? 0.35) * 0.30))
+      : 0;
   const brakeLeadM = Math.max(
     0.8,
-    Math.min(20.0, 1.0 + ai.speedMs * 0.024 + diffCfg.brakeLeadExtraM + brakeBiasM * 0.30 + offLineBrakeLeadM),
+    Math.min(
+      22.0,
+      1.0 +
+        ai.speedMs * 0.024 +
+        diffCfg.brakeLeadExtraM +
+        brakeBiasM * 0.30 +
+        offLineBrakeLeadM +
+        slipstreamBrakeLeadM +
+        downhillBrakeLeadM,
+    ),
   );
   const tBrakeLook = (ai.trackT + brakeLeadM / speedProfile.totalLength) % 1;
   const vBackCurr = sampleProfileArray(speedProfile.vBackward, ai.trackT);
@@ -3586,8 +3821,12 @@ export function computeAiControls(
   const offTargetLine = Math.abs(ai.lateralOffset - ai.aiLaneOffset);
   // Trim corner speed proportionally if still settling back onto the intended lane inside a real corner
   const settleSpeedTrim =
-    !offTrack && localCurv > 0.008 && offTargetLine > 1.8 && ai.speedMs > 22
-      ? Math.max(0.84, 1 - (offTargetLine - 1.8) * 0.055)
+    !offTrack && localCurv > 0.008 && offTargetLine > 1.65 && ai.speedMs > 14
+      ? Math.max(0.84, 1 - (offTargetLine - 1.65) * 0.055)
+      : 1.0;
+  const dirtyAirScale =
+    ai.slipstreamFactor > 0.08 && localCurv > 0.006
+      ? 1 - ai.slipstreamFactor * 0.035 * Math.min(1.5, ai.spec.downforceCoeff ?? 0.35)
       : 1.0;
   const isExitingCorner =
     currAbsK > 0.0055 &&
@@ -3595,8 +3834,8 @@ export function computeAiControls(
     ahead28AbsK < currAbsK * 0.76 &&
     offTargetLine < 1.5;
 
-  const vBackRaw = Math.min(vBackCurr, vBackAhead) * offLineScale * settleSpeedTrim;
-  const vProfRaw = vProfCurr * offLineScale * settleSpeedTrim;
+  const vBackRaw = Math.min(vBackCurr, vBackAhead) * offLineScale * settleSpeedTrim * dirtyAirScale;
+  const vProfRaw = vProfCurr * offLineScale * settleSpeedTrim * dirtyAirScale;
   const tSlopeLook = (ai.trackT + Math.max(10.0, speedProfile.ds * 1.2) / speedProfile.totalLength) % 1;
   const vBackSlopeDrop = vBackCurr - sampleProfileArray(speedProfile.vBackward, tSlopeLook);
 
@@ -3620,14 +3859,14 @@ export function computeAiControls(
     : 1.0;
 
   // Real-driver understeer recovery: inside a corner, if steering is near full lock and the car is
-  // washing outward near the outer half of the road, lift to restore front-axle bite
+  // washing outward off its intended line, lift to restore front-axle bite
   let understeerTrim = 1.0;
   const edgeUndersteer =
-    absLat > track.trackHalfWidth * 0.50 && offTargetLine > 1.0 && latVelOutward > 0.55;
-  const severeLineWash = absLat > track.trackHalfWidth * 0.52 && offTargetLine > 2.4 && latVelAwayFromLine > 0.85;
-  if (localCurv > 0.0055 && Math.abs(steer) > 0.88 && ai.speedMs > 13 && (edgeUndersteer || severeLineWash)) {
+    absLat > track.trackHalfWidth * 0.44 && offTargetLine > 1.0 && latVelOutward > 0.45;
+  const severeLineWash = offTargetLine > 1.65 && latVelAwayFromLine > 0.75;
+  if (localCurv > 0.006 && Math.abs(steer) > 0.86 && ai.speedMs > 13 && (edgeUndersteer || severeLineWash)) {
     const washRate = severeLineWash ? Math.max(latVelOutward, latVelAwayFromLine) : latVelOutward;
-    understeerTrim = Math.max(0.76, 1 - Math.min(0.24, (washRate - 0.55) * 0.10));
+    understeerTrim = Math.max(0.70, 1 - Math.min(0.30, (washRate - 0.45) * 0.12));
   }
 
   const safetyMult = surfaceSpeedMult * wideLineTrim * understeerTrim;
@@ -3701,8 +3940,9 @@ export function computeAiControls(
     }
     // Stabilize rear axle if high rear slip builds up during aggressive trail-braking on asphalt
     const absRearSlipBrake = Math.abs(ai.rearSlipAngleRad);
-    if (!offTrack && absRearSlipBrake > 0.16 && Math.abs(steer) > 0.45) {
-      const slipTrim = Math.min(0.45, (absRearSlipBrake - 0.16) * 2.5);
+    if (!offTrack && absRearSlipBrake > 0.135 && Math.abs(steer) > 0.45) {
+      const slipTrimCap = washingWide ? 0.25 : 0.42;
+      const slipTrim = Math.min(slipTrimCap, (absRearSlipBrake - 0.135) * 2.5);
       brake *= 1 - slipTrim;
     }
     if (Math.abs(steer) > 0.62 && brakeOverspeed < 2.6 && absLat < track.trackHalfWidth * 0.64) {
@@ -3731,13 +3971,16 @@ export function computeAiControls(
       const steerFrac = Math.min(1, (Math.abs(steer) - 0.72) / 0.28);
       throttle *= 1 - 0.14 * steerFrac;
     }
-    // Gentle rear-slip guard (AI already runs with TCS/ESC, so only trim genuine oversteer slides)
+    // Rear-slip guard (trim throttle earlier as rear slip builds up past 0.135 rad)
     const absRearSlip = Math.abs(ai.rearSlipAngleRad);
-    if (absRearSlip > 0.16) {
-      throttle *= Math.max(0.52, 1 - (absRearSlip - 0.16) * 1.6);
+    if (absRearSlip > 0.135) {
+      throttle *= Math.max(0.38, 1 - (absRearSlip - 0.135) * 6.5);
     }
-    // Prevent mid-corner full-throttle front-axle unload while already near steering limit
-    if (!isExitingCorner && Math.abs(steer) > 0.88 && localCurv > 0.015) {
+    // Cut throttle immediately if plowing wide at full lock inside a corner
+    if (severeLineWash && offTargetLine > 2.15 && Math.abs(steer) > 0.88) {
+      throttle = 0;
+    } else if (!isExitingCorner && Math.abs(steer) > 0.88 && localCurv > 0.015) {
+      // Prevent mid-corner full-throttle front-axle unload while already near steering limit
       throttle *= 0.80;
     }
   } else if (accelDeficit >= -0.60) {
@@ -3757,6 +4000,17 @@ export function computeAiControls(
   brake = Math.max(brake, emergencyBrake);
   if (emergencyBrake > 0.22) {
     throttle = 0;
+  }
+
+  const forwardSpeedMs = ai.vx * fx + ai.vz * fz;
+  if (brake > 0) {
+    // Never hold brake at/near standstill during normal driving — auto-transmission would shift into reverse!
+    const brakeForwardFade = Math.max(0, Math.min(1, (forwardSpeedMs - 0.8) / 1.8));
+    brake *= brakeForwardFade;
+  }
+  if (forwardSpeedMs < -0.4 && ai.aiRecoveryTimer <= 0) {
+    brake = 0;
+    throttle = Math.max(throttle, 0.35);
   }
 
   return {
